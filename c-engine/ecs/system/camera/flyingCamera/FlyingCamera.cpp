@@ -112,11 +112,11 @@ void flyingCameraPreUpdate(u32 cameraEntity) {
         }
     }
 
-    if (input.ctrl && input.pressed == KEY_F) {
+    if (input.ctrl && input.shift && input.pressed == KEY_F) {
         toggleFlying(cameraEntity);
     }
 
-    if (input.ctrl && input.shift && input.pressed == KEY_R) {
+    if (input.ctrl && input.alt && input.shift && input.pressed == KEY_R) {
         auto transform    = getComponent(ecs.defaultScene, Transform, cameraEntity);
         auto camera       = getComponent(ecs.defaultScene, Camera, cameraEntity);
         transform->pos[0] = 0;
@@ -131,11 +131,11 @@ void flyingCameraPreUpdate(u32 cameraEntity) {
         camera->pitch               = glm_clamp(camera->pitch, -pitch_limit_rad, pitch_limit_rad);
         transformSaveLast(scene, cameraEntity);
         // transformSetGlobal(cameraEntity, 0);
-    } else if (input.ctrl && input.pressed == KEY_R) {
+    } else if (input.ctrl && input.shift && input.pressed == KEY_R) {
         cameraReset(cameraEntity);
     }
 
-    // if (input.ctrl && input.pressed == KEY_P) {
+    // if (input.ctrl && input.shift && input.pressed == KEY_P) {
     //     toggleStutterTest(cameraEntity);
     // }
 
@@ -158,7 +158,7 @@ void flyingCameraPreUpdate(u32 cameraEntity) {
         toggleStutterTest(cameraEntity);
     }
 
-    if (input.ctrl && input.shift && input.pressed == KEY_T) {
+    if (input.ctrl && input.alt && input.shift && input.pressed == KEY_T) {
         toggleShimmerTest(cameraEntity);
     }
 

@@ -27,7 +27,7 @@ struct VulkanImage* vulkanLpmPassGetInput(void);
 
 /* The tone/gamut-mapping parameters of the FFX LPM dispatch (all
  * per-frame — the context is created once and the constants are
- * re-derived CPU-side on every dispatch). The debug GUI (Ctrl+B) drives
+ * re-derived CPU-side on every dispatch). The debug GUI (Ctrl+Shift+B) drives
  * them live; the LPM pass reads them in update(). Defaults match the
  * FFX SDK sample, tuned to the scene's HDR scale. */
 struct VulkanLpmParams {

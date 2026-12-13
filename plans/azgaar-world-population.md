@@ -945,8 +945,8 @@ Per `AGENTS.md`:
 ./scripts/run.sh play log 5000 && cat build/c-game/data/game.log
 ```
 
-Useful existing levers: Ctrl+W wireframe,
-Ctrl+H height ramp. Crashes: `ENGINE_DEBUG=1` + `gdb`.
+Useful existing levers: Ctrl+Shift+W wireframe,
+Ctrl+Shift+E height ramp. Crashes: `ENGINE_DEBUG=1` + `gdb`.
 
 Debug env vars to add (existing naming pattern):
 

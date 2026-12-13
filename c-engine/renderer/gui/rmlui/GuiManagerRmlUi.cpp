@@ -90,7 +90,7 @@ void GuiManagerRmlUi::added() {
     }
 
     // Headless testing: ENGINE_DEBUG_GUI=1 shows the debug GUI without the
-    // interactive Ctrl+B toggle (e.g. screenshot runs).
+    // interactive Ctrl+Shift+B toggle (e.g. screenshot runs).
     if (getenv("ENGINE_DEBUG_GUI") != nullptr) {
         guiManagerAddGuiNextFrame(&debugGui);
     }
@@ -100,19 +100,19 @@ void GuiManagerRmlUi::added() {
 }
 
 void GuiManagerRmlUi::postUpdate() {
-    if (input.ctrl && input.pressed == KEY_D && windowSystemIsCursorVisible()) {
+    if (input.ctrl && input.shift && input.pressed == KEY_D && windowSystemIsCursorVisible()) {
         statsGuiToggle();
     }
 
-    if (input.ctrl && input.pressed == KEY_B && windowSystemIsCursorVisible()) {
+    if (input.ctrl && input.shift && input.pressed == KEY_B && windowSystemIsCursorVisible()) {
         debugGuiToggle();
     }
 
-    if (input.ctrl && input.pressed == KEY_P && windowSystemIsCursorVisible()) {
+    if (input.ctrl && input.shift && input.pressed == KEY_P && windowSystemIsCursorVisible()) {
         passStatsGuiToggle();
     }
 
-    if (input.ctrl && input.pressed == KEY_F8 && windowSystemIsCursorVisible()) {
+    if (input.ctrl && input.shift && input.pressed == KEY_F8 && windowSystemIsCursorVisible()) {
         static char show;
         show = !show;
         rmlToggleDebugger(show);

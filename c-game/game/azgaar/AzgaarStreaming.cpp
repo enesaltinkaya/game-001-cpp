@@ -39,14 +39,15 @@ void AzgaarStreamingSystem::update() {
     azgaarPropsUpdate();
 
     // Terrain debug toggles for the heightmap pass.
-    //   Ctrl+W : wireframe overlay
-    //   Ctrl+H : debug height ramp
-    if (engine::input.pressed == KEY_W && engine::input.ctrl) {
+    //   Ctrl+Shift+W : wireframe overlay
+    //   Ctrl+Shift+E : debug height ramp (E for elevation; Ctrl+Shift+H is the
+    //                  physics/navmesh debug viz toggle)
+    if (engine::input.pressed == KEY_W && engine::input.ctrl && engine::input.shift) {
         engine::vulkanHeightmapTerrainSetWireFrameEnabled(!engine::vulkanHeightmapTerrainIsWireFrameEnabled());
         utils::info("terrain wireframe toggled (heightmap)");
     }
 
-    if (engine::input.pressed == KEY_H && engine::input.ctrl) {
+    if (engine::input.pressed == KEY_E && engine::input.ctrl && engine::input.shift) {
         bool enabled = !engine::vulkanHeightmapTerrainIsDebugHeightRampEnabled();
         engine::vulkanHeightmapTerrainSetDebugHeightRampEnabled(enabled);
         utils::info("heightmap debug height ramp %s", enabled ? "enabled" : "disabled");

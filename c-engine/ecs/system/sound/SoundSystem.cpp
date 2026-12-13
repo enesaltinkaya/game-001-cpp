@@ -185,7 +185,7 @@ void soundPlayClickOnMusicLevel(void) {
 
 void SoundSystem::preUpdate() {
     if (soundDisabled()) return;
-    if (input.ctrl && input.pressed == KEY_M) {
+    if (input.ctrl && input.shift && input.pressed == KEY_M) {
         utils::settingsSetDouble("music", 0);
         utils::settingsWrite();
     }

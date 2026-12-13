@@ -50,15 +50,17 @@ void PhysicsSystem::removed() {
 }
 
 void PhysicsSystem::preUpdate() {
-    // Toggle all debug visualization with Ctrl+H
-    if (input.ctrl && input.pressed == KEY_H) {
+    // Toggle all debug visualization with Ctrl+Shift+H
+    if (input.ctrl && input.shift && input.pressed == KEY_H) {
         char current = vulkanDebugPhysicsIsEnabled();
         vulkanDebugPhysicsSetEnabled(!current);
         vulkanDebugNavMeshSetEnabled(!current);
         utils::info("debug visualization: %s", !current ? "ON" : "OFF");
     }
 
-    if (input.ctrl && input.pressed == KEY_P) {
+    // Raycast probe: prints the surface the camera is looking at. On F1 rather
+    // than P because Ctrl+Shift+P is the pass-stats GUI toggle.
+    if (input.ctrl && input.shift && input.pressed == KEY_F1) {
         Entity* cameraEntity = cameraGetEntity();
         Transform* transform = getComponent(cameraEntity->scene, Transform, cameraEntity->id);
         vec3 direction;
