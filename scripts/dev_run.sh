@@ -14,6 +14,18 @@ export ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer
 export LSAN_OPTIONS=suppressions="$ROOT/scripts/lsan_suppress.txt"
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
 
+# hidden: no window on screen, no audio mixer (same token as run.sh).
+args=()
+for arg in "$@"; do
+    if [[ $arg == "hidden" ]]; then
+        export ENGINE_HIDDEN_WINDOW=1
+        export ENGINE_SOUND_DISABLED=1
+    else
+        args+=("$arg")
+    fi
+done
+set -- ${args[@]+"${args[@]}"}
+
 if [[ $1 == "play" ]]; then
     export ENGINE_SKIP_MAIN_MENU=1
     shift

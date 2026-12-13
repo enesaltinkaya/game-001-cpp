@@ -7,11 +7,13 @@ underlying env vars and extras.
 ## Basic flow
 
 ```bash
-./scripts/run.sh play screenshot /tmp/screenshot.jpg   # gameplay (skips main menu)
-./scripts/run.sh screenshot /tmp/menu.jpg              # main menu (no gameplay)
+./scripts/run.sh play hidden screenshot /tmp2/screenshot.jpg   # gameplay (skips main menu)
+./scripts/run.sh hidden screenshot /tmp2/menu.jpg              # main menu (no gameplay)
 ```
 
-`run.sh` sets `ENGINE_SCREENSHOT=<path>` (default `/tmp/screenshot.jpg`).
+`run.sh` sets `ENGINE_SCREENSHOT=<path>` (default `/tmp/screenshot.jpg`). The
+`hidden` token runs with no window on screen and no audio, which is the normal
+mode for automated runs — see `docs/headless-run.md`.
 
 ## Behavior (debug builds only)
 
@@ -30,7 +32,7 @@ Example multi-shot convergence capture (15 s settle, then 8 consecutive frames):
 
 ```bash
 ENGINE_SCREENSHOT_COUNT=8 ENGINE_SCREENSHOT_DELAY_MS=15000 \
-  ./scripts/run.sh play screenshot /tmp/shimmer.jpg
+  ./scripts/run.sh play hidden screenshot /tmp2/shimmer.jpg
 ```
 
 ## Saving arbitrary render targets

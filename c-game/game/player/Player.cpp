@@ -7,6 +7,7 @@
 #include "ecs/system/heightmap/HeightmapTerrain.h"
 #include "renderer/gui/rmlui/GuiManagerRmlUi.h"
 #include "renderer/vulkan/pass/debug_physics/VulkanDebugPhysicsPass.h"
+#include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
 
 // ── Animation names ──────────────────────────────────────────────────────────
 #define ANIM_IDLE "eve_idle1"
@@ -527,6 +528,9 @@ namespace game {
         playerLightEntity = nullptr;
         playerScene       = nullptr;
         playerReady       = false;
+
+        // Grass follows the player; with no player there is nothing to follow.
+        engine::vulkanGrassSetFieldCenter(nullptr);
     }
 
     void PlayerSystem::preUpdate() {
@@ -1694,6 +1698,15 @@ namespace game {
         fireballDestroyCount = 0;
 
         if (!playerReady) return;
+
+        // Keep the grass field centred on the character, not on the camera: the
+        // flying debug camera (and any cutscene framing) can otherwise leave the
+        // field behind, or drag it under geometry the player is not near.
+        {
+            engine::Transform* playerTransform =
+                getComponent(playerScene, engine::Transform, playerEntityId);
+            if (playerTransform) engine::vulkanGrassSetFieldCenter(playerTransform->pos);
+        }
 
         static double lastSave;
         double now = utils::millies();

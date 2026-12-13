@@ -415,8 +415,12 @@ static bool heightmapPassUploadTile(HeightmapGpuTile* e, const HeightmapTileView
         .format = heightFormat,
         .usage  = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         .width  = (int)tex,
-        .height = (int)tex,
-        .noPool = 1);
+        .height = (int)tex);
+    // NOTE: deliberately pooled (no .noPool). The per-tile descriptor set is all
+    // the terrain pass itself needs, but the grass pass samples these heights
+    // bindlessly (it generates tufts camera-centred, so it must be able to pick
+    // the tile covering an arbitrary point) and reads the pool index through
+    // heightmapTerrainSnapshotGpuTiles().
     if (!heightImg.img) {
         utils::warn("heightmapTerrain: height image creation failed tile(%d,%d)", v->tileX, v->tileZ);
         return false;
@@ -610,6 +614,28 @@ void VulkanHeightmapTerrainPass::preUpdate() {
             // Keep retrying next frame; do not consume budget.
         }
     }
+}
+
+// ── GPU tile cache access for direct height-field consumers ────────────
+
+u32 heightmapTerrainSnapshotGpuTiles(HeightmapGpuTileInfo* out, u32 cap) {
+    if (!out || cap == 0) return 0;
+
+    HeightmapTerrain* ht = heightmapTerrainGetActive();
+    if (!ht || !ht->initialized) return 0;
+
+    u32 n = 0;
+    for (u32 i = 0; i < gpuTiles.size() && n < cap; i++) {
+        const HeightmapGpuTile* e = &gpuTiles[i];
+        if (!e->inUse || !e->heightTex.img) continue;
+
+        out[n].heightIndex = (u32)e->heightTex.sampledPoolIndex;
+        out[n].originX     = (float)e->tileX * ht->tileSizeMeters;
+        out[n].originZ     = (float)e->tileZ * ht->tileSizeMeters;
+        out[n].sizeMeters  = ht->tileSizeMeters;
+        n++;
+    }
+    return n;
 }
 
 // ── Scene pass ────────────────────────────────────────────────────────────

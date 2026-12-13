@@ -1,6 +1,29 @@
 # AGENTS.md
 
-scripts/run.sh runs clear under set -e and it fails when TERM env variable is unset.
+scripts/run.sh runs clear under set -e and it fails when TERM env variable is unset
+(TERM=dumb fails too, since `clear` refuses an ineffective terminal — use
+`TERM=xterm` when launching from an agent shell).
+
+- Temporary files go under `/tmp2`, never `/tmp`.
+
+## Headless runs (no window, no sound)
+
+The user works on this machine while coding agents run the game, so an agent
+run must not pop a window over their screen or make noise. Pass the `hidden`
+token (any position) to `run.sh` / `dev_run.sh` — it sets
+`ENGINE_HIDDEN_WINDOW=1` (window created hidden) and `ENGINE_SOUND_DISABLED=1`
+(no audio mixer at all):
+
+```bash
+./scripts/run.sh play hidden screenshot /tmp2/screenshot.jpg
+./scripts/run.sh play hidden log 8000
+```
+
+Rendering and screenshots are unaffected by a hidden window, so this is the
+default way to verify a change. Both vars are read once at boot; unset or `0`
+means off. A hidden window has no input focus, so no stray key/mouse events
+reach the run and the parked player/camera stays put. See
+`docs/headless-run.md`.
 
 ## Screenshot capability
 
@@ -8,10 +31,11 @@ When a change affects rendering (shaders, passes, materials, lighting, etc.),
 you can capture and inspect the final frame:
 
 Read scripts/run.sh to learn how to take a screenshot. Use the `play` variant
-to skip the main menu and capture gameplay directly:
+to skip the main menu and capture gameplay directly, and `hidden` so the run
+stays off the user's screen:
 
 ```bash
-./scripts/run.sh play screenshot /tmp/screenshot.jpg
+./scripts/run.sh play hidden screenshot /tmp2/screenshot.jpg
 ```
 
 To capture frames without any in-world UI overlays (HUD, compass, zone,
@@ -19,7 +43,7 @@ camera/player debug GUIs), set `ENGINE_HIDE_GUI=1` before running — it is
 inherited through `run.sh`:
 
 ```bash
-ENGINE_HIDE_GUI=1 ./scripts/run.sh play screenshot /tmp/clean.jpg
+ENGINE_HIDE_GUI=1 ./scripts/run.sh play hidden screenshot /tmp2/clean.jpg
 ```
 
 USE scripts/build.sh to compile sources AND SHADERS.
@@ -154,9 +178,6 @@ automated testing since the game won't wait for main menu input.
 - When adding source files, use the `.cpp` extension (headers stay `.h`) and ensure they live under the appropriate module (`c-utils`, `c-engine`, or `c-game`).
 - Be careful with shared headers because `Utils.h` and `pch.h` are precompiled and widely included.
 - Avoid introducing compiler warnings; the project is configured to be warning-strict.
-- Coding agents are **not allowed to run git commands** (no commits, pushes,
-  rebases, checkouts, or any other `git` invocations). Version control is
-  handled by the user.
 
 ## Validation guidance
 
@@ -233,6 +254,17 @@ Read `docs/vegetation-map.md` (painted UDIM placement textures) and
 side is `c-game/game/azgaar/AzgaarProps.h` (deterministic per-tile scatter
 pushed to the domain-agnostic `azgaar_props` render pass); standalone helpers
 live in `tools/` (`build-vegetation-builder.sh`, `build-terrain-chunker.sh`).
+
+## Grass blades
+
+Read `docs/grass-blades.md` before touching ground cover. Ground cover is
+grown per blade by `c-engine/renderer/vulkan/pass/grass/VulkanGrassPass.*`
+(compute-generated tufts, indirect draws, hooks inside the depth and scene
+passes). Blade colour and density come from the terrain surface chain in
+`c-engine/data/pak_0_engine/shaders/includes/terrain_surface.shader`, which is
+shared with `heightmap_terrain.frag` — change that include and you change both
+the ground and the grass. The crossed grass cards in `AzgaarProps.cpp` are
+suppressed while the blade pass runs (`ENGINE_GRASS_CARDS` to override).
 
 ## Renderer gotchas
 

@@ -42,10 +42,14 @@ void main() {
     bool isSky = (depth == 0.0);
 
     // Camera submersion: 1 below the water surface, fading to 0 over a small
-    // band above it so the effect doesn't pop as waves undulate.
+    // band above it so the effect doesn't pop as waves undulate.  Inert when
+    // no water is enabled, so scenes without a water surface keep their
+    // normal colours when the camera dips near the ground.
     float waterSurfaceY = sceneBuffer.water.surfaceY.x;
-    float underwater = 1.0 - smoothstep(waterSurfaceY, waterSurfaceY + 1.0,
-                                        sceneBuffer.cameras[0].position.y);
+    float underwater = sceneBuffer.water.enabled > 0.5
+        ? 1.0 - smoothstep(waterSurfaceY, waterSurfaceY + 1.0,
+                           sceneBuffer.cameras[0].position.y)
+        : 0.0;
 
     // ── 3. Geometry path (material, normals, SSR, reflections) ───────────
     vec3 composite = sceneCol;

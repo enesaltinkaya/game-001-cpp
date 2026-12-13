@@ -53,4 +53,20 @@ void vulkanHeightmapTerrainSetDebugHeightRampEnabled(bool enabled);
 // after it has begun its render pass.  No-op unless an active HeightmapTerrain
 // exists with uploaded tiles.
 void vulkanHeightmapTerrainDrawPrepass(void);
+
+// One tile that currently has a GPU height texture.  Consumers that sample the
+// height field directly (instead of drawing the lattice) go through the bindless
+// sampled-pool index: the grass pass lifts its tufts off the very same surface
+// the terrain renders, and tints them with the terrain surface chain.
+struct HeightmapGpuTileInfo {
+    u32   heightIndex; // bindless sampled-pool index of the R32F height texture
+    float originX;
+    float originZ;
+    float sizeMeters;
+};
+
+// Snapshot of the uploaded tile cache (renderer-thread state: call from a
+// render pass, like the draw hooks above).  Returns the number of entries
+// written (tiles still generating are not in the cache and simply not listed).
+u32 heightmapTerrainSnapshotGpuTiles(HeightmapGpuTileInfo* out, u32 cap);
 }  // namespace engine

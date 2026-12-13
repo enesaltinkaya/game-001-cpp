@@ -1,31 +1,25 @@
 [
   {
     "id": 1,
-    "desc": "In c-engine/Engine.cpp engineStart(), add env-gated frame-time recording: if ENGINE_FRAME_TIMES_LOG is set, each frame after timerEnd() push {timeSinceStartSeconds, timer.frameTime, timer.elapsed} into a std::vector (reserve ~8192). Per-frame cost must be just push_backs — no file I/O, no logging, no allocation-heavy work.",
+    "desc": "Run the headless RenderDoc gameplay capture per AGENTS.md (ENGINE_RENDERDOC_CAPTURE=1 ENGINE_RENDERDOC_CAPTURE_DELAY_MS=6000 ENGINE_SKIP_MAIN_MENU=1 ENGINE_LOG_TIMEOUT=12000 ./scripts/run.sh renderdoc), confirm console shows 'TriggerCapture called' and a fresh c-game_*.rdc exists in /tmp/RenderDoc/, verify with scripts/rdc.py list that the frame is gameplay (multiple pass groups, non-zero draw counts, not asset loading), and delete older .rdc captures afterwards. Do not set ENGINE_HIDE_GUI.",
     "status": "done",
-    "result": "Recorder implemented in engineStart(): 24-byte FrameTimeSample, reserved vector, single push_back after timerEnd(); clean ninja build, 6 s play run exited cleanly with recorder active."
+    "result": "Gameplay frame 308 captured at /tmp/RenderDoc/c-game_2026.09.01_16.19_frame308.rdc (1.97 GB); rdc.py list confirms full pass chain (terrain, props, scene, OIT, CACAO/FSR, volumetrics, DOF, bloom, GUI draws); no older captures to clean."
   },
   {
     "id": 2,
-    "desc": "After the main loop exits in engineStart(), do a single blocking write of all recorded samples to the path from ENGINE_FRAME_TIMES_LOG: one header line, then 'time_offset_s frame_time_ms cpu_work_ms' per line, plus a summary block (count, mean, stdev, p50, p95, p99, max for both the frameTime and elapsed series). Log the path and summary via utils::info; handle write failure gracefully (log error, don't crash). Keep the vector and write inside engineStart() (local storage, after the loop).",
+    "desc": "Write /tmp/rdc-timing.py (outside the repo — no project code changes), forking open_replay/walk_actions/pass_groups from scripts/rdc.py. ActionDescription has NO timerStart/timerEnd in this v1.46-dev SWIG build, so get per-event GPU time via generic counters: EnumerateCounters() -> entry with .counter == rd.GPUCounter.EventGPUDuration (int 1). Smoke-fetch 2-3 event ids first and print the raw return shape (SWIG binding known-broken: FetchCounters.__doc__ malformed, CounterResult fields are counter/eventId/value). Then ONE batched FetchCounters over all leaf draw/dispatch event ids (never per-event). If the counter is unservable in headless AMD replay, fall back to a proxy census: per-pass draw/dispatch counts, indirect numInstances, dispatch dims, output res/format.",
     "status": "pending",
     "result": null
   },
   {
     "id": 3,
-    "desc": "Run a ~25 s capture: ENGINE_FRAME_TIMES_LOG=/tmp/frame_times.txt ENGINE_HITCH_DEBUG=1 ./scripts/run.sh play log 25000. Confirm the game reaches gameplay, exits at the log timeout, and /tmp/frame_times.txt has a sane line count (~1500+); also note whether game.log contains HITCH lines (zero HITCH lines while MangoHud flickers is itself a finding). Fix any crash/warning if found (gdb with ENGINE_DEBUG=1 if it crashes). Do not touch the parked player/camera rows in db.db.",
+    "desc": "Aggregate timings per PushMarker pass group (sum of leaf draw/dispatch EventGPUDuration; report ungrouped/other so totals reconcile with frame total) and produce the ranked table: per pass — total GPU us, % of frame, draw/dispatch count, plus top-5 leaf events (event id, customName, us) inside the top-3 passes. If two passes are within ~2%, take one more capture (same recipe) to check frame-to-frame variance. Write the final analysis to .miniagent/ledger/notes.md: ranked GPU-time table, per-pass explanation, and actionable (not applied) optimization suggestions.",
     "status": "pending",
     "result": null
   },
   {
     "id": 4,
-    "desc": "Analyze /tmp/frame_times.txt with a small Python one-off: percentiles/stdev for both the frameTime and cpuWork series, histogram buckets, spike frames (>2x p50) with time offsets, and periodicity check (spike every Nth frame / fixed period). Join spike time offsets against game.log wall-clock events (terrain tile streaming, futureTask, loading, HITCH lines) to form a suspect list (terrain streaming, GPU vsync latency, GC-like pauses). If 1-second timeSinceStartSeconds granularity proves too coarse for the join, first swap the field to timer.timeSinceStart / BILLION (double, same 24 bytes) and re-record.",
-    "status": "pending",
-    "result": null
-  },
-  {
-    "id": 5,
-    "desc": "Write findings to .miniagent/ledger/notes.md: quantified instability (baseline frame time, spike magnitude/frequency/periodicity), likely suspect subsystems, and recommended next steps. This is the deliverable answering task.md's 'frame times are not stable' question.",
+    "desc": "Cross-reference the top-3 hotspots with the engine pass code (c-engine/renderer/vulkan/pass/, c-game where relevant) and docs (docs/oit-amd-dcc.md, docs/fsr3.1.md, plans/heightmap-terrain.md, docs/vegetation-map.md) to explain the cost of each: full-screen pass count at render resolution, terrain tile count / indirect draw scale, vegetation instance counts, OIT sample count. No code changes.",
     "status": "pending",
     "result": null
   }

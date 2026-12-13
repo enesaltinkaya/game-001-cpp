@@ -6,6 +6,7 @@
 #include "ecs/system/window/WindowSystem.h"
 #include "events/Events.h"
 #include "futuretask/FutureTask.h"
+#include "perf/FrameLog.h"
 #include "logger/Logger.h"
 #include "renderer/Renderer.h"
 #include "renderer/vulkan/resources/VulkanSpd.h"
@@ -20,6 +21,7 @@
 #include "renderer/vulkan/swapchain/VulkanSwapchain.h"
 #include "renderer/vulkan/pass/shadow/VulkanShadowPass.h"
 #include "renderer/vulkan/pass/culling/VulkanCullingPass.h"
+#include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
 #include "renderer/vulkan/pass/depth/VulkanDepthPass.h"
 #include "renderer/vulkan/pass/occlusion/VulkanOcclusionPass.h"
 #include "renderer/vulkan/pass/hiz/VulkanHiZPass.h"
@@ -312,6 +314,9 @@ void vulkanInit(void) {
     overallProfile = vulkanCreateProfile("vulkan");
 
     addPass(&vulkanCullingPass);
+    // Grass generates its tufts here (compute) so the depth pre-pass below can
+    // already draw them.
+    addPass(&vulkanGrassPass);
     addPass(&vulkanDepthPass);
     addPass(&vulkanOcclusionPass);
     addPass(&vulkanHiZPass);
@@ -366,6 +371,7 @@ void vulkanInit(void) {
 
 static void vulkanDestroyDelayed(void* _) {
     vulkanWaitIdle("wait before cleaning up");
+    frameLogFlush();
 
     for (System* pass : renderer.passes) {
         pass->removed();
@@ -463,6 +469,16 @@ void vulkanPostUpdate(void) {
         vulkanEndProfile(vulkan.currentCmd, &overallProfile, 1);
 
         renderer.rendererElapsedGpu = overallProfile.elapsed;
+
+        if (!vulkan.skipFrame && frameLogActive()) {
+            double passNs[64] = {};
+            int n = (int)renderer.passes.size();
+            if (n > 64) n = 64;
+            for (int i = 0; i < n; i++) {
+                passNs[i] = passProfiles[i].elapsed;
+            }
+            frameLogGpuSample(overallProfile.elapsed, passNs, n);
+        }
 
         /* Optional per-pass GPU time log: ENGINE_LOG_PASS_GPU=1 prints an
          * averaged per-pass breakdown every 600 frames. */

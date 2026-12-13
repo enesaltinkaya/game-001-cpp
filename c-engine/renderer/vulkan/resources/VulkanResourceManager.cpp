@@ -216,7 +216,7 @@ static VulkanWaterData waterData = {
     .windAngle            = 0.5f,
     .sunSpecularPower     = 64.0f,
     .sunSpecularIntensity = 1.5f,
-    .enabled              = 1.0f,
+    .enabled              = 0.0f,  // disabled by default; water scenes opt in
 };
 
 // Azgaar props (instanced vegetation).  Disabled by default (enabled=0) so

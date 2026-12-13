@@ -15,6 +15,7 @@
 #include "ecs/system/heightmap/HeightmapTerrain.h"
 #include "renderer/vulkan/pass/azgaar_water/VulkanAzgaarWaterPass.h"
 #include "renderer/vulkan/pass/azgaar_props/VulkanAzgaarPropsPass.h"
+#include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
 #include "renderer/vulkan/resources/VulkanFrameResources.h"
 
 namespace engine {
@@ -317,6 +318,11 @@ Entity* camEntity = cameraGetEntity();
     // shadow, HiZ) see prop geometry.  No-op when props are not
     // active.
     vulkanAzgaarPropsDrawPrepass();
+
+    // Grass: the animated blades need motion vectors too (their wind sway is
+    // otherwise a temporal shimmer for TAA / FSR), and their depth must be in
+    // the buffer before contact shadows and HiZ run.
+    vulkanGrassDrawPrepass();
 
     vulkanEndRender(cmd);
 

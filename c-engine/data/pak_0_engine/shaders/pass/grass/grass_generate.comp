@@ -1,0 +1,235 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_ARB_shading_language_include : enable
+
+// Grass tuft generator.
+//
+// One invocation per cell of a jittered square grid that covers the annulus of
+// one distance band around the camera.  A surviving cell becomes one tuft:
+// its position is lifted off the streaming heightmap (exactly the surface the
+// terrain pass renders), the shared terrain surface chain gives the ground
+// albedo the blade colour is taken from and the growth coverage (soil / dry
+// straw / sand / rock / snow), and the record lands in the tuft buffer that the
+// indirect draws read.
+//
+// Dispatched once per band; the per-band instance count is accumulated
+// atomically into the indirect command, so no readback is ever needed.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "../../includes/utils.shader"
+#include "../../includes/globalset.shader"
+#include "../../includes/terrain_surface.shader"
+
+#define GRASS_GEN_PUSH
+#include "../../includes/grass.shader"
+
+// Distance over which the outermost band fades out (fraction of the field
+// radius), so the field edge never shows a hard ring.
+#define GRASS_RANGE_FADE 0.85
+
+// World-space slack on the frustum test: the TAA/FSR sub-pixel jitter moves the
+// frustum planes by a fraction of a pixel, which would otherwise pop tufts at
+// the screen border every frame.
+#define GRASS_FRUSTUM_MARGIN 0.5
+
+bool grassInsideFrustum(vec3 worldPos, float radius) {
+    vec4 planes[6] = sceneBuffer.cameras[0].frustumPlanes;
+    float margin   = radius + GRASS_FRUSTUM_MARGIN;
+    for (int i = 0; i < 6; i++) {
+        if (dot(planes[i].xyz, worldPos) + planes[i].w < -margin) return false;
+    }
+    return true;
+}
+
+// Nested grids: a coarse cell of the fine band must be a deterministic subset
+// of the parent cell of the next-coarser band, so a tuft that exists at one LOD
+// keeps existing (at the same world position) when the camera pulls back.
+ivec2 grassNestBase(ivec2 coarseCell, int level) {
+    ivec2 idx = coarseCell * (1 << level);
+    for (int s = level; s > 0; s--) {
+        int   step    = 1 << (s - 1);
+        ivec2 atLevel = (idx + (1 << 22)) / (2 * step);
+        float pick    = hash(vec2(atLevel) + vec2(seed * 1.31 + float(s), seed * 2.77 - float(s)));
+        int   child   = int(pick * 3.999);
+        idx          += ivec2(child & 1, (child >> 1) & 1) * step;
+    }
+    return idx;
+}
+
+ivec2 grassFloorDiv2(ivec2 v) {
+    return (v - (v & ivec2(1))) / 2;
+}
+
+// Parting the turf around the player: same reach / amplitude the instanced
+// props use, so grass and bushes react alike.  Returned per unit blade height
+// (the vertex shader multiplies it back by the blade height).
+vec2 grassPlayerPush(vec3 baseWorld, float height) {
+    vec4  player = sceneBuffer.props.playerPos;
+    float dist   = length(baseWorld - player.xyz);
+    float fall   = 1.0 - smoothstep(0.0, GRASS_PUSH_REACH, dist);
+    if (fall <= 0.0) return vec2(0.0);
+
+    float amp = GRASS_PUSH_BASE + GRASS_PUSH_SPEED_SCALE * player.w;
+    vec2  dir = (baseWorld.xz - player.xz) / max(dist, 1e-3);
+    return dir * ((amp * fall) / max(height, 1e-3));
+}
+
+void main() {
+    uint statBase = band * GRASS_STAT_STAGES;
+    uint id       = gl_GlobalInvocationID.x;
+    uint side     = gridCells;
+    if (id >= side * side) return;
+    atomicAdd(indirect.stats[statBase], 1u);
+
+    ivec2 offset = ivec2(int(id % side) - int(side / 2u), int(id / side) - int(side / 2u));
+
+    vec2  fieldCenter = vec2(centerX, centerZ);
+    ivec2 centerCell  = ivec2(floor(fieldCenter / cell));
+    ivec2 cellId      = centerCell + offset;
+
+    ivec2 anchorId   = cellId;
+    float anchorCell = cell;
+    if (nestLevel >= 0) {
+        anchorId   = grassNestBase(cellId, nestLevel);
+        anchorCell = nestCell;
+    }
+
+    vec2 cellHash = hash2(vec2(anchorId) + vec2(seed, seed * 1.37));
+    vec2 worldXZ  = (vec2(anchorId) + 0.5 + (cellHash - 0.5) * jitterMul) * anchorCell;
+
+    // Clumping: pull the cell towards its nearest clump centre so the field
+    // gathers into bushes instead of reading as a uniform lattice.
+    GrassClump clump;
+    clump.toCenter = vec2(0.0);
+    clump.cell     = vec2(cellId);
+    clump.dist     = 0.0;
+    clump.hash     = 0.5;
+
+    if (clumpSize > 0.0) {
+        clump = grassClump(worldXZ, clumpSize, seed);
+        float pull = min(clump.dist, 0.4 * clumpSize) * clumpPull;
+        worldXZ   += clump.toCenter * (pull / max(clump.dist, 1e-4));
+    }
+
+    vec2  rel  = worldXZ - fieldCenter;
+    float dist = sqrt(dot(rel, rel));
+
+    GrassBandWeights bw = grassBandWeights(inner, outer, innerFade, outerFade, dist);
+    if (dist > outer + bw.outerFade || dist < inner - bw.innerFade) return;
+    atomicAdd(indirect.stats[statBase + 1u], 1u);
+
+    float fadeOuter = (fieldOuter > 0.0) ? fieldOuter : outer;
+    float rangeFade = 1.0 - smoothstep(fadeOuter * GRASS_RANGE_FADE, fadeOuter, dist);
+
+    // Ground under the cell: height + geometry normal from the streaming
+    // heightmap, then the shared surface chain for the ground colour and the
+    // turf density that goes with it.
+    float groundY;
+    vec3  groundNormal;
+    if (!grassSurfaceAt(worldXZ, groundY, groundNormal)) return;
+    atomicAdd(indirect.stats[statBase + 2u], 1u);
+
+    TerrainSurface surface =
+        terrainSurface(vec3(worldXZ.x, groundY, worldXZ.y), groundNormal, true);
+
+    float coverage = clamp((surface.grassMask - coverageOffset) * coverageGain, 0.0, 1.0);
+    coverage       = min(coverage + coverageBias, 1.0) * rangeFade;
+    if (coverage <= 0.0) return;
+    atomicAdd(indirect.stats[statBase + 3u], 1u);
+
+    float reject = hash(vec2(anchorId) + vec2(seed * 2.11, seed * 0.71));
+    float split  = hash(vec2(anchorId) + vec2(seed * 6.53, seed * 4.19));
+
+    float patchDensity = clumpSize > 0.0 && clumpDensity > 0.0
+                       ? mix(1.0,
+                             0.55 + 0.9 * noise(clump.cell * 0.2 + vec2(seed * 3.11, seed * 1.77)),
+                             clumpDensity)
+                       : 1.0;
+
+    // Nested bands: a coarse cell may only drop out where its parent cell also
+    // dropped out, otherwise the rings flicker against each other.
+    bool hasRep = nestLevel >= 0 && (seamFade > 0.0 || flipWatch > 0.0)
+                && grassNestBase(grassFloorDiv2(cellId), nestLevel + 1) == anchorId;
+    float gate  = coverage * density * patchDensity;
+    if (flipWatch > 0.0 && nestLevel >= 0 && !hasRep && dist > inner + bw.innerFade
+        && dist < outer + bw.outerFade) {
+        float            distPrev = length(worldXZ - vec2(prevCenterX, prevCenterZ));
+        GrassBandWeights wp       = grassBandWeights(inner, outer, innerFade, outerFade, distPrev);
+        if (distPrev > inner + wp.innerFade && distPrev < outer + wp.outerFade
+            && bw.weightOut > 0.0 && wp.weightOut > 0.0) {
+            bool keptNow  = reject <= gate && (seamFade <= 0.0 ? split <= bw.weightOut : true);
+            bool keptPrev = reject <= gate && (seamFade <= 0.0 ? split <= wp.weightOut : true);
+            if (keptNow != keptPrev) atomicAdd(indirect.stats[statBase + 7u], 1u);
+        }
+    }
+    float seamWeight = 1.0;
+    if (nestLevel >= 0) {
+        if (reject > gate) return;
+        if (split <= 1.0 - bw.weightIn) return;
+        if (seamFade > 0.0 && !hasRep) {
+            seamWeight = bw.weightOut;
+            if (seamWeight <= 0.0) return;
+        } else if (split > bw.weightOut) {
+            return;
+        }
+    } else if (reject > coverage * density * patchDensity * bw.weightIn * bw.weightOut) {
+        return;
+    }
+
+    float tuftHeight = height * (1.0 - 0.5 * heightVar + heightVar * cellHash.y);
+    tuftHeight      *= mix(1.0, 0.75 + 0.5 * clump.hash, clumpHeight);
+
+    vec3 baseWorld = vec3(worldXZ.x, groundY - sink, worldXZ.y);
+    if (!grassInsideFrustum(baseWorld, tuftHeight + cell)) return;
+    atomicAdd(indirect.stats[statBase + 4u], 1u);
+
+    uint slot = atomicAdd(indirect.counters[band], 1u);
+    if (slot >= capacity) {
+        atomicAdd(indirect.stats[statBase + 6u], 1u);
+        return;
+    }
+    atomicAdd(indirect.stats[statBase + 5u], 1u);
+
+    float shapeHash  = hash(vec2(anchorId) + vec2(seed * 5.31, seed * 3.19));
+    float facingHash = hash(vec2(anchorId) + vec2(seed * 7.77, seed * 1.13));
+    float bendHash   = hash(vec2(anchorId) + vec2(seed * 0.53, seed * 9.11));
+
+    float clumpFacingAngle = hash(clump.cell + vec2(seed * 3.77, seed * 2.29)) * 6.2831853;
+    float radialAngle      = atan(clump.toCenter.y, clump.toCenter.x);
+    float baseFacing = mix(facingHash * 6.2831853,
+                           mix(clumpFacingAngle, radialAngle, clumpRadial),
+                           clumpFacing);
+
+    vec3 clumpNormal = clumpSize > 0.0 ? grassClumpNormal(clump.cell, seed) : vec3(0.0, 1.0, 0.0);
+
+    // Blade colour = the ground colour it grows out of, nudged toward leaf
+    // green (pure ground colour reads as dirt, pure green reads as a lawn
+    // sticker), then boosted to a workable albedo range.
+    vec3 albedo = surface.albedo;
+    albedo      = mix(albedo, albedo * vec3(0.72, 1.16, 0.62), tintStrength);
+    albedo     *= mix(1.0, 0.85 + 0.30 * clump.hash, clumpColor);
+    albedo     *= albedoGain;
+
+    vec2 push = grassPlayerPush(baseWorld, tuftHeight);
+
+    GrassTuft tuft;
+    tuft.base  = vec4(baseWorld, hash(vec2(anchorId) + vec2(seed * 1.91, seed * 4.53)));
+    tuft.shape = vec4(tuftHeight,
+                      width,
+                      bendBase + bendVar * bendHash,
+                      baseFacing);
+    tuft.color = vec4(albedo, coverage);
+    tuft.clump = vec4(clumpNormal, clump.hash);
+    tuft.fade  = seamWeight;
+    tuft.push  = vec4(push, push);
+    tufts.tufts[recordOffset + slot] = tuft;
+
+    indirect.commands[band].indexCount   = 6u * segments;
+    indirect.commands[band].firstIndex   = 0u;
+    indirect.commands[band].vertexOffset = 0;
+    indirect.commands[band].firstInstance = 0u;
+    atomicMax(indirect.commands[band].instanceCount, (slot + 1u) * bladesPerTuft);
+}

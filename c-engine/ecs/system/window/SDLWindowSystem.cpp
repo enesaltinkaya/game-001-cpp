@@ -168,10 +168,23 @@ void setDimensions(void) {
     window.ratio = static_cast<float>(window.width) / static_cast<float>(window.height);
 }
 
+static bool windowSystemHiddenRequested(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("ENGINE_HIDDEN_WINDOW");
+        cached          = (env && *env && strcmp(env, "0") != 0) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
 void createWindow(void) {
+    bool hidden           = windowSystemHiddenRequested();
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
     if (utils::settingsGetBool("fullScreen")) {
         flags |= SDL_WINDOW_BORDERLESS | SDL_WINDOW_FULLSCREEN;
+    }
+    if (hidden) {
+        flags |= SDL_WINDOW_HIDDEN;
     }
     SDL_SetHint(SDL_HINT_MOUSE_EMULATE_WARP_WITH_RELATIVE, "1");
 
@@ -179,6 +192,9 @@ void createWindow(void) {
     window.sdlWindowHandle = SDL_CreateWindow(title, window.width, window.height, flags);
     elapsed                = utils::elapsedEnd(elapsed);
     utils::info("windowSystem: initialized in %.02f ms", elapsed);
+    if (hidden) {
+        utils::info("windowSystem: window hidden (ENGINE_HIDDEN_WINDOW)");
+    }
 
     centerWindow();
 

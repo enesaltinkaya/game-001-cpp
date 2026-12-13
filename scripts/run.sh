@@ -12,6 +12,21 @@ export ASAN_OPTIONS=symbolize=1:detect_leaks=1:check_initialization_order=1
 export ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer
 export LSAN_OPTIONS=suppressions="$ROOT/scripts/lsan_suppress.txt"
 
+# hidden: run with no window on screen and no audio mixer, so an automated run
+# does not steal the display or make noise while the user works elsewhere.
+# The token may appear anywhere in the command line:
+#   ./scripts/run.sh play hidden screenshot /tmp2/shot.jpg
+args=()
+for arg in "$@"; do
+    if [[ $arg == "hidden" ]]; then
+        export ENGINE_HIDDEN_WINDOW=1
+        export ENGINE_SOUND_DISABLED=1
+    else
+        args+=("$arg")
+    fi
+done
+set -- ${args[@]+"${args[@]}"}
+
 if [[ $1 == "renderdoc" ]]; then
     # App-side API (TriggerCapture) via preload; hooks come from the implicit
     # Vulkan layer (required: the engine loads Vulkan entry points through
@@ -48,4 +63,5 @@ fi
 
 # export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
+# export ENGINE_DECIDUOUS_AUTHORED=1
 "$ROOT/build/c-game/c-game"

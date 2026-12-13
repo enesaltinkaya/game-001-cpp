@@ -2,12 +2,14 @@
 #include <assert.h>
 #include <cmath>
 #include <fstream>
+#include <iomanip>
 #include <stdlib.h>
 #include <vector>
 #include "ecs/Ecs.h"
 #include "ecs/system/lua/LuaSystem.h"
 #include "ecs/system/window/WindowSystem.h"
 #include "futuretask/FutureTask.h"
+#include "perf/FrameLog.h"
 #include "renderer/Renderer.h"
 #include "timer/Timer.h"
 
@@ -35,14 +37,22 @@ void engineStart(void) {
     }
 
     ecsInit(gameSystem);
+    frameLogInit();
 
-    // Opt-in frame-time recorder: per-frame cost is exactly three field reads
+    // Opt-in frame-time recorder: per-frame cost is exactly four field reads
     // and one push_back into a pre-reserved vector. No I/O, no logging inside
     // the loop; the single file write happens after the loop exits.
     struct FrameTimeSample {
-        u64 timeSinceStartSeconds;
+        double timeSinceStartSeconds;  // sub-second (utils::timer.timeSinceStart, untruncated)
         double frameTime;  // wall time since previous frame (ns), clamped at 250 ms by Timer
         double elapsed;    // CPU+GPU work in this frame's timer window (ns)
+        // GPU work time (ns) from the renderer's overall GPU profile.
+        // CAVEAT: this value is read ~FRAMES_IN_FLIGHT frames late — the
+        // profile timestamp result for flight index N is from the previous
+        // submission reusing that index — so it is 0 for the first few
+        // frames (leading zero-GPU warmup) and must not be correlated
+        // per-sample with the CPU columns of the same row.
+        double gpu;
     };
     char* frameTimesLogEnv = getenv("ENGINE_FRAME_TIMES_LOG");
     bool frameTimesLogging = frameTimesLogEnv != nullptr;
@@ -51,14 +61,22 @@ void engineStart(void) {
 
     do {
         utils::timerBegin();
-        utils::futureTaskRun();
+        frameLogBeginFrame();
+        {
+            double ft0 = frameLogActive() ? utils::nanos() : 0;
+            utils::futureTaskRun();
+            if (ft0) {
+                frameLogFutureTask(utils::nanos() - ft0);
+            }
+        }
         ecsPreUpdate();
         ecsUpdate();
         ecsPostUpdate();
         utils::timerEnd();
+        frameLogEndFrame();
 
         if (frameTimesLogging)
-            frameTimeSamples.push_back({utils::timer.timeSinceStartSeconds, utils::timer.frameTime, utils::timer.elapsed});
+            frameTimeSamples.push_back({utils::timer.timeSinceStart / BILLION, utils::timer.frameTime, utils::timer.elapsed, renderer.rendererElapsedGpu});
 
         {
             static int hitchOn = -1;
@@ -82,16 +100,17 @@ void engineStart(void) {
         if (!out.is_open()) {
             utils::error("ENGINE_FRAME_TIMES_LOG: cannot open '%s' for writing", frameTimesLogEnv);
         } else {
-            out << "# time_offset_s frame_time_ms cpu_work_ms\n";
+            out << "# time_offset_s frame_time_ms cpu_work_ms gpu_ms\n";
+            out << std::fixed << std::setprecision(3);
             for (const FrameTimeSample& s : frameTimeSamples)
-                out << s.timeSinceStartSeconds << ' ' << s.frameTime / MILLION << ' ' << s.elapsed / MILLION << '\n';
+                out << s.timeSinceStartSeconds << ' ' << s.frameTime / MILLION << ' ' << s.elapsed / MILLION << ' ' << s.gpu / MILLION << '\n';
             out << "# count " << frameTimeSamples.size() << '\n';
             out.close();
 
-            auto summarize = [](const char* name, const std::vector<FrameTimeSample>& samples, bool useFrameTime) {
+            auto summarize = [](const char* name, const std::vector<FrameTimeSample>& samples, double FrameTimeSample::*member) {
                 std::vector<double> v;
                 v.reserve(samples.size());
-                for (const FrameTimeSample& s : samples) v.push_back(useFrameTime ? s.frameTime : s.elapsed);
+                for (const FrameTimeSample& s : samples) v.push_back(s.*member);
                 if (v.empty()) return;
                 std::sort(v.begin(), v.end());
                 double sum = 0.;
@@ -103,11 +122,14 @@ void engineStart(void) {
                             name, v.size(), mean / MILLION, std::sqrt(var / v.size()) / MILLION,
                             pct(50.) / MILLION, pct(95.) / MILLION, pct(99.) / MILLION, v.back() / MILLION);
             };
-            summarize("frameTime", frameTimeSamples, true);
-            summarize("cpuWork", frameTimeSamples, false);
+            summarize("frameTime", frameTimeSamples, &FrameTimeSample::frameTime);
+            summarize("cpuWork", frameTimeSamples, &FrameTimeSample::elapsed);
+            summarize("gpuWork", frameTimeSamples, &FrameTimeSample::gpu);
             utils::info("FRAME_TIMES: wrote %zu samples to %s", frameTimeSamples.size(), frameTimesLogEnv);
         }
     }
+
+    frameLogFlush();
 
     windowSystemHide();
     utils::gotoSleepMS(200);

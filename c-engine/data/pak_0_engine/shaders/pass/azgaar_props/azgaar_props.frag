@@ -114,6 +114,33 @@ void main() {
     vec3 sunColor = sceneBuffer.directionalLight.color.rgb
                   * sceneBuffer.directionalLight.direction.w;
 
+    // ── Canopy light compensation ────────────────────────────────────────────
+    // A generated tree's crown is thousands of thin, randomly oriented,
+    // alpha-masked cards.  Three properties of this engine's lighting make them
+    // read far darker and cooler than the ez-tree viewer the generator is ported
+    // from:
+    //   * LightSystem stores the sun as (colour / |colour|) x min(|colour|, 5).
+    //     For the current IBL that divides by the norm (9.78) instead of the
+    //     strongest channel (5.85), so the sun lands at ~2.85 where the
+    //     reference viewer's intensity-5 sun is ~5.0;
+    //   * that extracted sun is neutral-to-cool (~0.57,0.57,0.60), while the
+    //     reference deliberately lights its trees with a warm 0xffe5b0 sun;
+    //   * the cascaded shadow map resolves the cards against each other, so the
+    //     canopy interior self-shadows to black (the reference's 512px shadow map
+    //     cannot resolve them at all, so its leaves stay lit).
+    // All three are world-wide grade choices, so instead of re-lighting the whole
+    // scene they are compensated here, for the canopy species only.  Grass (0),
+    // reeds (9) and flowers (12) are ground-level and tuned separately, and the
+    // solid props (rock, hut, tower, dock, ...) must keep the scene's lighting
+    // exactly.  Dead tree (8) is bare bark, so it is excluded too.
+    // Tuned against the reference screenshot; see plans/eztree-port.md §9.
+    bool   isCanopy       = (inSpecies >= 1u && inSpecies <= 6u) || inSpecies == 10u;
+    const float kCanopySunGain   = 2.1;  // restores the sun the norm-division costs
+    const vec3  kCanopySunTint   = vec3(1.0, 0.90, 0.70);  // the reference's warm sun
+    const float kCanopyShadowLift = 0.6;  // stop the crown self-shadowing to black
+    const vec3  kCanopyAmbientTint = vec3(1.0, 0.95, 0.62);  // warm the fill
+    if (isCanopy) sunColor *= kCanopySunTint * kCanopySunGain;
+
     float NdotL = max(dot(Nlight, sunDir), 0.0);
 
     // Shadows: cascaded directional (trees / props cast onto the vegetation)
@@ -123,6 +150,12 @@ void main() {
     vec4 shadowFull     = sampleShadowFull(inWorldPos, N);
     float contactShadow = sampleContactShadow();
     vec3 shadow         = shadowFull.rgb * contactShadow;
+
+    // A canopy is thousands of thin, overlapping cards, so the cascaded shadow
+    // map resolves them against each other and the interior reads as fully
+    // occluded.  Lifting the sun shadow keeps the dappled pattern (it is a
+    // relative variation) without crushing the crown to black.
+    if (isCanopy) shadow = mix(shadow, vec3(1.0), kCanopyShadowLift);
 
     // Base colour: per-instance tint, multiplied by the per-vertex base-color
     // texture when one is assigned (authored .glb species).  The texture lives
@@ -199,6 +232,12 @@ void main() {
                     clamp(gi.a * sceneBuffer.gi.giIntensity, 0.0, 1.0));
         }
     }
+
+    // Leaf cards are thin and overlap heavily, so a large share of the canopy is
+    // ambient-only.  That ambient comes from the sky IBL, which leaves the crown
+    // cooler than the reference's warm yellow-green; real canopies also get warm
+    // multiple scattering between leaves, which single-bounce IBL does not model.
+    if (isCanopy) ambientDiffuse *= kCanopyAmbientTint;
 
     // Shadow darkening: reduce IBL in cascade-shadowed areas.  Use only the
     // cascade shadow (not contact shadows, which are screen-space and would

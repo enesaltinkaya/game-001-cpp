@@ -9,6 +9,7 @@
 #include "renderer/vulkan/pipeline/VulkanPipe.h"
 #include "renderer/vulkan/scene/VulkanScene.h"
 #include "renderer/vulkan/scene/VulkanVisibleScenes.h"
+#include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
 #include "renderer/vulkan/resources/VulkanFrameResources.h"
 
 namespace engine {
@@ -193,6 +194,10 @@ void VulkanScenePass::update() {
                                           sizeof(SceneDrawIndexedCommand));
         }
     }
+
+    // Grass blades shade into the same G-buffer.  Their depth went in with the
+    // pre-pass, so - like the meshes above - this draws depth-test only.
+    vulkanGrassDrawScene();
 
     vulkanEndRender(cmd);
     vulkanEndProfile(cmd, &scenePipe.profile, 0);

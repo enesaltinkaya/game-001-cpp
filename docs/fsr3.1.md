@@ -221,6 +221,30 @@ includable from C11 code (committed in git):
   `wchar_t` inflation, same pattern as the CACAO bump; the SDK's
   `FFX_STATIC_ASSERT` in `ffxSpdContextCreate` catches regressions).
 
+### `sdk/include/FidelityFX/host/ffx_cacao.h` (C-call round, game-002)
+
+- Upstream declares the CACAO entry points without an `extern "C"` block, so
+  the archive exports Itanium-mangled names (`_Z21ffxCacaoContextCreate…`)
+  that a C caller cannot resolve — unlike `ffx_fsr3upscaler.h`, which already
+  guards its declarations. Wrapped the whole header body (after the
+  `ffx_interface.h` include) in `#if defined(__cplusplus) extern "C" {` /
+  `}` , same pattern as `ffx_fsr3upscaler.h`. `ffx_cacao.o` +
+  `ffx_cacao_shaderblobs.o` were recompiled against the patched header and
+  swapped into both archives; the public symbols are now plain C names, while
+  the component-internal helpers (`ffxCacaoUpdateConstants`,
+  `ffxCacaoUpdateBufferSizeInfo`) stay C++-mangled and keep linking against
+  the untouched objects.
+
+### `sdk/include/FidelityFX/host/ffx_util.h` (C-call round, game-002)
+
+- `FFX_PI` / `FFX_EPSILON` are file-scope `const float` objects. In C++
+  `const` implies internal linkage, so every translation unit gets its own
+  copy; in C they get external linkage and two engine translation units that
+  include the FFX headers collide at link time
+  (`multiple definition of 'FFX_PI'`). The definitions are now
+  `#if defined(__cplusplus)` const objects / `#else` macros, so C callers get
+  the same spelling with no symbols emitted.
+
 ### `sdk/src/backends/vk/ffx_vk.cpp` (SPD round)
 
 - Global descriptor pool `poolSizeCount` 5 → 6: upstream declares 6 pool

@@ -17,6 +17,7 @@
 #include "ecs/system/mesh/MeshSystem.h"
 #include "ecs/system/heightmap/HeightmapTerrain.h"
 #include "renderer/Renderer.h"
+#include "perf/FrameLog.h"
 #include "timer/Timer.h"
 
 namespace engine {
@@ -99,6 +100,7 @@ void ecsPreUpdate(void) {  // runs every frame
 }
 
 static void ecsUpdateForTimer(void) {
+    frameLogUpdateSubstep();
     const i32 n = static_cast<i32>(ecs.systems.size());
     for (i32 i = 0; i < n; i++) {
         systemUpdate(ecs.systems[i]);

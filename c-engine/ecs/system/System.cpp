@@ -1,36 +1,54 @@
 #include "ecs/system/System.h"
 #include "ecs/Ecs.h"
+#include "perf/FrameLog.h"
 
 namespace engine {
 void systemPreUpdate(System* system) {
+    bool timed = ecs.showStats || frameLogActive();
     if (ecs.showStats) {
         system->cpuElapsedLastFrame = system->cpuElapsed;
         system->cpuElapsed          = 0;
-        double start                = utils::nanos();
-        system->preUpdate();
-        system->cpuElapsed += utils::nanos() - start;
-    } else {
-        system->preUpdate();
+    }
+    double start = timed ? utils::nanos() : 0;
+    system->preUpdate();
+    if (timed) {
+        double dt = utils::nanos() - start;
+        if (ecs.showStats) {
+            system->cpuElapsed += dt;
+        }
+        if (frameLogActive()) {
+            frameLogAccumSystem(system, dt, 0);
+        }
     }
 }
 
 void systemUpdate(System* system) {
-    if (ecs.showStats) {
-        double start = utils::nanos();
-        system->update();
-        system->cpuElapsed += utils::nanos() - start;
-    } else {
-        system->update();
+    bool timed = ecs.showStats || frameLogActive();
+    double start = timed ? utils::nanos() : 0;
+    system->update();
+    if (timed) {
+        double dt = utils::nanos() - start;
+        if (ecs.showStats) {
+            system->cpuElapsed += dt;
+        }
+        if (frameLogActive()) {
+            frameLogAccumSystem(system, dt, 1);
+        }
     }
 }
 
 void systemPostUpdate(System* system) {
-    if (ecs.showStats) {
-        double start = utils::nanos();
-        system->postUpdate();
-        system->cpuElapsed += utils::nanos() - start;
-    } else {
-        system->postUpdate();
+    bool timed = ecs.showStats || frameLogActive();
+    double start = timed ? utils::nanos() : 0;
+    system->postUpdate();
+    if (timed) {
+        double dt = utils::nanos() - start;
+        if (ecs.showStats) {
+            system->cpuElapsed += dt;
+        }
+        if (frameLogActive()) {
+            frameLogAccumSystem(system, dt, 2);
+        }
     }
 }
 }  // namespace engine
