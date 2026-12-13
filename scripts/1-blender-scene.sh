@@ -87,7 +87,7 @@ convertBlendFile /home/enes/Projects/assets/Scenes/Characters/animations.blend
 # convertBlendFile /home/enes/Projects/assets/Scenes/test.blend
 convertBlendFile /home/enes/Projects/assets/Scenes/test2.blend
 convertBlendFile /home/enes/Projects/assets/Scenes/test3.blend
-# props models (deciduous etc.) are packed by 2-blender-props.sh (near + far LOD)
+# authored prop models are packed by 2-blender-props.sh (near + far LOD)
 
 
 # [enes@enes game-001]$ /home/enes/Projects/c/cpp-thirdparty/meshoptimizer/git/build-linux/gltfpack -h

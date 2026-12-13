@@ -163,7 +163,7 @@ void main() {
     accumulated *= phase * sunIntensity * sunElevFade;
 
     /* Safety clamp. */
-    accumulated = min(accumulated, sunColor * sunIntensity * 0.25);
+    accumulated = min(accumulated, sunColor * sunIntensity * 0.10);
 
     imageStore(storageImages[nonuniformEXT(pc.outputIndex)],
                coord, vec4(accumulated, 1.0));

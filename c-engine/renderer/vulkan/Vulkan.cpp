@@ -434,7 +434,7 @@ void vulkanPostUpdate(void) {
 
         for (size_t i = 0; i < renderer.passes.size(); i++) {
             vulkanResetProfile(vulkan.currentCmd, &passProfiles[i], 1);
-            vulkanResetProfileStats(vulkan.currentCmd, &passProfiles[i], 1);
+            vulkanResetProfileStats(vulkan.currentCmd, &passProfiles[i], ecs.showStats);
         }
 
         /* ENGINE_VRAM_REPORT=<frame>: dump the device memory before the
@@ -455,9 +455,9 @@ void vulkanPostUpdate(void) {
 
         for (size_t i = 0; i < renderer.passes.size(); i++) {
             vulkanBeginProfile(vulkan.currentCmd, &passProfiles[i], 1);
-            vulkanBeginProfileStats(vulkan.currentCmd, &passProfiles[i], 1);
+            vulkanBeginProfileStats(vulkan.currentCmd, &passProfiles[i], ecs.showStats);
             systemUpdate(renderer.passes[i]);
-            vulkanEndProfileStats(vulkan.currentCmd, &passProfiles[i], 1);
+            vulkanEndProfileStats(vulkan.currentCmd, &passProfiles[i], ecs.showStats);
             vulkanEndProfile(vulkan.currentCmd, &passProfiles[i], 1);
         }
 

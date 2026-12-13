@@ -20,25 +20,14 @@ Generated species today: `conifer`, `conifer_far`, `deciduous`, `deciduous_far`,
 `shrub`, `dead_tree` (4 variants each, near/far sharing seeds so the LOD
 cross-fade stays coherent).
 
-**Switching back to the authored models.** The Blender `deciduous.dat` /
-`deciduous_far.dat` are back in the repo at
-`c-game/data/pak_1/models/props/` and packed into pak_1, but they are **not
-loaded by default**. Set `ENGINE_DECIDUOUS_AUTHORED=1` to load them instead of
-the procedural trees:
-
-```bash
-ENGINE_DECIDUOUS_AUTHORED=1 ./scripts/run.sh play hidden screenshot /tmp2/authored.jpg
-```
-
-`deciduousAuthored()` in `AzgaarProps.cpp` reads the variable once and caches
-it, because the model loader and the variant table both consult it and the
-scene load is asynchronous — a value that could change mid-run would desync
-them. With it on, `propsTreeSpec()` returns nullptr for the deciduous species
-so the variant table takes its counts from the parsed scenes (6 near + 6 far
-variants) and the generated meshes are skipped entirely; with it off the loader
-returns early and the 4 generated variants are used. The old cylinder + sphere
-`buildDeciduous()` stays as the fallback for authored mode when the `.dat` is
-missing.
+**Authored models removed.** The Blender `deciduous.dat` / `deciduous_far.dat`
+and the `ENGINE_DECIDUOUS_AUTHORED=1` switch that loaded them are gone: the
+deciduous species are procedural only. The old A/B path (an async scene load,
+a ready-callback that rebuilt the variant table, and the cylinder + sphere
+`buildDeciduous()` fallback) was deleted along with it, so the variant table is
+now built once at `azgaarPropsInit()`. The leaf / pod / bark card textures in
+`c-game/data/pak_1/images/tree-textures/` were extracted from that GLB and are
+still used by the generator.
 
 Source studied: `https://github.com/dgreenheck/ez-tree` (MIT, © 2024 Daniel
 Greenheck), cloned to `/home/enes/Projects/c/cpp-thirdparty/eztree`, HEAD
@@ -734,3 +723,49 @@ the oak sprig and `AspenMedium` with the oak sprig too.  Upstream picks the spri
 by preset (`leaves.type`: ash / oak / aspen / pine) and ships all four at
 `https://eztree.dev/textures/leaves/<type>.png` (MIT).  Making the sprite follow
 the preset needs `aspen.png` added to `c-game/data/pak_1/images/tree-textures/`.
+
+---
+
+## 12. Leaf budget cut for frame time (stride 3/6 → 5/10)
+
+Trees were the frame's largest single pass.  Measured on the parked camera
+(savanna: 2 near-LOD trees at ~25 m, several dozen far-LOD trees at 60–200 m),
+avg of 600 frames via `ENGINE_LOG_PASS_GPU=1`:
+
+| near / far `leafStride` | `azgaar_props` | `depth` | `shadow` | frame total | fps |
+|---|---|---|---|---|---|
+| 3 / 6 (was shipped) | 1.67 ms | 0.74 | 0.28 | 6.75 ms | 147 |
+| 4 / 8 | 1.30 ms | 0.64 | 0.24 | 6.26 ms | 159 |
+| **5 / 10 (now shipped)** | **1.12 ms** | 0.59 | 0.22 | **5.97 ms** | **165** |
+| 6 / 12 | 1.00 ms | 0.56 | 0.21 | 5.85 ms | 166 |
+| 7 / 13 | 0.94 ms | 0.54 | 0.20 | 5.73 ms | 173 |
+| 9 / 17 | 0.81 ms | 0.50 | 0.19 | 5.60 ms | 178 |
+
+Leaf cards are the whole cost: they are alpha-tested discards in **three** passes
+(colour, depth/velocity prepass, CSM shadow), so cutting them moves `depth` and
+`shadow` too, not just `azgaar_props`.  `leafScale` is deliberately untouched —
+coverage is `cards × leafScale²`, so scaling cards up to "compensate" buys back
+exactly the fragment cost that thinning removed.
+
+**Why 5 / 10 rather than one stride for both LODs:** the two tiers are judged
+differently.  The near LOD only renders inside `PROPS_LOD_SWITCH` (55 m), where the
+crown is large on screen and inspectable, so it keeps the denser value; the far LOD
+runs out to `kCullDist` (800 m), where a crown is a few dozen pixels and the extra
+cards are almost pure overdraw.  Cropped screenshots across that table (taken by
+driving `ENGINE_TREE_LEAF_DENSITY`, which divides both strides) show the silhouette
+holding essentially unchanged from 3/6 through 5/10, still acceptable at 6/12, and
+reading see-through with the twigs clearly visible against the sky by 9/17.  The
+rows below 5/10 buy 1–13 more fps in this open scene for thinner crowns, so the cut
+stops at 5/10.
+
+Against upstream that is ~20% of the near card count and ~17% of the far one; the
+crown is still thinnest in the far tier, where it matters least.  The saving scales
+with tree count, so a closed forest gains much more than this open scene shows.
+
+**Not touched (same lever, unverified here):** `kConiferSpec` /
+`kConiferFarSpec` (`leafStride 4` both tiers) and `kShrubSpec` (`5`).  Conifers are
+cheaper per tree than the deciduous near LOD (~1.2k cards vs ~2.1k) but their far
+LOD carries `leafScale 1.9`, i.e. 3.6× the card area of the deciduous far LOD, so a
+taiga scene is where that would bite.  No conifers are in the parked view, so they
+were left alone rather than tuned blind — park the player in a conifer biome and
+the same two numbers are the dial.
