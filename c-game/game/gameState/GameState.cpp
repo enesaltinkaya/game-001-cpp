@@ -287,11 +287,9 @@ void gameStateGameplayEnter(void) {
     engine::systemAdd(gameSystem.priority + 1, &azgaarCellTrackerSystem);
     if (hideGameplayGui) {
         // Automated runs: keep frames free of UI overlays. The always-on
-        // debug GUIs registered earlier (renderer init / map load) are
-        // removed; hud/compass/zone simply aren't added.
-        engine::guiManagerRemoveGuiNextFrame(&cameraGui);
-        engine::guiManagerRemoveGuiNextFrame(&playerGui);
-        engine::guiManagerRemoveGuiNextFrame(&playerActionsGui);
+        // debug GUIs registered earlier (renderer init) are removed;
+        // hud/compass/zone simply aren't added. The camera, player and
+        // player-actions panels are off by default, so nothing to drop here.
         engine::guiManagerRemoveGuiNextFrame(&engine::rmluiShowFpsGui);
     } else {
         engine::guiManagerAddGuiNextFrame(&hud);
@@ -347,6 +345,14 @@ void gameStateGameplayExit(void) {
 }
 
 void gameStateGameplayPreUpdate(void) {
+    // Camera, player and player-actions panels are hidden by default;
+    // Ctrl+Shift+P shows or hides all three of them together.
+    if (engine::input.ctrl && engine::input.shift && engine::input.pressed == KEY_P) {
+        cameraGuiToggle();
+        playerGuiToggle();
+        playerActionsGuiToggle();
+    }
+
     if (engine::input.pressed == KEY_ESCAPE) {
         // Only add if no menu is showing: while the pause menu or the settings
         // chain is open (settingsGui stays registered — sub-pages only hide its

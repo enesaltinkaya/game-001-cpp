@@ -11,4 +11,6 @@ public:
 };
 
 extern PlayerActionsGui playerActionsGui;
+
+void playerActionsGuiToggle(void);
 }  // namespace game

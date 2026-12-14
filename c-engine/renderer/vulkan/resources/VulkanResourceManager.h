@@ -101,7 +101,8 @@ void addBufferGarbage(VulkanBuffer* buffer, VkFence fence, std::atomic<bool>* su
 void addImageGarbage(VulkanImage* image, VkFence fence, std::atomic<bool>* submitted);
 void addCommandGarbage(VulkanCommand* command);
 void vulkanCleanupGarbage(void);
-void vulkanResourceSetLightBuffers(u64 gridAddress, u64 indexAddress);
+void vulkanResourceSetLightBuffers(u64 gridAddress, u64 indexAddress,
+                                   u32 tileCountX, u32 tileCountY);
 VkSampler vulkanGetLinearSampler(void);
 /* The global sampler at one of the SAMPLER_* indices above (see the array in
  * globalset.shader). Needed by code that builds its own descriptor sets rather
@@ -217,18 +218,6 @@ struct VulkanWeatherData {
 };
 void vulkanResourceSetWeather(const VulkanWeatherData* data);
 VulkanWeatherData vulkanResourceGetWeatherData(void);
-
-/* Must match GiData in globalset.shader (std430 layout).  Written per
- * frame by the GI pass (VulkanGiPass) BEFORE the scene/props passes' GPU
- * work runs: giImageIndex points at the PREVIOUS frame's temporal GI
- * history (the GI pass runs after them in the pass list), 0xFFFFFFFFu =
- * absent sentinel; giIntensity is the ENGINE_GI_INTENSITY master knob. */
-struct VulkanGiData {
-    u32   giImageIndex = 0xFFFFFFFFu;
-    float giIntensity  = 1.0f;
-    u32   giPad[2]     = {0, 0};
-};
-void vulkanResourceSetGiData(const VulkanGiData* gi);
 
 #define VULKAN_MAX_CAMERA_OCCLUDERS 16
 void vulkanResourceSetCameraOccluders(const u32* entities, const float* alphas, u32 count);

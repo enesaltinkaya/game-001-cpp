@@ -34,7 +34,8 @@ static VulkanBuffer lightIndexBuffer;
 static char         buffersReady;
 static u32          allocatedTileCount;
 
-static void createBuffers(u32 tileCount) {
+static void createBuffers(u32 tileCountX, u32 tileCountY) {
+    u32 tileCount = tileCountX * tileCountY;
     if (buffersReady && allocatedTileCount >= tileCount) return;
 
     if (buffersReady) {
@@ -58,9 +59,13 @@ static void createBuffers(u32 tileCount) {
                               (u64)tileCount * MAX_LIGHTS_PER_TILE * sizeof(u32),
                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 
-    /* Upload addresses so all shaders can reach them via AddressBuffer */
+    /* Upload addresses so all shaders can reach them via AddressBuffer. The
+     * grid layout travels with them: the forward+ traversal indexes the grid
+     * with these numbers, never with one re-derived from the live viewport. */
     vulkanResourceSetLightBuffers(lightGridBuffer.address,
-                                  lightIndexBuffer.address);
+                                  lightIndexBuffer.address,
+                                  tileCountX,
+                                  tileCountY);
     buffersReady       = 1;
     allocatedTileCount = tileCount;
 
@@ -78,8 +83,7 @@ void VulkanLightCullingPass::preUpdate() {
     if (!vulkan.skipFrame && window.renderWidth > 0 && window.renderHeight > 0) {
         u32 tileCountX = ((u32)window.renderWidth  + 15u) / 16u;
         u32 tileCountY = ((u32)window.renderHeight + 15u) / 16u;
-        u32 tileCount  = tileCountX * tileCountY;
-        if (tileCount > 0) createBuffers(tileCount);
+        if (tileCountX > 0 && tileCountY > 0) createBuffers(tileCountX, tileCountY);
     }
 
     vulkanResetProfile(vulkan.currentCmd, &pipe.profile, 0);
@@ -97,7 +101,7 @@ void VulkanLightCullingPass::update() {
     u32 tileCount  = tileCountX * tileCountY;
 
     if (tileCountX == 0 || tileCountY == 0) return;
-    if (!buffersReady || allocatedTileCount < tileCount) createBuffers(tileCount);
+    if (!buffersReady || allocatedTileCount < tileCount) createBuffers(tileCountX, tileCountY);
 
     VulkanCommand* cmd  = vulkan.currentCmd;
     VulkanImage*  depth = vulkanFrameResourcesGetDepth();

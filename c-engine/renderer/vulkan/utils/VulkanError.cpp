@@ -31,6 +31,8 @@ int vulkanCheckQueueError(VkResult result, const char* op) {
     }
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
         utils::warn("vulkanCheckQueueError: %s → %d (swapchain out of date)", op, result);
+        /* Abort the current frame (there is no valid image/submit for it) and
+         * ask for a rebuild, which happens at the next vulkanSwapchainBegin(). */
         vulkan.skipFrame = 1;
         vulkanSwapchainRecreate();
         return 0;

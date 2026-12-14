@@ -28,6 +28,7 @@ VulkanRmluiPass::VulkanRmluiPass() : System("rmlui") {}
 ////////////////////////////////////////////////////////////////////
 #define RML_BUFFER_SIZE (1024L * 1024 * 5)
 #define MAX_CACHED_RML_GEOMETRY 1000
+#define MAX_RML_DRAW_COMMANDS 2048
 std::unordered_map<uintptr_t, void*> rmlManagedTextures;
 
 typedef struct RmlInstanceData {
@@ -57,17 +58,25 @@ static void createBuffers(void);
 static void createPipeline(void);
 static void freeRemovedGeometries(void);
 
+// A run of consecutive draw commands that share one scissor state. RmlUi
+// submits geometry in document/stacking order; each time the scissor state
+// changes a new batch starts, so the batches replay in submission order.
+typedef struct RmlDrawBatch {
+    int scissorEnabled;
+    int x, y, w, h;
+    u32 first, count;
+} RmlDrawBatch;
+
 static std::vector<uintptr_t> geometriesToRemove;
 static VulkanPipe pipeline;
 
 static VulkanBuffer vertexBuffer;
 static VulkanBuffer indexBuffer;
 static VulkanBuffer instanceBuffer;
-static VulkanBuffer indirectDrawScissor[FRAMES_IN_FLIGHT];
-static VulkanBuffer indirectDrawNoScissor[FRAMES_IN_FLIGHT];
+static VulkanBuffer indirectDraw[FRAMES_IN_FLIGHT];
 
-static std::vector<VkDrawIndexedIndirectCommand> drawCommandsScissor;
-static std::vector<VkDrawIndexedIndirectCommand> drawCommandsNoScissor;
+static std::vector<VkDrawIndexedIndirectCommand> drawCommands;
+static std::vector<RmlDrawBatch> drawBatches;
 
 static int viewportW, viewportH;
 static int scissorEnabled, scissorX, scissorY, scissorW, scissorH;
@@ -97,12 +106,9 @@ void createBuffers(void) {
     pushConstant.instanceBuffer = instanceBuffer.address;
 
     for (i32 i = 0, si = FRAMES_IN_FLIGHT; i < si; i++) {
-        indirectDrawScissor[i]   = vulkanCreateCpuBuffer("rmlIndirectScissor",
-                                                         sizeof(VkDrawIndexedIndirectCommand) * 500,
-                                                         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
-        indirectDrawNoScissor[i] = vulkanCreateCpuBuffer("rmlIndirectNoScissor",
-                                                         sizeof(VkDrawIndexedIndirectCommand) * 500,
-                                                         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+        indirectDraw[i] = vulkanCreateCpuBuffer("rmlIndirect",
+                                                sizeof(VkDrawIndexedIndirectCommand) * MAX_RML_DRAW_COMMANDS,
+                                                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
     }
 }
 
@@ -126,8 +132,6 @@ void rmlEndFrame(void) {
     if (vulkan.skipFrame) {
         return;
     }
-    assert(static_cast<i32>(drawCommandsNoScissor.size()) > 500 || "syke!");
-    assert(static_cast<i32>(drawCommandsScissor.size()) > 500 || "syke!");
 
     VulkanCommand* cmd = vulkan.currentCmd;
     vulkanBeginProfile(cmd, &pipeline.profile, 0);
@@ -140,40 +144,33 @@ void rmlEndFrame(void) {
                       .pipe   = &pipeline,
                       .color1 = vulkanSwapchain.currentSwapchainImage);
 
-    if (static_cast<i32>(drawCommandsNoScissor.size()) > 0) {
-        vulkanScissor(cmd, 0, 0, window.width, window.height);
-        vulkanCopy(.target.buf  = &indirectDrawNoScissor[renderer.flightIndex],
-                   .source.data = drawCommandsNoScissor.data(),
-                   .size = static_cast<u32>(sizeof(VkDrawIndexedIndirectCommand) * static_cast<i32>(drawCommandsNoScissor.size())));
-        vulkanDrawIndexedIndirect(cmd,
-                                  &indirectDrawNoScissor[renderer.flightIndex],
-                                  static_cast<i32>(drawCommandsNoScissor.size()),
-                                  sizeof(VkDrawIndexedIndirectCommand));
-        drawCalls += static_cast<i32>(drawCommandsNoScissor.size());
-        instanceCount += static_cast<i32>(drawCommandsNoScissor.size());
-    }
+    if (static_cast<i32>(drawCommands.size()) > 0) {
+        vulkanCopy(.target.buf  = &indirectDraw[renderer.flightIndex],
+                   .source.data = drawCommands.data(),
+                   .size = static_cast<u32>(sizeof(VkDrawIndexedIndirectCommand) * static_cast<i32>(drawCommands.size())));
 
-    if (static_cast<i32>(drawCommandsScissor.size()) > 0) {
-        vulkanScissor(cmd, scissorX, scissorY, scissorW, scissorH);
-
-        vulkanCopy(.target.buf  = &indirectDrawScissor[renderer.flightIndex],
-                   .source.data = drawCommandsScissor.data(),
-                   .size = static_cast<u32>(sizeof(VkDrawIndexedIndirectCommand) * static_cast<i32>(drawCommandsScissor.size())));
-
-        vulkanDrawIndexedIndirect(cmd,
-                                  &indirectDrawScissor[renderer.flightIndex],
-                                  static_cast<i32>(drawCommandsScissor.size()),
-                                  sizeof(VkDrawIndexedIndirectCommand));
-        drawCalls += static_cast<i32>(drawCommandsScissor.size());
-        instanceCount += static_cast<i32>(drawCommandsScissor.size());
+        for (const RmlDrawBatch& batch : drawBatches) {
+            if (batch.scissorEnabled) {
+                vulkanScissor(cmd, batch.x, batch.y, batch.w, batch.h);
+            } else {
+                vulkanScissor(cmd, 0, 0, window.width, window.height);
+            }
+            vulkanDrawIndexedIndirect(cmd,
+                                      &indirectDraw[renderer.flightIndex],
+                                      batch.count,
+                                      sizeof(VkDrawIndexedIndirectCommand),
+                                      static_cast<u64>(batch.first) * sizeof(VkDrawIndexedIndirectCommand));
+        }
+        drawCalls     += static_cast<i32>(drawCommands.size());
+        instanceCount += static_cast<i32>(drawCommands.size());
     }
     vulkanEndRender(cmd);
 
     vulkanEndProfile(vulkan.currentCmd, &pipeline.profile, 0);
     elapsedGPU = pipeline.profile.elapsed;
 
-    drawCommandsNoScissor.clear();
-    drawCommandsScissor.clear();
+    drawCommands.clear();
+    drawBatches.clear();
 }
 
 uintptr_t rmlLoadTexture(int* outX, int* outY, const char* path) {
@@ -331,11 +328,33 @@ void rmlRenderGeometry(uintptr_t rmlGeometryHandle,
     };
     triangleCount += rmlGeometry->numIndices / 3;
 
-    if (scissorEnabled) {
-        drawCommandsScissor.push_back(command);
-    } else {
-        drawCommandsNoScissor.push_back(command);
+    if (static_cast<i32>(drawCommands.size()) >= MAX_RML_DRAW_COMMANDS) {
+        static char warned;
+        if (!warned) {
+            warned = 1;
+            utils::warn("rmlui: draw command buffer overflow (%d), dropping geometry", MAX_RML_DRAW_COMMANDS);
+        }
+        return;
     }
+
+    // Start a new batch whenever the scissor state changed, so replay keeps
+    // RmlUi's submission order (documents and clipped children in order).
+    bool newBatch = drawBatches.empty();
+    if (!newBatch) {
+        const RmlDrawBatch& last = drawBatches.back();
+        newBatch                 = !(last.scissorEnabled == scissorEnabled &&
+                                     (!scissorEnabled || (last.x == scissorX && last.y == scissorY &&
+                                                          last.w == scissorW && last.h == scissorH)));
+    }
+    if (newBatch) {
+        drawBatches.push_back(
+            RmlDrawBatch{scissorEnabled, scissorX, scissorY, scissorW, scissorH,
+                         static_cast<u32>(drawCommands.size()), 1});
+    } else {
+        drawBatches.back().count++;
+    }
+
+    drawCommands.push_back(command);
 }
 
 void rmlEnableScissorRegion(char enable) {
@@ -395,8 +414,7 @@ void VulkanRmluiPass::removed() {
     vulkanDestroyBuffer(&indexBuffer, NULL);
     vulkanDestroyBuffer(&instanceBuffer, NULL);
     for (i32 i = 0, si = FRAMES_IN_FLIGHT; i < si; i++) {
-        vulkanDestroyBuffer(&indirectDrawScissor[i], NULL);
-        vulkanDestroyBuffer(&indirectDrawNoScissor[i], NULL);
+        vulkanDestroyBuffer(&indirectDraw[i], NULL);
     }
 
     vulkanDestroyPipe(&pipeline);

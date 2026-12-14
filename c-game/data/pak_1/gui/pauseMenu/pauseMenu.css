@@ -1,13 +1,13 @@
 body {
   position: absolute;
-  width: 450dp;
+  width: 600dp;
   height: 100%;
   right: 0;
   z-index: 30;
   flex-direction: column;
   opacity: 1;
   display: flex;
-  background-color: #0000009f;
+  background-color: #000000fc;
   color: white;
 }
 

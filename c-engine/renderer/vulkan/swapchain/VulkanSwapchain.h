@@ -24,5 +24,8 @@ void vulkanSwapchainEnd(void);
 // (flightIndex only advances on the next postUpdate), so callers can
 // synchronously consume readbacks recorded into that frame's command buffer.
 void vulkanSwapchainWaitCurrentFlight(void);
+/* Ask for the swapchain (and everything sized from it) to be rebuilt at the
+ * next safe point — the top of vulkanSwapchainBegin(), which drains the device
+ * first. It does not block and it does not skip the current frame. */
 void vulkanSwapchainRecreate(void);
 }  // namespace engine

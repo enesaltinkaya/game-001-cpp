@@ -4,6 +4,7 @@
 #include "loadingAzgaar/LoadingAzgaar.h"
 #include "ecs/system/System.h"
 #include "player/Player.h"
+#include "renderer/gui/rmlui/GuiManagerRmlUi.h"
 #include "rmlui/wrapper/src/crmlui.h"
 
 namespace game {
@@ -40,6 +41,7 @@ void PlayerGui::added() {
 void PlayerGui::removed() {
     rmlUnloadDocument(document);
     rmlUnloadModel(model);
+    document = nullptr;
 }
 
 void PlayerGui::update() {
@@ -70,5 +72,13 @@ void PlayerGui::update() {
 
     lastShown = now;
     rmlUpdateDirtyAll(model);
+}
+
+void playerGuiToggle(void) {
+    if (document) {
+        engine::guiManagerRemoveGuiNextFrame(&playerGui);
+    } else {
+        engine::guiManagerAddGuiNextFrame(&playerGui);
+    }
 }
 }  // namespace game

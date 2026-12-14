@@ -45,7 +45,7 @@ so they stay diffable against a new tag:
 
 Upstream's `ao*.hlsl` (Ditto Relight — SSAO + one-bounce GI) are deliberately
 **not** vendored: it is a separate feature crammed into an upscaler, it runs at
-render resolution before the upscale, and the engine already has AO/GI passes.
+render resolution before the upscale, and the engine already has an AO pass.
 
 ## Compiler
 

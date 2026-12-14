@@ -3,14 +3,9 @@
 #include "ecs/Ecs.h"
 #include "ecs/system/System.h"
 #include "events/Events.h"
-#include "renderer/gui/rmlui/GuiManagerRmlUi.h"
-#include "c-game/game/cameraGui/CameraGui.h"
 #include "c-game/game/loadingAzgaar/LoadingAzgaar.h"
-#include "c-game/game/playerGui/PlayerGui.h"
-#include "c-game/game/playerActionsGui/PlayerActionsGui.h"
 
 namespace game {
-static void onAzgaarMapLoaded(void* _);
 
 GameSystem gameSystem;
 
@@ -24,20 +19,9 @@ static void autoEnter(void*) {
 static void gameRendererInitialized(void* _) {
     static_cast<void>(_);
     // futureTaskAdd(500, autoEnter, nullptr);
-    engine::guiManagerAddGuiNextFrame(&cameraGui);
-    engine::guiManagerAddGuiNextFrame(&playerGui);
-}
-
-// The player actions GUI is only useful once the Azgaar map is loaded, so add
-// it when the "azgaarMapLoaded" signal fires instead of at renderer init
-// (which would show it over the main menu). The flag guards against aw
-// second Azgaar load re-adding an already-active GUI (addGui does not dedupe).
-static char playerActionsGuiAdded;
-
-static void onAzgaarMapLoaded(void* _) {
-    if (playerActionsGuiAdded) return;
-    playerActionsGuiAdded = 1;
-    engine::guiManagerAddGuiNextFrame(&playerActionsGui);
+    // The camera, player and player-actions panels are hidden by default;
+    // Ctrl+Shift+P toggles all three during gameplay (see
+    // gameStateGameplayPreUpdate).
 }
 
 // The retained Azgaar world is only released through the loading state's exit
@@ -64,7 +48,6 @@ void AzgaarWorldCleanupSystem::removed() {
 void GameSystem::added() {
     gameStateInit();
     utils::signalSubscribe("rendererInitialized", gameRendererInitialized);
-    utils::signalSubscribe("azgaarMapLoaded", onAzgaarMapLoaded);
     engine::systemAddNow(10500, &azgaarWorldCleanupSystem);
 }
 

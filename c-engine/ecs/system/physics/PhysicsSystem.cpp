@@ -59,7 +59,7 @@ void PhysicsSystem::preUpdate() {
     }
 
     // Raycast probe: prints the surface the camera is looking at. On F1 rather
-    // than P because Ctrl+Shift+P is the pass-stats GUI toggle.
+    // than P because Ctrl+Shift+V is the pass-stats GUI toggle.
     if (input.ctrl && input.shift && input.pressed == KEY_F1) {
         Entity* cameraEntity = cameraGetEntity();
         Transform* transform = getComponent(cameraEntity->scene, Transform, cameraEntity->id);

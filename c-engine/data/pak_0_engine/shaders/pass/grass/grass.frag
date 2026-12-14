@@ -246,21 +246,6 @@ void main() {
             else
                 irradiance = grassSampleEnvironment(N, sceneBuffer.ibl.environmentMapMaxLod);
             ambientDiffuse = kD_ibl * irradiance * baseColor / PI * iblIntensity;
-
-            // Screen-space GI history (previous frame), same treatment as
-            // scene.frag / azgaar_props.frag: mix over the IBL diffuse term,
-            // gated by the estimate confidence.
-            if (sceneBuffer.gi.giImageIndex != 0xFFFFFFFFu) {
-                vec2 giUv = gl_FragCoord.xy / sceneBuffer.cameras[0].viewport;
-                vec4 gi   = texture(
-                    sampler2D(textures[nonuniformEXT(sceneBuffer.gi.giImageIndex)],
-                              samplers[SAMPLER_LINEAR]),
-                    giUv);
-                ambientDiffuse =
-                    mix(ambientDiffuse,
-                        kD_ibl * gi.rgb * baseColor / PI * iblIntensity,
-                        clamp(gi.a * sceneBuffer.gi.giIntensity, 0.0, 1.0));
-            }
         }
     }
 

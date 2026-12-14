@@ -16,6 +16,30 @@
 #define LIGHT_SPOT        2
 
 /* -----------------------------------------------------------------------
+ * Tile index for this fragment inside the light grid.
+ *
+ * The grid's dimensions are read from the address buffer, which the culling
+ * pass fills in together with the grid address whenever it (re)allocates the
+ * buffers. They must NOT be re-derived from the live viewport: a graphics
+ * settings change moves the render resolution right away, while the grid is
+ * only resized later (after the deferred swapchain recreate). In between, a
+ * viewport-derived row stride runs past the end of the grid, and the garbage
+ * start index it returns then runs past the index list — a GPU page fault and
+ * a driver reset. Returns false when the grid does not exist yet.
+ * ----------------------------------------------------------------------- */
+bool forwardPlusTileIndex(out uint tileIndex) {
+    uint gridTiles = addressBuffer.lightTileCountX * addressBuffer.lightTileCountY;
+    if (gridTiles == 0u) {
+        tileIndex = 0u;
+        return false;
+    }
+    ivec2 tileCoord = ivec2(gl_FragCoord.xy) / ivec2(16, 16);
+    tileIndex = uint(tileCoord.y) * addressBuffer.lightTileCountX + uint(tileCoord.x);
+    tileIndex = min(tileIndex, gridTiles - 1u);
+    return true;
+}
+
+/* -----------------------------------------------------------------------
  * Distance/spot attenuation for a point or spot light.
  * Out-parameters L (unit vector toward the light). Returns 0 when the
  * light contributes nothing.  Shared by the PBR and diffuse variants so
@@ -141,13 +165,12 @@ vec3 evaluateForwardPlusLights(vec3 worldPos,
                                vec3  B_aniso,
                                float anisotropy) {
     /* Tile index from fragment coordinate */
-    ivec2 tileCoord = ivec2(gl_FragCoord.xy) / ivec2(16, 16);
-    uint  tileCountX = uint((sceneBuffer.cameras[0].viewport.x + 15.0) / 16.0);
-    uint  tileIndex  = uint(tileCoord.y) * tileCountX + uint(tileCoord.x);
+    uint  tileIndex  = 0u;
+    if (!forwardPlusTileIndex(tileIndex)) return vec3(0.0);
 
     uvec2 tileData   = lightGridBuffer.tiles[tileIndex];
     uint  startIndex = tileData.x;
-    uint  lightCount = tileData.y;
+    uint  lightCount = min(tileData.y, uint(MAX_LIGHTS_PER_TILE));
 
     vec3 Lo = vec3(0.0);
 
@@ -175,13 +198,12 @@ vec3 evaluateForwardPlusLights(vec3 worldPos,
 vec3 evaluateForwardPlusLightsDiffuse(vec3 worldPos,
                                       vec3 N,
                                       vec3 baseColor) {
-    ivec2 tileCoord = ivec2(gl_FragCoord.xy) / ivec2(16, 16);
-    uint  tileCountX = uint((sceneBuffer.cameras[0].viewport.x + 15.0) / 16.0);
-    uint  tileIndex  = uint(tileCoord.y) * tileCountX + uint(tileCoord.x);
+    uint tileIndex = 0u;
+    if (!forwardPlusTileIndex(tileIndex)) return vec3(0.0);
 
     uvec2 tileData   = lightGridBuffer.tiles[tileIndex];
     uint  startIndex = tileData.x;
-    uint  lightCount = tileData.y;
+    uint  lightCount = min(tileData.y, uint(MAX_LIGHTS_PER_TILE));
 
     vec3 Lo = vec3(0.0);
 
@@ -213,13 +235,12 @@ vec3 evaluateForwardPlusLightsSpecular(vec3 worldPos,
                                        vec3 N,
                                        vec3 V,
                                        float shininess) {
-    ivec2 tileCoord = ivec2(gl_FragCoord.xy) / ivec2(16, 16);
-    uint  tileCountX = uint((sceneBuffer.cameras[0].viewport.x + 15.0) / 16.0);
-    uint  tileIndex  = uint(tileCoord.y) * tileCountX + uint(tileCoord.x);
+    uint tileIndex = 0u;
+    if (!forwardPlusTileIndex(tileIndex)) return vec3(0.0);
 
     uvec2 tileData   = lightGridBuffer.tiles[tileIndex];
     uint  startIndex = tileData.x;
-    uint  lightCount = tileData.y;
+    uint  lightCount = min(tileData.y, uint(MAX_LIGHTS_PER_TILE));
 
     vec3 Lo = vec3(0.0);
 

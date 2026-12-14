@@ -7,7 +7,6 @@
 #include "renderer/vulkan/pass/ao/VulkanAOPass.h"
 #include "renderer/vulkan/pass/bloom/VulkanBloomPass.h"
 #include "renderer/vulkan/pass/dof/VulkanDofPass.h"
-#include "renderer/vulkan/pass/gi/VulkanGiPass.h"
 #include "renderer/vulkan/pass/lens/VulkanLensPass.h"
 #include "renderer/vulkan/pass/shadow/VulkanShadowPass.h"
 #include "renderer/vulkan/pass/ssr/VulkanSsrPass.h"
@@ -56,6 +55,12 @@ static int lensTaskKey        = -1;
 static int dofTaskKey         = -1;
 static int renderScaleTaskKey = -1;
 
+/* Debounce for every graphics-settings apply. One button press or one slider
+ * step re-arms it, so a burst of input applies once, after the player stops;
+ * it also lets RMLUI write a slider's bound value back before the apply reads
+ * it (see persistAASettings for why reading it immediately is stale). */
+static constexpr double SETTINGS_APPLY_DEBOUNCE_MS = 100.0;
+
 static const char* upscalerNames[] = {
     "Off",
     "Native AA",
@@ -88,7 +93,6 @@ static char* upscalePolicyLabel;
 static char* shadowsLabel;
 static char* ssrLabel;
 static char* aoLabel;
-static char* giLabel;
 static char* bloomLabel;
 static char* lensLabel;
 static char* dofLabel;
@@ -104,7 +108,6 @@ static char upscalePolicyLabelText[192];
 static char shadowsLabelText[16];
 static char ssrLabelText[16];
 static char aoLabelText[16];
-static char giLabelText[16];
 static char bloomLabelText[16];
 static char lensLabelText[16];
 static char dofLabelText[16];
@@ -125,7 +128,6 @@ static int graphicsClose(void* _);
 static int toggleShadows(void* _);
 static int toggleSsr(void* _);
 static int toggleAo(void* _);
-static int toggleGi(void* _);
 static int toggleBloom(void* _);
 static int toggleContactShadow(void* _);
 static int toggleFog(void* _);
@@ -142,7 +144,6 @@ void SettingsGraphicsGui::added() {
     engine::luaRegisterFunction("toggleShadows", toggleShadows);
     engine::luaRegisterFunction("toggleSsr", toggleSsr);
     engine::luaRegisterFunction("toggleAo", toggleAo);
-    engine::luaRegisterFunction("toggleGi", toggleGi);
     engine::luaRegisterFunction("toggleBloom", toggleBloom);
     engine::luaRegisterFunction("toggleLens", toggleLens);
     engine::luaRegisterFunction("lensParamChange", lensParamChange);
@@ -187,7 +188,6 @@ void SettingsGraphicsGui::added() {
     rmlBind(model, "shadowsLabel", &shadowsLabel);
     rmlBind(model, "ssrLabel", &ssrLabel);
     rmlBind(model, "aoLabel", &aoLabel);
-    rmlBind(model, "giLabel", &giLabel);
     rmlBind(model, "bloomLabel", &bloomLabel);
     rmlBind(model, "lensLabel", &lensLabel);
     rmlBind(model, "dofLabel", &dofLabel);
@@ -200,7 +200,7 @@ void SettingsGraphicsGui::added() {
 
 void SettingsGraphicsGui::removed() {
     /* Flush any pending debounced settings before the GUI goes away.
-     * The sliders debounce their apply tasks (500ms); the settings menu
+     * The controls debounce their apply tasks; the settings menu
      * background is opaque, so the player cannot watch the effect live
      * and typically hits BACK within the debounce window. Dropping the
      * tasks here made slider changes (CAS strength, render scale) and the
@@ -259,8 +259,6 @@ static void syncAAUi(void) {
     bloomLabel = bloomLabelText;
     snprintf(contactShadowLabelText, sizeof(contactShadowLabelText), "%s", engine::vulkanContactShadowPassIsDisabled() ? "Off" : "On");
     contactShadowLabel = contactShadowLabelText;
-    snprintf(giLabelText, sizeof(giLabelText), "%s", engine::vulkanGiPassIsDisabled() ? "Off" : "On");
-    giLabel = giLabelText;
     snprintf(lensLabelText, sizeof(lensLabelText), "%s", engine::vulkanLensPassIsDisabled() ? "Off" : "On");
     lensLabel = lensLabelText;
     snprintf(dofLabelText, sizeof(dofLabelText), "%s", engine::vulkanDofPassIsDisabled() ? "Off" : "On");
@@ -297,7 +295,7 @@ static void queueAAPersist(void) {
     if (aaTaskKey != -1) {
         utils::futureTaskRemove(aaTaskKey);
     }
-    aaTaskKey = utils::futureTaskAdd(500, persistAASettings, nullptr);
+    aaTaskKey = utils::futureTaskAdd(SETTINGS_APPLY_DEBOUNCE_MS, persistAASettings, nullptr);
 }
 
 static void applyUpscalerModeLater(void* _) {
@@ -336,7 +334,7 @@ int upscalerPrev(void* _) {
     if (upscalerTaskKey != -1) {
         utils::futureTaskRemove(upscalerTaskKey);
     }
-    upscalerTaskKey = utils::futureTaskAdd(500, applyUpscalerModeLater, nullptr);
+    upscalerTaskKey = utils::futureTaskAdd(SETTINGS_APPLY_DEBOUNCE_MS, applyUpscalerModeLater, nullptr);
     return 0;
 }
 
@@ -349,7 +347,7 @@ int upscalerNext(void* _) {
     if (upscalerTaskKey != -1) {
         utils::futureTaskRemove(upscalerTaskKey);
     }
-    upscalerTaskKey = utils::futureTaskAdd(500, applyUpscalerModeLater, nullptr);
+    upscalerTaskKey = utils::futureTaskAdd(SETTINGS_APPLY_DEBOUNCE_MS, applyUpscalerModeLater, nullptr);
     return 0;
 }
 
@@ -386,7 +384,7 @@ int upscalerProviderPrev(void* _) {
     if (upscalerProviderTaskKey != -1) {
         utils::futureTaskRemove(upscalerProviderTaskKey);
     }
-    upscalerProviderTaskKey = utils::futureTaskAdd(500, applyUpscalerProviderLater, nullptr);
+    upscalerProviderTaskKey = utils::futureTaskAdd(SETTINGS_APPLY_DEBOUNCE_MS, applyUpscalerProviderLater, nullptr);
     return 0;
 }
 
@@ -399,7 +397,7 @@ int upscalerProviderNext(void* _) {
     if (upscalerProviderTaskKey != -1) {
         utils::futureTaskRemove(upscalerProviderTaskKey);
     }
-    upscalerProviderTaskKey = utils::futureTaskAdd(500, applyUpscalerProviderLater, nullptr);
+    upscalerProviderTaskKey = utils::futureTaskAdd(SETTINGS_APPLY_DEBOUNCE_MS, applyUpscalerProviderLater, nullptr);
     return 0;
 }
 
@@ -446,7 +444,7 @@ int renderScaleChange(void* _) {
     }
     /* Give the bound model value time to update, then debounce expensive
      * render-target recreation until the slider settles. */
-    renderScaleTaskKey = utils::futureTaskAdd(500, renderScaleApply, nullptr);
+    renderScaleTaskKey = utils::futureTaskAdd(SETTINGS_APPLY_DEBOUNCE_MS, renderScaleApply, nullptr);
     return 0;
 }
 
@@ -504,8 +502,6 @@ static void syncEffectLabels(void) {
     ssrLabel = ssrLabelText;
     snprintf(aoLabelText, sizeof(aoLabelText), "%s", engine::vulkanAOPassIsDisabled() ? "Off" : "On");
     aoLabel = aoLabelText;
-    snprintf(giLabelText, sizeof(giLabelText), "%s", engine::vulkanGiPassIsDisabled() ? "Off" : "On");
-    giLabel = giLabelText;
     snprintf(bloomLabelText, sizeof(bloomLabelText), "%s", engine::vulkanBloomPassIsDisabled() ? "Off" : "On");
     bloomLabel = bloomLabelText;
     snprintf(contactShadowLabelText, sizeof(contactShadowLabelText), "%s", engine::vulkanContactShadowPassIsDisabled() ? "Off" : "On");
@@ -522,7 +518,6 @@ static void persistEffectSettings(void) {
                            engine::vulkanShadowPassGetQuality() == engine::SHADOW_QUALITY_OFF);
     utils::settingsSetBool("ssrDisabled", engine::vulkanSsrPassIsDisabled());
     utils::settingsSetBool("aoDisabled", engine::vulkanAOPassIsDisabled());
-    utils::settingsSetBool("giDisabled", engine::vulkanGiPassIsDisabled());
     utils::settingsSetBool("bloomDisabled", engine::vulkanBloomPassIsDisabled());
     utils::settingsSetBool("contactShadowDisabled", engine::vulkanContactShadowPassIsDisabled());
     utils::settingsSetDouble("fogMode", static_cast<double>(fogMode));
@@ -564,14 +559,6 @@ int toggleSsr(void* _) {
 
 int toggleAo(void* _) {
     engine::vulkanAOPassSetDisabled(!engine::vulkanAOPassIsDisabled());
-    syncEffectLabels();
-    rmlUpdateDirtyAll(model);
-    persistEffectSettings();
-    return 0;
-}
-
-int toggleGi(void* _) {
-    engine::vulkanGiPassSetDisabled(!engine::vulkanGiPassIsDisabled());
     syncEffectLabels();
     rmlUpdateDirtyAll(model);
     persistEffectSettings();
@@ -620,7 +607,7 @@ int lensParamChange(void* _) {
     if (lensTaskKey != -1) {
         utils::futureTaskRemove(lensTaskKey);
     }
-    lensTaskKey = utils::futureTaskAdd(500, persistLensSettings, nullptr);
+    lensTaskKey = utils::futureTaskAdd(SETTINGS_APPLY_DEBOUNCE_MS, persistLensSettings, nullptr);
     return 0;
 }
 
@@ -655,7 +642,7 @@ int dofParamChange(void* _) {
     if (dofTaskKey != -1) {
         utils::futureTaskRemove(dofTaskKey);
     }
-    dofTaskKey = utils::futureTaskAdd(500, persistDofSettings, nullptr);
+    dofTaskKey = utils::futureTaskAdd(SETTINGS_APPLY_DEBOUNCE_MS, persistDofSettings, nullptr);
     return 0;
 }
 

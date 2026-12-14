@@ -459,6 +459,8 @@ namespace engine {
                 return KEY_BACKSPACE;
             case SDLK_DELETE:
                 return KEY_DELETE;
+            case SDLK_V:
+                return KEY_V;
             default:
                 return KEY_NONE;
         }

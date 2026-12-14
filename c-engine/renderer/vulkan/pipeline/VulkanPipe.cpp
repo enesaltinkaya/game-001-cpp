@@ -681,8 +681,8 @@ void vulkanDrawIndexed(VulkanCommand* cmd, int indexCount, int instanceCount) {
     vkCmdDrawIndexed(cmd->cmd, indexCount, instanceCount, 0, 0, 0);
 }
 
-void vulkanDrawIndexedIndirect(VulkanCommand* cmd, VulkanBuffer* buf, u32 drawCount, u32 stride) {
-    vkCmdDrawIndexedIndirect(cmd->cmd, buf->buf, 0, drawCount, stride);
+void vulkanDrawIndexedIndirect(VulkanCommand* cmd, VulkanBuffer* buf, u32 drawCount, u32 stride, u64 offset) {
+    vkCmdDrawIndexedIndirect(cmd->cmd, buf->buf, offset, drawCount, stride);
 }
 
 void vulkanDrawIndirectCount(VulkanCommand* cmd,

@@ -5,6 +5,7 @@
 #include "ecs/system/lua/LuaSystem.h"
 #include "loadingAzgaar/LoadingAzgaar.h"
 #include "player/Player.h"
+#include "renderer/gui/rmlui/GuiManagerRmlUi.h"
 #include "rmlui/wrapper/src/crmlui.h"
 
 namespace game {
@@ -54,6 +55,14 @@ void PlayerActionsGui::removed() {
 }
 
 void PlayerActionsGui::update() {}
+
+void playerActionsGuiToggle(void) {
+    if (document) {
+        engine::guiManagerRemoveGuiNextFrame(&playerActionsGui);
+    } else {
+        engine::guiManagerAddGuiNextFrame(&playerActionsGui);
+    }
+}
 
 static int playerActionsToggle(void* _) {
     static_cast<void>(_);

@@ -116,7 +116,8 @@ void vulkanDrawIndexed(struct VulkanCommand* cmd, int indexCount, int instanceCo
 void vulkanDrawIndexedIndirect(struct VulkanCommand* cmd,
                                struct VulkanBuffer* buf,
                                u32 drawCount,
-                               u32 stride);
+                               u32 stride,
+                               u64 offset = 0);
 void vulkanDrawIndirectCount(struct VulkanCommand* cmd,
                              struct VulkanBuffer* buffer,
                              u64 offset,

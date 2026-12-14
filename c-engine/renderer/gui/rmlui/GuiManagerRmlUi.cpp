@@ -108,7 +108,7 @@ void GuiManagerRmlUi::postUpdate() {
         debugGuiToggle();
     }
 
-    if (input.ctrl && input.shift && input.pressed == KEY_P && windowSystemIsCursorVisible()) {
+    if (input.ctrl && input.shift && input.pressed == KEY_V && windowSystemIsCursorVisible()) {
         passStatsGuiToggle();
     }
 

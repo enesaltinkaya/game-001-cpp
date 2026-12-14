@@ -13,4 +13,6 @@ public:
 
 extern CameraGui cameraGui;
 
+void cameraGuiToggle(void);
+
 }  // namespace game

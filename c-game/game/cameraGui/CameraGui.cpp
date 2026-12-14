@@ -5,6 +5,7 @@
 #include "ecs/system/camera/CameraSystem.h"
 #include "ecs/system/transform/TransformComponent.h"
 #include "ecs/system/transform/TransformSystem.h"
+#include "renderer/gui/rmlui/GuiManagerRmlUi.h"
 #include "rmlui/wrapper/src/crmlui.h"
 
 namespace game {
@@ -40,6 +41,7 @@ void CameraGui::added() {
 void CameraGui::removed() {
     rmlUnloadDocument(document);
     rmlUnloadModel(model);
+    document = nullptr;
 }
 
 void CameraGui::update() {
@@ -68,6 +70,14 @@ void CameraGui::update() {
 
         lastShown = now;
         rmlUpdateDirtyAll(model);
+    }
+}
+
+void cameraGuiToggle(void) {
+    if (document) {
+        engine::guiManagerRemoveGuiNextFrame(&cameraGui);
+    } else {
+        engine::guiManagerAddGuiNextFrame(&cameraGui);
     }
 }
 }  // namespace game

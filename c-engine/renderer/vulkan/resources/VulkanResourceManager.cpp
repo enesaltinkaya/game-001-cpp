@@ -121,7 +121,6 @@ struct VulkanSceneBuffer {
     VulkanWaterData water;
     VulkanAzgaarPropsData props;
     VulkanWeatherData weather;
-    VulkanGiData gi;
 };
 
 struct VulkanAddressBuffer {
@@ -132,6 +131,10 @@ struct VulkanAddressBuffer {
     u64 jointMatrixBufferAddress = 0;
     u64 entitySkinMapBufferAddress = 0;
     u64 prevJointMatrixBufferAddress = 0;
+    /* Layout of the light grid the two addresses above point at (tiles per row,
+       rows). The shaders index the grid with it — see globalset.shader. */
+    u32 lightTileCountX = 0;
+    u32 lightTileCountY = 0;
 };
 
 VulkanResources vulkanResources;
@@ -153,6 +156,8 @@ static VulkanBuffer globalMaterialBuffer;
 
 static u64 lightGridAddress;
 static u64 lightIndexAddress;
+static u32 lightTileCountX;
+static u32 lightTileCountY;
 
 static void initDummyImage(void);
 static void initDummyCubeImage(void);
@@ -366,6 +371,8 @@ void writeAddressBuffer(int i) {
         .materialBufferAddress = globalMaterialBuffer.address,
         .lightGridAddress      = lightGridAddress,
         .lightIndexAddress     = lightIndexAddress,
+        .lightTileCountX       = lightTileCountX,
+        .lightTileCountY       = lightTileCountY,
     };
 
     // Wire skinning addresses from the first scene that has skinning buffers
@@ -1327,13 +1334,18 @@ void vulkanCleanupGarbage() {
     }
 }
 
-void vulkanResourceSetLightBuffers(u64 gridAddress, u64 indexAddress) {
+void vulkanResourceSetLightBuffers(u64 gridAddress, u64 indexAddress,
+                                   u32 tileCountX, u32 tileCountY) {
     lightGridAddress  = gridAddress;
     lightIndexAddress = indexAddress;
+    lightTileCountX   = tileCountX;
+    lightTileCountY   = tileCountY;
     for (i32 i = 0; i < FRAMES_IN_FLIGHT; i++) {
         VulkanAddressBuffer* ab  = static_cast<VulkanAddressBuffer*>(addressBuffer[i].vmaInfo.pMappedData);
         ab->lightGridAddress    = gridAddress;
         ab->lightIndexAddress   = indexAddress;
+        ab->lightTileCountX     = tileCountX;
+        ab->lightTileCountY     = tileCountY;
     }
 }
 
@@ -1518,25 +1530,6 @@ void vulkanResourceSetWeather(const VulkanWeatherData* data) {
 
 VulkanWeatherData vulkanResourceGetWeatherData(void) {
     return weatherData;
-}
-
-// ── Screen-space GI consumer data ──────────────────────────────────
-
-void vulkanResourceSetGiData(const VulkanGiData* gi) {
-    if (!gi) return;
-    /* Patch only the CURRENT frame's buffer (the vulkanResourceUploadShadow
-     * direct-patch pattern): the GI image index is per-frame data (the
-     * previous frame's history slot), so in-flight frames must keep the
-     * value written at their own recording time instead of being clobbered
-     * by the next frame's ping-pong slot.  The scene/props passes read it
-     * from this buffer at GPU-execution time, which is always after this
-     * frame finished recording - so the published (previous-frame) value is
-     * exactly what they sample. */
-    VulkanSceneBuffer* buf = static_cast<VulkanSceneBuffer*>(
-        sceneBuffer[renderer.flightIndex].vmaInfo.pMappedData);
-    if (buf) {
-        buf->gi = *gi;
-    }
 }
 
 void vulkanResourceSetCameraOccluders(const u32* entities, const float* alphas, u32 count) {

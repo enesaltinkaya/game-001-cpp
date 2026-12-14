@@ -36,9 +36,7 @@ char  vulkanAOPassIsDisabled(void);
 /// cacaoUpdate() — a one-shot assignment there would be clobbered within
 /// one frame, so the override lives in a member the env read defers to.
 /// Pass a negative value to clear the override (env/default wins again).
-/// The GI pass no longer installs an override (its D5 attenuation was
-/// measured a no-op — plans/ssgi-halo.md); the API remains for manual A/B
-/// runs.
+/// The API remains for manual A/B runs.
 void  vulkanAOPassSetStrength(float strength);
 /// Current-frame temporally-accumulated AO (R16G16B16A16_SFLOAT, .r =
 /// occlusion, 1 = unoccluded).  Sampled by the composite pass; NULL before
