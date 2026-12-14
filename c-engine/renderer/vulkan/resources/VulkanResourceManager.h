@@ -103,6 +103,10 @@ void addCommandGarbage(VulkanCommand* command);
 void vulkanCleanupGarbage(void);
 void vulkanResourceSetLightBuffers(u64 gridAddress, u64 indexAddress);
 VkSampler vulkanGetLinearSampler(void);
+/* The global sampler at one of the SAMPLER_* indices above (see the array in
+ * globalset.shader). Needed by code that builds its own descriptor sets rather
+ * than going through the bindless set. */
+VkSampler vulkanGetSampler(int index);
 
 /* Must match IblData in globalset.shader (std430 layout).  Written by the
  * IBL module (VulkanIbl) and read by the scene/terrain/OIT shaders. */

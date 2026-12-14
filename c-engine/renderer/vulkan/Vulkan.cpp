@@ -43,6 +43,7 @@
 #include "renderer/vulkan/pass/azgaar_weather/VulkanAzgaarWeatherPass.h"
 #include "renderer/vulkan/pass/oit/VulkanOitAccumulatePass.h"
 #include "renderer/vulkan/pass/oit/VulkanOitCompositePass.h"
+#include "renderer/vulkan/pass/dittosr/VulkanDittoSrPass.h"
 #include "renderer/vulkan/pass/fsr/VulkanFsrPass.h"
 #include "renderer/vulkan/pass/taa/VulkanTaaPass.h"
 #include "renderer/vulkan/pass/dof/VulkanDofPass.h"
@@ -342,6 +343,7 @@ void vulkanInit(void) {
     addPass(&vulkanTaaPass);
     addPass(&vulkanDofPass);
     addPass(&vulkanFsrPass);
+    addPass(&vulkanDittoSrPass);
     addPass(&vulkanBloomPass);
     addPass(&vulkanFinalPass);
     addPass(&vulkanLpmPass);

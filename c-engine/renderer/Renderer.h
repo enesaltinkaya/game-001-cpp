@@ -14,6 +14,7 @@ extern RenderSystem renderSystem;
 
 struct Material;
 struct Texture;
+struct VulkanImage;
 struct Mesh;
 struct Skin;
 struct Camera;
@@ -106,10 +107,29 @@ typedef enum RendererUpscalerMode {
     RENDERER_UPSCALER_COUNT,
 } RendererUpscalerMode;
 
+/* Which temporal upscaler takes the ratio axis. The mode enum above stays the
+ * single ratio list shared by both providers: DittoSR mirrors FSR 3.1's render
+ * resolutions and jitter on purpose (upstream's ditto_ratio_from_quality and
+ * ditto_jitter_* sit under a "the FSR 3.1 formulas" comment), so one mode list
+ * and one jitter sequence drive both. */
+typedef enum RendererUpscalerProvider {
+    RENDERER_UPSCALER_PROVIDER_FSR = 0,
+    RENDERER_UPSCALER_PROVIDER_DITTO,
+    RENDERER_UPSCALER_PROVIDER_COUNT,
+} RendererUpscalerProvider;
+
 // upscaler
 void rendererSetUpscalerMode(RendererUpscalerMode mode);
 RendererUpscalerMode rendererGetUpscalerMode(void);
 bool rendererIsUpscalerEnabled(void);
+void rendererSetUpscalerProvider(RendererUpscalerProvider provider);
+RendererUpscalerProvider rendererGetUpscalerProvider(void);
+
+/* The upscaled colour the active provider produced (output size,
+ * sampled-ready), or null while no provider is taking the frame. The bloom and
+ * final passes read the upscaler's output through here rather than through the
+ * per-pass accessors. */
+VulkanImage* rendererGetUpscaledColor(void);
 
 // render scale
 float rendererNormalizeRenderScale(float scale);

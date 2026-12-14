@@ -27,6 +27,24 @@
 #
 # The build must already be current (./scripts/build.sh, or ./scripts/dev_taa.sh
 # to refresh just the TAA shader). Captures start 5s after load.
+#
+# Comparing the three temporal configurations
+# -------------------------------------------
+# The renderer reads ENGINE_UPSCALER_MODE / ENGINE_UPSCALER_PROVIDER /
+# ENGINE_DITTO_SR / ENGINE_TAA_ENABLED from the environment and this script
+# clears none of them, so the upscaler comparison needs no settings.json edit:
+#
+#   ENGINE_TAA_ENABLED=1 ENGINE_UPSCALER_MODE=0 ./scripts/shimtest.sh taa
+#   ENGINE_UPSCALER_MODE=2 ENGINE_UPSCALER_PROVIDER=fsr ./scripts/shimtest.sh fsr
+#   ENGINE_UPSCALER_MODE=2 ENGINE_UPSCALER_PROVIDER=ditto ./scripts/shimtest.sh ditto
+#
+# What the number means for an upscaler: shimmer_check.py measures frame-to-frame
+# difference at a static camera, which is exactly what a temporal upscaler is for
+# — but it is tuned for TAA, and a sharper reconstruction (DittoSR's CAS, FSR's
+# RCAS) can score *worse* while looking better, because more high-frequency
+# detail means more channels to differ. Read it next to the captured frames, not
+# on its own. Sharpening strength (aaCasStrength) is shared and comes from
+# settings.json.
 set -e
 
 ROOT="$(dirname "$(realpath "$0")")/.."

@@ -29,18 +29,25 @@ namespace engine {
         // Only genuine validation ERRORS are fatal: performance-type notes (e.g.
         // unused vertex attribute locations) fire at pipeline creation on every
         // run and are informational only. Warnings are logged, not aborted.
+        // The message id (a VUID, or the syncval hazard name) is what
+        // khronos_validation.message_id_filter matches on, so it has to be in the
+        // log or a fatal message cannot be muted.
+        const char* msgId = pCallbackData->pMessageIdName ? pCallbackData->pMessageIdName : "(no id)";
+
         if (messageSeverity != VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
-            utils::warn("%s - %s: %s [frame %llu]",
+            utils::warn("%s - %s [%s]: %s [frame %llu]",
                         severity,
                         type,
+                        msgId,
                         pCallbackData->pMessage,
                         utils::timer.frameCounter);
             return VK_FALSE;
         }
 
-        utils::terminate("---------\n%s - %s\n%s\nframeCounter: %llu\n",
+        utils::terminate("---------\n%s - %s [%s]\n%s\nframeCounter: %llu\n",
                          severity,
                          type,
+                         msgId,
                          pCallbackData->pMessage,
                          utils::timer.frameCounter);
         return VK_FALSE;

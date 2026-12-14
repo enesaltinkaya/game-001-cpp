@@ -1,5 +1,6 @@
 local cycleHandlers = {
-  first           = { prev = "upscalerPrev",        next = "upscalerNext" },
+  first           = { prev = "upscalerProviderPrev", next = "upscalerProviderNext" },
+  upscalerMode    = { prev = "upscalerPrev",        next = "upscalerNext" },
   toggleShadows   = { prev = "toggleShadows",       next = "toggleShadows" },
   toggleSsr       = { prev = "toggleSsr",           next = "toggleSsr" },
   toggleAo        = { prev = "toggleAo",            next = "toggleAo" },

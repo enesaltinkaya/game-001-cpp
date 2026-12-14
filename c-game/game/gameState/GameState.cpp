@@ -97,23 +97,26 @@ void gameStateInit(void) {
 
     gameStateRegisterInternal(STATE_MAIN_MENU,
                               StateCallbacks{
-                                  .enter  = gameStateMainMenuEnter,
-                                  .exit   = gameStateMainMenuExit,
-                                  .update = gameStateMainMenuUpdate,
+                                  .enter     = gameStateMainMenuEnter,
+                                  .exit      = gameStateMainMenuExit,
+                                  .preUpdate = nullptr,
+                                  .update    = gameStateMainMenuUpdate,
                               });
 
     gameStateRegisterInternal(STATE_LOADING_AZGAAR,
                               StateCallbacks{
-                                  .enter  = gameStateLoadingAzgaarEnter,
-                                  .exit   = gameStateLoadingAzgaarExit,
-                                  .update = gameStateLoadingAzgaarUpdate,
+                                  .enter     = gameStateLoadingAzgaarEnter,
+                                  .exit      = gameStateLoadingAzgaarExit,
+                                  .preUpdate = nullptr,
+                                  .update    = gameStateLoadingAzgaarUpdate,
                               });
 
     gameStateRegisterInternal(STATE_GAMEPLAY,
                               StateCallbacks{
-                                  .enter  = gameStateGameplayEnter,
-                                  .exit   = gameStateGameplayExit,
-                                  .update = gameStateGameplayUpdate,
+                                  .enter     = gameStateGameplayEnter,
+                                  .exit      = gameStateGameplayExit,
+                                  .preUpdate = gameStateGameplayPreUpdate,
+                                  .update    = gameStateGameplayUpdate,
                               });
 
     testReentryActive = getenv("ENGINE_TEST_REENTRY") != nullptr;
@@ -161,6 +164,15 @@ void gameStateTransition(GameState target) {
 }
 
 // ── Update ───────────────────────────────────────────────────────────────────
+
+/* Runs once per render frame, right after the window system polled the input.
+ * Used for the keys a RMLUI document also reacts to, so that both sides read
+ * the same GUI state within the same frame (see StateCallbacks::preUpdate). */
+void gameStatePreUpdate(void) {
+    if (stateTable[currentState].preUpdate) {
+        stateTable[currentState].preUpdate();
+    }
+}
 
 void gameStateUpdate(void) {
     // TEMP DEBUG: ENGINE_TEST_REENTRY drives the crash repro without input:
@@ -334,7 +346,7 @@ void gameStateGameplayExit(void) {
     gameplayLoadState = GAMEPLAY_LOADED_NONE;
 }
 
-void gameStateGameplayUpdate(void) {
+void gameStateGameplayPreUpdate(void) {
     if (engine::input.pressed == KEY_ESCAPE) {
         // Only add if no menu is showing: while the pause menu or the settings
         // chain is open (settingsGui stays registered — sub-pages only hide its
@@ -342,12 +354,18 @@ void gameStateGameplayUpdate(void) {
         // (pauseKeyDown / settingsKeyDown / *SettingsKeyDown -> *Close).
         // Re-adding here would race the removal and pop the game menu on top
         // of settings (addGui does not dedupe).
+        // This must stay in preUpdate, not the fixed-timestep update(): the
+        // RMLUI handlers run once per render frame and queue the removal as a
+        // future task, which is drained at the top of the next frame. An ESC
+        // edge reaching this side later would then see the menu already gone
+        // and open it again.
         if (!pauseMenuGuiIsShowing() && !settingsGuiIsShowing()) {
             engine::guiManagerAddGuiNextFrame(&pauseMenuGui);
         }
-        return;
     }
+}
 
+void gameStateGameplayUpdate(void) {
     // Track the player scene once it becomes available (loaded async)
     if (!gameplayPlayerScene) {
         gameplayPlayerScene = getPlayerScene();

@@ -18,7 +18,18 @@
             <div class="buttonContainer" data-model="graphics">
 
                 <button id="first" class="option" autofocus>
-                    <div class="label">FSR3</div>
+                    <div class="label">Upscaler</div>
+                    <div class="widget">
+                        <div class="slider">
+                            <p class="leftarrow" style="pointer-events:auto;" onclick="upscalerProviderPrev()">&#xe806;</p>
+                            <p onclick="upscalerProviderNext()">{{upscalerProviderLabel}}</p>
+                            <p class="rightarrow" style="pointer-events:auto;" onclick="upscalerProviderNext()">&#xe808;</p>
+                        </div>
+                    </div>
+                </button>
+
+                <button class="option" id="upscalerMode">
+                    <div class="label">Upscale Mode</div>
                     <div class="widget">
                         <div class="slider">
                             <p class="leftarrow" style="pointer-events:auto;" onclick="upscalerPrev()">&#xe806;</p>
@@ -49,7 +60,7 @@
                 </div> -->
 
                 <button class="option">
-                    <div class="label">Sharpening — RCAS ({{format(casStrengthPercent,0)}}%)</div>
+                    <div class="label">Sharpening — {{sharpeningKernelLabel}} ({{format(casStrengthPercent,0)}}%)</div>
                     <div class="widget">
                         <div class="slider">
                             <p class="leftarrow">&#xe806;</p>

@@ -6,7 +6,6 @@
 #include "renderer/vulkan/command/VulkanCommand.h"
 #include "renderer/vulkan/pipeline/VulkanPipe.h"
 #include "renderer/vulkan/resources/VulkanFrameResources.h"
-#include "renderer/vulkan/pass/fsr/VulkanFsrPass.h"
 #include "renderer/vulkan/pass/lpm/VulkanLpmPass.h"
 #include "renderer/vulkan/pass/taa/VulkanTaaPass.h"
 #include "renderer/vulkan/pass/bloom/VulkanBloomPass.h"
@@ -52,16 +51,17 @@ void VulkanFinalPass::update() {
 
     VulkanCommand* cmd      = vulkan.currentCmd;
     VulkanImage* taaImage       = vulkanTaaPassGetOutput();
-    VulkanImage* fsrImage       = vulkanFsrPassGetOutput();
     VulkanImage* dofImage       = vulkanDofPassGetOutput();
     VulkanImage* compositeImage = vulkanFrameResourcesGetCompositeColor();
-    /* TAA keeps priority (a stale FSR output from a previous upscaler
+    /* TAA keeps priority (a stale upscaler output from a previous upscaler
      * session must not win while TAA is on). DOF output replaces the TAA
      * color in the non-upscaler path; the upscaler path already consumed
-     * the DOF output, so its output takes priority there. */
+     * the DOF output, so its output takes priority there.
+     * rendererGetUpscaledColor() answers for whichever provider is active. */
+    VulkanImage* upscalerImage  = rendererGetUpscaledColor();
     VulkanImage* colorImage     = taaImage ? (dofImage ? dofImage : taaImage)
-                           : fsrImage       ? fsrImage
-                           : dofImage       ? dofImage
+                           : upscalerImage ? upscalerImage
+                           : dofImage      ? dofImage
                            : compositeImage ? compositeImage
                                            : vulkanFrameResourcesGetSceneColor();
     /* LPM input (R16F): the pass stores the linear HDR composite here;

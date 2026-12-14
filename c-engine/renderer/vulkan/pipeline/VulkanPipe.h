@@ -96,6 +96,13 @@ struct VulkanBeginRenderInfo {
 #define vulkanCreatePipe(...) engine::r_vulkanCreatePipe(engine::VulkanPipeInfo{__VA_ARGS__})
 struct VulkanPipe r_vulkanCreatePipe(struct VulkanPipeInfo pipeInfo);
 void vulkanDestroyPipe(struct VulkanPipe* pipe);
+
+/* Reads a SPIR-V module through the pak loader (a path containing "/spv/" gets
+ * the ".debug"/".release" suffix appended) and wraps it in a VkShaderModule.
+ * Exported for passes that build their pipelines directly instead of through
+ * VulkanPipe — see renderer/vulkan/pass/dittosr/. */
+VkShaderModule vulkanCreateShader(const char* path);
+void vulkanDestroyShader(VkShaderModule module);
 void vulkanBindPipe(struct VulkanCommand* cmd, struct VulkanPipe* pipe);
 void vulkanPush(struct VulkanCommand* cmd, struct VulkanPipe* pipe, u32 size, void* pc);
 

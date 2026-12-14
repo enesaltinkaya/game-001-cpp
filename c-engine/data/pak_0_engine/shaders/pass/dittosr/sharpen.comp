@@ -1,0 +1,79 @@
+// DittoSR's sharpening (output size) — GLSL port of sharpen.hlsl. A
+// contrast-adaptive sharpen of the history just written — in its perceptual
+// domain — into the game's output. See sharpen.hlsl for the tuning notes; the
+// maths here is unchanged.
+//
+// iHist = the history (the upscale's output), iMda = the convert pass's,
+// iStab = the stability levels, iOutput = the game's output.
+//
+// Upstream's hf3 is float3 here: the engine's Vulkan path is FP32, which is
+// what upstream itself compiles for Vulkan.
+
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#include "../../includes/globalset.shader"
+#include "dittosr_common.shader"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= uint(dc.os.x) || id.y >= uint(dc.os.y)) return;
+    if (dc.splitX > 0.0 && float(id.x) >= dc.splitX) {
+        if (float(id.x) < dc.splitX + 2.0) dittoStore(di.iOutput, ivec2(id), vec4(dec(vec3(0.85), encExposure()), 1.0));
+        return;
+    }
+    float e = encExposure();
+    ivec2 p = ivec2(id);
+    ivec2 m = ivec2(dc.os) - 1;
+    vec4 c4 = dittoFetch(di.iHist, p);
+    c4.a = dittoFetch(di.iStab, p).x;
+    vec3 c = c4.rgb;
+    vec2 uv = (vec2(id) + 0.5) * dc.osRcp;
+    float mlen = length(0.5 * dittoSample(di.iMda, uv).xy * dc.os);
+    // (above 0.6 at rest, up to 0.125 — CAS's weakest — at 1, x up to 1.6 from
+    // 1.5x to 3x and from a 2160 to a 1080 line output; 0.2 at most)
+    float sh = saturate(dc.sharpness);
+    float boost = 1.0 + 0.3 * saturate((dc.ratio - 1.5) / 1.5) + 0.3 * saturate((2160.0 - dc.os.y) / 1080.0);
+    float kr = sh < 0.6 ? 0.25 * (sh - 0.6) : min(0.125 * boost, 0.2) * (sh - 0.6) / 0.4;
+    float km = 0.1 * sh * (1.0 + 1.25 * saturate(dc.ratio - 2.0));
+    float mv = saturate(mlen * 0.5);
+    float k = min(mix(kr > 0.0 ? kr * (0.5 + 0.5 * c4.a) : kr, km, mv), 0.2);  // (0.2: CAS's strongest)
+    if (dc.sharpenMode > 1.5) k = 0.0;  // (off: the comparison's left half as reconstructed)
+    vec3 ch = c;
+    vec3 n = dittoFetch(di.iHist, clamp(p + ivec2(0, -1), ivec2(0), m)).rgb;
+    vec3 s = dittoFetch(di.iHist, clamp(p + ivec2(0, 1), ivec2(0), m)).rgb;
+    vec3 w = dittoFetch(di.iHist, clamp(p + ivec2(-1, 0), ivec2(0), m)).rgb;
+    vec3 ea = dittoFetch(di.iHist, clamp(p + ivec2(1, 0), ivec2(0), m)).rgb;
+    vec3 mn4 = min(min(n, s), min(w, ea)), mx4 = max(max(n, s), max(w, ea));
+    vec3 mn = min(ch, mn4), mx = max(ch, mx4);
+    vec3 wgt;
+    if (k < 0.0) wgt = vec3(-k);
+    else if (dc.sharpenMode > 0.5) {
+        // RCAS: one weight for the 3 channels, the most the neighbours allow
+        // before the result leaves [0, 1], at most 0.1875.
+        vec3 hmin = mn4 / (4.0 * max(mx4, vec3(1e-3)));
+        vec3 hmax = (vec3(1.0) - mx4) / min(4.0 * mn4 - 4.0, vec3(-1e-3));
+        vec3 lb = max(-hmin, hmax);
+        float lobe = max(-0.1875, min(max(lb.x, max(lb.y, lb.z)), 0.0)) * (k * 5.0);
+        vec3 lk = vec3(0.25, 0.5, 0.25);
+        float lc = dot(ch, lk), ln = dot(n, lk), ls = dot(s, lk), lw = dot(w, lk), le = dot(ea, lk);
+        float lmn = min(lc, min(min(ln, ls), min(lw, le))), lmx = max(lc, max(max(ln, ls), max(lw, le)));
+        float nz = saturate(abs(0.25 * (ln + ls + lw + le) - lc) / max(lmx - lmn, 1e-3));
+        wgt = vec3(lobe * (1.0 - 0.5 * nz));
+    } else wgt = -sqrt(saturate(min(mn, vec3(1.0) - mx) / max(mx, vec3(1e-4)))) * k;
+    vec3 r = saturate((ch + wgt * (n + s + w + ea)) / (1.0 + 4.0 * wgt));
+    // (moving, within its neighbourhood's range: a pixel the reconstruction
+    // left a little brighter or darker than its neighbours is not pushed
+    // further out — a sparkle that moves with the image.)
+    vec3 mrg = vec3(0.25 * (1.0 - saturate(dc.ratio - 2.0))) * (mx - mn);
+    r = mix(r, clamp(r, mn - mrg, mx + mrg), vec3(mv));
+    if (dc.sharpenMode > 0.5) r = clamp(r, mn, mx);  // (RCAS: within the 5 pixels' range at every speed — no halo)
+    vec3 o = dec(r, e);
+    vec3 ic;
+    if (dc.indicator > 0.5 && indicatorAt(id, e, ic)) o = ic;
+    dittoStore(di.iOutput, ivec2(id), vec4(o, 1.0));
+}

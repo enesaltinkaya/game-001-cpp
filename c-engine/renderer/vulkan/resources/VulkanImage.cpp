@@ -266,7 +266,13 @@ VkPipelineStageFlags2 stageFlagsForLayout(VkImageLayout layout) {
                    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
         case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
         case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
-            return VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT;
+            // vkCmdClearColorImage / vkCmdClearDepthStencilImage run at the CLEAR
+            // stage, which is NOT part of COPY|BLIT. Without it, the barrier that
+            // transitions an image into and back out of a transfer layout never
+            // orders the clear: the clear can land after later writes and clobber
+            // them (a lagging clear zeroes texels a compute pass already wrote).
+            return VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
+                   VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
         case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
             // Could be any shader stage, fragment is most common.
             // For a general utility, ALL_GRAPHICS or COMPUTE is safer.

@@ -26,6 +26,7 @@ static void persistLensSettings(void* _);
 static void persistDofSettings(void* _);
 static void queueAAPersist(void);
 static void applyUpscalerModeLater(void* _);
+static void applyUpscalerProviderLater(void* _);
 static void flushPendingTasks(void);
 static void renderScaleApply(void* _);
 
@@ -38,6 +39,7 @@ static void* model;
 
 static engine::RendererAASettings aaSettings;
 static engine::RendererUpscalerMode upscalerMode;
+static engine::RendererUpscalerProvider upscalerProvider;
 static char renderScaleDisabled;
 static float casStrengthPercent;
 static float renderScalePercent;
@@ -48,6 +50,7 @@ static float lensVignettePercent;
 static char dofParamsDisabled;
 static float dofQuality;
 static int upscalerTaskKey    = -1;
+static int upscalerProviderTaskKey = -1;
 static int aaTaskKey          = -1;
 static int lensTaskKey        = -1;
 static int dofTaskKey         = -1;
@@ -61,6 +64,12 @@ static const char* upscalerNames[] = {
     "Performance",
     "Ultra Performance",
 };
+/* The temporal upscaler behind the shared mode list. Both providers use the
+ * same render resolutions and jitter, so one mode list serves both. */
+static const char* upscalerProviderNames[] = {
+    "FSR 3.1",
+    "DittoSR",
+};
 static const char* fogModeNames[] = {
     "Off",
     "Fog",
@@ -72,6 +81,8 @@ static const char* shadowQualityNames[] = {
     "High",
 };
 static char* upscalerLabel;
+static char* upscalerProviderLabel;
+static char* sharpeningKernelLabel;
 static char* aaPolicyLabel;
 static char* upscalePolicyLabel;
 static char* shadowsLabel;
@@ -86,6 +97,8 @@ static char* fogLabel;
 static char* taaLabel;
 static int   fogMode;
 static char upscalerLabelText[64];
+static char upscalerProviderLabelText[32];
+static char sharpeningKernelLabelText[16];
 static char aaPolicyLabelText[192];
 static char upscalePolicyLabelText[192];
 static char shadowsLabelText[16];
@@ -100,6 +113,8 @@ static char fogLabelText[16];
 static char taaLabelText[16];
 static int upscalerPrev(void* _);
 static int upscalerNext(void* _);
+static int upscalerProviderPrev(void* _);
+static int upscalerProviderNext(void* _);
 static int aaCasStrengthChange(void* _);
 static int renderScaleChange(void* _);
 static int toggleLens(void* _);
@@ -119,6 +134,8 @@ static int toggleTaa(void* _);
 void SettingsGraphicsGui::added() {
     engine::luaRegisterFunction("upscalerPrev", upscalerPrev);
     engine::luaRegisterFunction("upscalerNext", upscalerNext);
+    engine::luaRegisterFunction("upscalerProviderPrev", upscalerProviderPrev);
+    engine::luaRegisterFunction("upscalerProviderNext", upscalerProviderNext);
     engine::luaRegisterFunction("aaCasStrengthChange", aaCasStrengthChange);
     engine::luaRegisterFunction("renderScaleChange", renderScaleChange);
     engine::luaRegisterFunction("graphicsClose", graphicsClose);
@@ -138,6 +155,7 @@ void SettingsGraphicsGui::added() {
      * changes made via the debug GUI (or elsewhere) are reflected. */
     aaSettings   = engine::rendererGetAASettings();
     upscalerMode = engine::rendererGetUpscalerMode();
+    upscalerProvider = engine::rendererGetUpscalerProvider();
     fogMode      = (int)utils::settingsGetDouble("fogMode");
     if (fogMode < 0 || fogMode > 1) fogMode = 1;
     lensGrainPercent    = engine::vulkanLensPassGetGrain() * 100.0f;
@@ -154,6 +172,8 @@ void SettingsGraphicsGui::added() {
     model    = rmlCreateModel("graphics");
     rmlBindBool(model, "renderScaleDisabled", &renderScaleDisabled);
     rmlBind(model, "upscalerLabel", &upscalerLabel);
+    rmlBind(model, "upscalerProviderLabel", &upscalerProviderLabel);
+    rmlBind(model, "sharpeningKernelLabel", &sharpeningKernelLabel);
     rmlBind(model, "aaPolicyLabel", &aaPolicyLabel);
     rmlBind(model, "upscalePolicyLabel", &upscalePolicyLabel);
     rmlBindFloat(model, "casStrengthPercent", &casStrengthPercent);
@@ -201,16 +221,27 @@ static void syncAAUi(void) {
     snprintf(upscalerLabelText, sizeof(upscalerLabelText), "%s", upscalerNames[upscalerMode]);
     upscalerLabel = upscalerLabelText;
 
+    snprintf(upscalerProviderLabelText, sizeof(upscalerProviderLabelText), "%s",
+             upscalerProviderNames[upscalerProvider]);
+    upscalerProviderLabel = upscalerProviderLabelText;
+
+    /* The sharpening kernel belongs to the provider: FSR runs RCAS inside its
+     * upscale, DittoSR its CAS (which the chain clamps to 100%, so the top of
+     * the slider's range is FSR-only). */
+    snprintf(sharpeningKernelLabelText, sizeof(sharpeningKernelLabelText), "%s",
+             upscalerProvider == engine::RENDERER_UPSCALER_PROVIDER_DITTO ? "CAS" : "RCAS");
+    sharpeningKernelLabel = sharpeningKernelLabelText;
+
     snprintf(
         aaPolicyLabelText,
         sizeof(aaPolicyLabelText),
-        "Post-process AA is disabled while FSR is active.");
+        "Post-process AA is disabled while the upscaler is active.");
     aaPolicyLabel = aaPolicyLabelText;
 
     snprintf(upscalePolicyLabelText,
              sizeof(upscalePolicyLabelText),
              engine::rendererIsUpscalerEnabled()
-                 ? "FSR quality mode controls the internal render resolution. Manual resolution "
+                 ? "The upscaler mode controls the internal render resolution. Manual resolution "
                    "scale is disabled."
                  : "Manual resolution scale is used only when the upscaler is Off.");
     upscalePolicyLabel = upscalePolicyLabelText;
@@ -322,6 +353,56 @@ int upscalerNext(void* _) {
     return 0;
 }
 
+static void applyUpscalerProviderLater(void* _) {
+    upscalerProviderTaskKey = -1;
+
+    engine::RendererUpscalerProvider currentProvider = engine::rendererGetUpscalerProvider();
+    if (currentProvider == upscalerProvider) {
+        return;
+    }
+
+    /* No swapchain recreate: both providers answer the mode list with the same
+     * render resolution, and each one starts its history over when it takes
+     * the frame. */
+    engine::rendererSetUpscalerProvider(upscalerProvider);
+    upscalerProvider = engine::rendererGetUpscalerProvider();
+    syncAAUi();
+
+    utils::settingsSetDouble("upscalerProvider", static_cast<double>(upscalerProvider));
+    utils::settingsWrite();
+
+    if (model) {
+        rmlUpdateDirtyAll(model);
+    }
+}
+
+int upscalerProviderPrev(void* _) {
+    int cur          = (int)upscalerProvider;
+    cur              = (cur + engine::RENDERER_UPSCALER_PROVIDER_COUNT - 1) %
+                       engine::RENDERER_UPSCALER_PROVIDER_COUNT;
+    upscalerProvider = static_cast<engine::RendererUpscalerProvider>(cur);
+    syncAAUi();
+    rmlUpdateDirtyAll(model);
+    if (upscalerProviderTaskKey != -1) {
+        utils::futureTaskRemove(upscalerProviderTaskKey);
+    }
+    upscalerProviderTaskKey = utils::futureTaskAdd(500, applyUpscalerProviderLater, nullptr);
+    return 0;
+}
+
+int upscalerProviderNext(void* _) {
+    int cur          = (int)upscalerProvider;
+    cur              = (cur + 1) % engine::RENDERER_UPSCALER_PROVIDER_COUNT;
+    upscalerProvider = static_cast<engine::RendererUpscalerProvider>(cur);
+    syncAAUi();
+    rmlUpdateDirtyAll(model);
+    if (upscalerProviderTaskKey != -1) {
+        utils::futureTaskRemove(upscalerProviderTaskKey);
+    }
+    upscalerProviderTaskKey = utils::futureTaskAdd(500, applyUpscalerProviderLater, nullptr);
+    return 0;
+}
+
 int aaCasStrengthChange(void* _) {
     /* Do not read casStrengthPercent here: RMLUI only writes the fresh slider
      * value back into the bound variable while processing the 'change' event,
@@ -372,9 +453,15 @@ int renderScaleChange(void* _) {
 static void flushPendingTasks(void) {
     /* Run each pending apply immediately. The map entry must be removed
      * first, otherwise the scheduled task would fire later and apply a
-     * second time. Order matters: upscaler mode and render scale may
-     * recreate the swapchain; AA settings must come after those so they
-     * are not reset by the recreate. */
+     * second time. Order matters: the provider first (it is cheap and the
+     * mode label must show the provider that ends up active), then the
+     * upscaler mode and render scale, which may recreate the swapchain;
+     * AA settings must come after those so they are not reset by the
+     * recreate. */
+    if (upscalerProviderTaskKey != -1) {
+        utils::futureTaskRemove(upscalerProviderTaskKey);
+        applyUpscalerProviderLater(nullptr);
+    }
     if (upscalerTaskKey != -1) {
         utils::futureTaskRemove(upscalerTaskKey);
         applyUpscalerModeLater(nullptr);

@@ -141,6 +141,11 @@ VkSampler vulkanGetLinearSampler(void) {
     return samplers[SAMPLER_LINEAR];
 }
 
+VkSampler vulkanGetSampler(int index) {
+    assert(index >= 0 && index < MAX_SAMPLERS);
+    return samplers[index];
+}
+
 static VulkanBuffer addressBuffer[FRAMES_IN_FLIGHT];
 static VulkanBuffer sceneBuffer[FRAMES_IN_FLIGHT];
 

@@ -1,5 +1,7 @@
 #include "VulkanFsrPass.h"
 #include "VulkanFsrUtils.h"
+#include "../dittosr/VulkanDittoSrPass.h"
+#include "../upscaler/UpscalerPrep.h"
 #include "ecs/Ecs.h"
 #include "ecs/system/camera/CameraComponent.h"
 #include "ecs/system/camera/CameraSystem.h"
@@ -33,12 +35,6 @@ static FfxResource wrapImageResource(VulkanImage* image,
                                      FfxResourceUsage usage,
                                      FfxResourceStates state,
                                      const wchar_t* name);
-static void generateReactiveMask(VulkanCommand* cmd,
-                                 VulkanImage* sceneColor,
-                                 VulkanImage* compositeColor,
-                                 VulkanImage* material,
-                                 VulkanImage* depth,
-                                 VulkanImage* normals);
 
 static double elapsedCPU;
 static double elapsedGPU;
@@ -46,8 +42,6 @@ static VulkanImage outputImage;
 static VulkanImage dilatedDepthImage;
 static VulkanImage dilatedMotionVectorsImage;
 static VulkanImage reconstructedPrevNearestDepthImage;
-static VulkanImage reactiveMaskImage;
-static VulkanImage tcMaskImage;
 static u32 outputWidth;
 static u32 outputHeight;
 static RendererUpscalerMode contextMode = RENDERER_UPSCALER_OFF;
@@ -59,43 +53,12 @@ static char backendReady;
 static FfxFsr3UpscalerContext context;
 static char contextReady;
 static char contextJustCreated;  // set on context creation, triggers dispatch.reset
+/* Whether FSR dispatched the previous frame. DittoSR does not touch FSR's
+ * internal history, so the frame after the provider switches back has to
+ * reset it — the same role contextJustCreated plays. */
+static char fsrWasRunning;
 static VulkanProfile profile;
 static char profileReady;
-static VulkanPipe reactivePipe;
-static char reactivePipeReady;
-static VulkanPipe skyVelocityPipe;
-static char skyVelocityPipeReady;
-static VulkanPipe reflVelocityPipe;
-static char reflVelocityPipeReady;
-static char reactiveMaskEnabled = 1;
-
-typedef struct ReactivePushConstants {
-    u32 opaqueColorIndex;
-    u32 compositeColorIndex;
-    u32 reactiveMaskIndex;
-    u32 width;
-    u32 height;
-    u32 materialIndex;
-    u32 depthIndex;
-    u32 normalsIndex;
-    u32 tcMaskIndex;
-} ReactivePushConstants;
-
-typedef struct SkyVelocityPushConstants {
-    u32 depthIndex;
-    u32 velocityIndex;
-    u32 width;
-    u32 height;
-} SkyVelocityPushConstants;
-
-typedef struct ReflVelocityPushConstants {
-    u32 depthIndex;
-    u32 normalsIndex;
-    u32 velocityIndex;
-    u32 materialIndex;
-    u32 width;
-    u32 height;
-} ReflVelocityPushConstants;
 
 VulkanFsrPass vulkanFsrPass;
 
@@ -105,16 +68,9 @@ void VulkanFsrPass::added() {
     utils::signalSubscribe("swapchainCreated", swapchainCreated);
     profile              = vulkanCreateProfile("fsr");
     profileReady         = 1;
-    reactivePipe         = vulkanCreatePipe(.name = "fsr_reactive",
-                                            .comp = "shaders/pass/fsr/spv/reactive.comp.spv");
-    reactivePipeReady    = 1;
-    skyVelocityPipe      = vulkanCreatePipe(.name = "fsr_sky_velocity",
-                                            .comp = "shaders/pass/fsr/spv/sky_velocity.comp.spv");
-    skyVelocityPipeReady = 1;
-    reflVelocityPipe =
-        vulkanCreatePipe(.name = "fsr_refl_velocity",
-                         .comp = "shaders/pass/fsr/spv/reflection_velocity.comp.spv");
-    reflVelocityPipeReady = 1;
+    if (!upscalerPrepInit()) {
+        utils::error("vulkanFsrPass: the shared upscaler preprocessing failed to initialise");
+    }
 }
 
 void VulkanFsrPass::preUpdate() {
@@ -145,14 +101,6 @@ static void destroyOutput(void) {
     if (reconstructedPrevNearestDepthImage.img) {
         vulkanDestroyImage(&reconstructedPrevNearestDepthImage, NULL);
         reconstructedPrevNearestDepthImage = VulkanImage{};
-    }
-    if (reactiveMaskImage.img) {
-        vulkanDestroyImage(&reactiveMaskImage, NULL);
-        reactiveMaskImage = VulkanImage{};
-    }
-    if (tcMaskImage.img) {
-        vulkanDestroyImage(&tcMaskImage, NULL);
-        tcMaskImage = VulkanImage{};
     }
     outputWidth  = 0;
     outputHeight = 0;
@@ -234,33 +182,20 @@ static char ensureContext(u32 renderWidth, u32 renderHeight, u32 displayWidth, u
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                           .width  = (int)renderWidth,
                           .height = (int)renderHeight);
-    reactiveMaskImage =
-        vulkanCreateImage(.name   = "FsrReactiveMask",
-                          .format = VK_FORMAT_R32_SFLOAT,
-                          /* TRANSFER_SRC: the debug frame-image dump
-                           * (ENGINE_DEBUG_DUMP_IMAGES=reactive) blits it
-                           * through a TRANSFER_SRC transition. */
-                          .usage  = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                          .width  = (int)renderWidth,
-                          .height = (int)renderHeight);
-    tcMaskImage =
-        vulkanCreateImage(.name   = "FsrTCMask",
-                          .format = VK_FORMAT_R32_SFLOAT,
-                          .usage  = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                          .width  = (int)renderWidth,
-                          .height = (int)renderHeight);
     outputWidth  = displayWidth;
     outputHeight = displayHeight;
+
+    /* The reactive / TC masks are shared with the other temporal upscaler and
+     * live in the upscaler preprocessing helper. */
+    if (!upscalerPrepEnsure(renderWidth, renderHeight)) {
+        utils::warn("vulkanFsrPass: no reactive mask for %ux%u", renderWidth, renderHeight);
+    }
 
     VulkanCommand* cmd = vulkanTransientBegin();
     vulkanTransition(cmd, &outputImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
     vulkanTransition(cmd, &dilatedDepthImage, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
     vulkanTransition(cmd, &dilatedMotionVectorsImage, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
     vulkanTransition(cmd, &reconstructedPrevNearestDepthImage, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
-    vulkanTransition(cmd, &reactiveMaskImage, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
-    vulkanTransition(cmd, &tcMaskImage, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
     vulkanTransientEnd(cmd, 1);
 
     FfxFsr3UpscalerContextDescription desc = {};
@@ -349,58 +284,16 @@ static FfxResource wrapImageResource(VulkanImage* image,
     return ffxGetResourceVK(image->img, desc, name, state);
 }
 
-static void generateReactiveMask(VulkanCommand* cmd,
-                                 VulkanImage* sceneColor,
-                                 VulkanImage* compositeColor,
-                                 VulkanImage* material,
-                                 VulkanImage* depth,
-                                 VulkanImage* normals) {
-    if (!reactivePipeReady || !reactiveMaskImage.img || !material || !depth || !normals) {
-        return;
-    }
-
-    vulkanBindPipe(cmd, &reactivePipe);
-
-    ReactivePushConstants pc = {
-        .opaqueColorIndex    = sceneColor ? (u32)sceneColor->sampledPoolIndex : (u32)compositeColor->sampledPoolIndex,
-        .compositeColorIndex = (u32)compositeColor->sampledPoolIndex,
-        .reactiveMaskIndex   = (u32)reactiveMaskImage.storagePoolIndex,
-        .width               = reactiveMaskImage.extent.width,
-        .height              = reactiveMaskImage.extent.height,
-        .materialIndex       = (u32)material->sampledPoolIndex,
-        .depthIndex          = (u32)depth->sampledPoolIndex,
-        .normalsIndex        = (u32)normals->sampledPoolIndex,
-        .tcMaskIndex         = (u32)tcMaskImage.storagePoolIndex,
-    };
-    vulkanPush(cmd, &reactivePipe, sizeof(pc), &pc);
-
-    u32 groupsX = (reactiveMaskImage.extent.width + 7) / 8;
-    u32 groupsY = (reactiveMaskImage.extent.height + 7) / 8;
-    vulkanDispatch(cmd, &reactivePipe, groupsX, groupsY, 1);
-}
-
-static void fillSkyVelocity(VulkanCommand* cmd, VulkanImage* depth, VulkanImage* velocity) {
-    if (!skyVelocityPipeReady || !velocity || !depth) {
-        return;
-    }
-
-    vulkanBindPipe(cmd, &skyVelocityPipe);
-
-    SkyVelocityPushConstants pc = {
-        .depthIndex    = (u32)depth->sampledPoolIndex,
-        .velocityIndex = (u32)velocity->storagePoolIndex,
-        .width         = velocity->extent.width,
-        .height        = velocity->extent.height,
-    };
-    vulkanPush(cmd, &skyVelocityPipe, sizeof(pc), &pc);
-
-    u32 groupsX = (velocity->extent.width + 7) / 8;
-    u32 groupsY = (velocity->extent.height + 7) / 8;
-    vulkanDispatch(cmd, &skyVelocityPipe, groupsX, groupsY, 1);
-}
-
 void VulkanFsrPass::update() {
     if (vulkan.skipFrame || !rendererIsUpscalerEnabled()) {
+        fsrWasRunning = 0;
+        return;
+    }
+    /* The two temporal upscalers are mutually exclusive: the active provider
+     * takes the ratio axis and the output slot, so while DittoSR holds it FSR
+     * stands down entirely rather than paying for a second upscale. */
+    if (vulkanDittoSrPassIsEnabled()) {
+        fsrWasRunning = 0;
         return;
     }
 
@@ -455,47 +348,13 @@ void VulkanFsrPass::update() {
     vulkanTransition(cmd, &dilatedDepthImage, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
     vulkanTransition(cmd, &dilatedMotionVectorsImage, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
     vulkanTransition(cmd, &reconstructedPrevNearestDepthImage, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
-    vulkanTransition(cmd, &reactiveMaskImage, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
-    vulkanTransition(cmd, &tcMaskImage, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
 
-    /* Fill background motion vectors for sky pixels */
-    vulkanTransition(cmd, velocity, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
-    fillSkyVelocity(cmd, depth, velocity);
-
-    /* Overwrite floor reflection MVs */
-    if (reflVelocityPipeReady) {
-        vulkanBindPipe(cmd, &reflVelocityPipe);
-        ReflVelocityPushConstants rpc = {
-            .depthIndex    = (u32)depth->sampledPoolIndex,
-            .normalsIndex  = (u32)normals->sampledPoolIndex,
-            .velocityIndex = (u32)velocity->storagePoolIndex,
-            .materialIndex = (u32)material->sampledPoolIndex,
-            .width         = velocity->extent.width,
-            .height        = velocity->extent.height,
-        };
-        vulkanPush(cmd, &reflVelocityPipe, sizeof(rpc), &rpc);
-        u32 gX = (velocity->extent.width + 7) / 8;
-        u32 gY = (velocity->extent.height + 7) / 8;
-        vulkanDispatch(cmd, &reflVelocityPipe, gX, gY, 1);
-    }
-
-    vulkanTransition(cmd, velocity, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
-
-    /* Generate reactive mask when upscaler is active.
-     * The alpha-cutout edge detection must always run (it's independent
-     * of compositing).  Only skip the composite-difference portion
-     * when scene and composite are identical (no SSR/AO active). */
-    VulkanImage* opaqueColor = (color != sceneColor) ? sceneColor : NULL;
-    if (reactiveMaskEnabled) {
-        generateReactiveMask(cmd, opaqueColor, color, material, depth, normals);
-        /* DOF-blurred pixels are marked reactive so the upscaler does not
-         * accumulate detail the blur will destroy (max-blend into the mask
-         * the dispatch above just wrote). */
-        vulkanDofPassApplyReactiveMask(cmd, depth);
-    }
-
-    vulkanTransition(cmd, &reactiveMaskImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
-    vulkanTransition(cmd, &tcMaskImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+    /* Sky / reflection motion vectors and the reactive mask — shared with the
+     * other temporal upscaler, so it lives in the preprocessing helper. */
+    upscalerPrepRun(cmd, color, sceneColor, depth, velocity, material, normals);
+    VulkanImage* reactiveMaskImage = upscalerPrepGetReactiveMask();
+    VulkanImage* tcMaskImage       = upscalerPrepGetTCMask();
+    const char haveReactive        = reactiveMaskImage && tcMaskImage;
 
     /* Main FSR dispatch */
     FfxFsr3UpscalerDispatchDescription dispatch = {};
@@ -512,12 +371,12 @@ void VulkanFsrPass::update() {
                                                                     FFX_RESOURCE_USAGE_READ_ONLY,
                                                                     FFX_RESOURCE_STATE_COMPUTE_READ,
                                                                     L"fsr_velocity");
-    if (reactiveMaskEnabled) {
-        dispatch.reactive                   = wrapImageResource(&reactiveMaskImage,
+    if (haveReactive) {
+        dispatch.reactive                   = wrapImageResource(reactiveMaskImage,
                                                                 FFX_RESOURCE_USAGE_READ_ONLY,
                                                                 FFX_RESOURCE_STATE_COMPUTE_READ,
                                                                 L"fsr_reactive");
-        dispatch.transparencyAndComposition = wrapImageResource(&tcMaskImage,
+        dispatch.transparencyAndComposition = wrapImageResource(tcMaskImage,
                                                                 FFX_RESOURCE_USAGE_READ_ONLY,
                                                                 FFX_RESOURCE_STATE_COMPUTE_READ,
                                                                 L"fsr_tc");
@@ -560,7 +419,8 @@ void VulkanFsrPass::update() {
     dispatch.sharpness        = casStrength > 1.0f ? 1.0f : casStrength;
     dispatch.frameTimeDelta      = (float)(utils::timer.frameTime / MILLION); /* ns → ms */
     dispatch.preExposure         = 1.0f;
-    dispatch.reset               = contextJustCreated || (camera->frameIndex <= 2);
+    dispatch.reset               = contextJustCreated || (camera->frameIndex <= 2) || !fsrWasRunning;
+    fsrWasRunning                = 1;
     if (contextJustCreated) {
         contextJustCreated = 0;
     }
@@ -607,21 +467,7 @@ void VulkanFsrPass::removed() {
         profile      = VulkanProfile{};
         profileReady = 0;
     }
-    if (reactivePipeReady) {
-        vulkanDestroyPipe(&reactivePipe);
-        reactivePipe      = VulkanPipe{};
-        reactivePipeReady = 0;
-    }
-    if (skyVelocityPipeReady) {
-        vulkanDestroyPipe(&skyVelocityPipe);
-        skyVelocityPipe      = VulkanPipe{};
-        skyVelocityPipeReady = 0;
-    }
-    if (reflVelocityPipeReady) {
-        vulkanDestroyPipe(&reflVelocityPipe);
-        reflVelocityPipe      = VulkanPipe{};
-        reflVelocityPipeReady = 0;
-    }
+    upscalerPrepShutdown();
 }
 
 VulkanImage* vulkanFsrPassGetOutput(void) {
@@ -658,14 +504,14 @@ void vulkanFsrGetJitterOffset(float* jitterX, float* jitterY, int32_t index, int
 }
 
 void vulkanFsrPassSetReactiveMask(char enabled) {
-    reactiveMaskEnabled = enabled;
+    upscalerPrepSetEnabled(enabled);
 }
 
 char vulkanFsrPassGetReactiveMask(void) {
-    return reactiveMaskEnabled;
+    return upscalerPrepGetEnabled();
 }
 
 VulkanImage* vulkanFsrPassGetReactiveMaskImage(void) {
-    return reactiveMaskImage.img ? &reactiveMaskImage : NULL;
+    return upscalerPrepGetReactiveMask();
 }
 }  // namespace engine

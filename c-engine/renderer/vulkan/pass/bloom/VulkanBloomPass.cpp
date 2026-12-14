@@ -1,9 +1,9 @@
 #include "VulkanBloomPass.h"
 #include "VulkanBloomPass.h"
 #include "events/Events.h"
+#include "renderer/Renderer.h"
 #include "renderer/vulkan/Vulkan.h"
 #include "renderer/vulkan/command/VulkanCommand.h"
-#include "renderer/vulkan/pass/fsr/VulkanFsrPass.h"
 #include "renderer/vulkan/pass/taa/VulkanTaaPass.h"
 #include "renderer/vulkan/pass/dof/VulkanDofPass.h"
 #include "renderer/vulkan/pipeline/VulkanPipe.h"
@@ -230,7 +230,7 @@ void VulkanBloomPass::preUpdate() {
         resolved = vulkanTaaPassGetOutput();
     }
     if (!resolved) {
-        resolved = vulkanFsrPassGetOutput();
+        resolved = rendererGetUpscaledColor();
     }
     if (!resolved) {
         resolved = vulkanFrameResourcesGetCompositeColor();
@@ -262,7 +262,7 @@ void VulkanBloomPass::update() {
         resolved = vulkanTaaPassGetOutput();
     }
     if (!resolved) {
-        resolved = vulkanFsrPassGetOutput();
+        resolved = rendererGetUpscaledColor();
     }
     if (!resolved) {
         resolved = vulkanFrameResourcesGetCompositeColor();

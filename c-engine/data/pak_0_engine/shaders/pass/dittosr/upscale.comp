@@ -1,0 +1,415 @@
+// DittoSR's upscale (output size) — GLSL port of upscale.hlsl. The temporal
+// half of the upscaler: the current frame's 3x3 render samples around the
+// output pixel, the history Catmull-Rom at the previous position, the clip box
+// around the samples' moments, and the blend of the two.
+//
+// Reads : iHist (the previous history), iMda (the convert pass's, xy motion in
+// NDC), iColor, iMotion (the motion pass's checks + derived reactive mask),
+// iChangeIn (the 1x1 change), iReactive (the game's mask, optional), iStab (the
+// previous stability levels), iMom (the previous luma moments), iExposure.
+// Writes: iHistOut (the history, encoded), iOutput (the game's output — only
+// for a debug view, the fused sharpening, or sharpenMode 2), iStabOut (R8G8:
+// the level and the anti-shimmer's running sign), iMomOut (RG16F).
+//
+// Two deliberate divergences from upstream:
+//   * hf/hf3/hf4 are float here (the engine's Vulkan path is FP32, which is
+//     what upstream itself compiles for Vulkan) — see dittosr_common.shader;
+//   * FUSED_MOTION (upstream's 1x variant, which folds the motion pass in) is
+//     not ported: the engine always runs the motion pass separately. The
+//     anti-shimmer IS compiled in, as it always is for Vulkan; the
+//     `antiShimmer` strength turns it off at runtime.
+
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#include "../../includes/globalset.shader"
+#include "dittosr_common.shader"
+
+// (the group: 16 x 8 output pixels — upstream's kUpGX / kUpGY)
+#define GX 16
+#define GY 8
+#define TILE (GX + 4)   // (the tile's row pitch: the group's width at ratio 1 and its margin)
+#define TILEH (GY + 4)
+
+layout(local_size_x = GX, local_size_y = GY, local_size_z = 1) in;
+
+shared vec3 gsTile[TILE * TILEH];  // (the samples encoded, in YCoCg: converted once, not by each pixel's 3x3)
+
+bool upOn(uint b) { return (uint(dc.upBits) & b) != 0u; }
+
+// (the linear blend's: the encoded colour — Reinhard by the brightest channel,
+// then ^ encodePower — in linear light and back, the exposure cancelling out;
+// upBits 8, Reinhard's: the power alone undone)
+vec3 toLin(vec3 t) {
+    t = saturate(t);
+    t = dc.encodePower == 0.5 ? t * t : pow(t, vec3(1.0 / dc.encodePower));
+    if (dc.hdr > 0.5 && !upOn(8u)) t = t / max(1.0 - max3(t), 1.0 / 4096.0);
+    return t;
+}
+vec3 fromLin(vec3 c) {
+    c = max(c, vec3(0.0));
+    if (dc.hdr > 0.5 && !upOn(8u)) c = c / (1.0 + max3(c));
+    return dc.encodePower == 0.5 ? sqrt(c) : pow(c, vec3(dc.encodePower));
+}
+
+vec3 hist(vec2 uv, out vec3 low) {  // (Catmull-Rom in 5 bilinear taps; low: their plain mean, ~3 pixels wide)
+    vec2 sz = dc.os, p = uv * sz, c1 = floor(p - 0.5) + 0.5, f = p - c1;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;
+    vec2 q0 = (c1 - 1.0) / sz, q3 = (c1 + 2.0) / sz, q12 = (c1 + w2 / w12) / sz;
+    vec3 a = dittoSample(di.iHist, vec2(q12.x, q0.y)).rgb;
+    vec3 b = dittoSample(di.iHist, vec2(q0.x, q12.y)).rgb;
+    vec3 c = dittoSample(di.iHist, q12).rgb;
+    vec3 d = dittoSample(di.iHist, vec2(q3.x, q12.y)).rgb;
+    vec3 g = dittoSample(di.iHist, vec2(q12.x, q3.y)).rgb;
+    low = 0.2 * (a + b + c + d + g);
+    vec3 r = a * w12.x * w0.y + b * w0.x * w12.y + c * w12.x * w12.y + d * w3.x * w12.y + g * w12.x * w3.y;
+    float ws = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return saturate(r / ws);
+}
+
+void put(uvec2 id, vec3 g, vec2 stab, float e, vec3 shown) {
+    g = saturate(g);
+    vec4 hs = hstore(id, g, stab.x);
+    dittoStore(di.iHistOut, ivec2(id), hs);
+    // (fused: the output from the history as stored — RGB10A2 rounds it to
+    // 1/1023, as the sharpening pass reads it — plus the sharpening's own term)
+    // (roundEven: HLSL's round is round-half-to-even, GLSL's round half away from zero)
+    if (dc.history10 > 0.5) shown = roundEven(hs.rgb * 1023.0) / 1023.0 + (shown - g);
+    dittoStore(di.iStabOut, ivec2(id), vec4(stab, 0.0, 0.0));
+    // (sharpen writes the output; a debug view, fused or the sharpening off — but in the comparison: here)
+    if (dc.debugView < 0.5 && dc.fusedSharpen <= 0.0 && !(dc.sharpenMode > 1.5 && dc.splitX <= 0.0)) return;
+    vec3 o = dec(saturate(shown), e);
+    vec3 ic;
+    if (dc.indicator > 0.5 && indicatorAt(id, e, ic)) o = ic;
+    dittoStore(di.iOutput, ivec2(id), vec4(o, 1.0));
+}
+void put(uvec2 id, vec3 g, vec2 stab, float e) { put(id, g, stab, e, g); }
+
+ivec2 sampleBase(uvec2 p) {  // (the 3x3's centre sample, as main computes it)
+    vec2 uv = (vec2(p) + 0.5) * dc.osRcp, q = uv * dc.rs;
+    return ivec2(floor(q + dc.jit));
+}
+
+vec3 sampleAt(ivec2 p, ivec2 cs, float e) {
+    return ycc(enc(dittoFetch(di.iColor, clamp(p, ivec2(0), cs)).rgb, e));
+}
+
+// The disocclusion's fill: Catmull-Rom over the 4 x 4 jittered samples around q
+// (from the tile), held within the nearest 2 x 2's range (no ringing). false:
+// the 4 x 4 not all in the tile.
+bool spatial(vec2 q, ivec2 t0, ivec2 tw, out vec3 o) {
+    vec2 g = q + dc.jit - 0.5;  // (sample p stands for p + 0.5 - jit: in sample index space)
+    ivec2 p1 = ivec2(floor(g));
+    vec2 f = g - vec2(p1);
+    ivec2 a = p1 - 1 - t0;
+    o = vec3(0.0);
+    if (any(lessThan(a, ivec2(0))) || any(greaterThan(a + 3, tw - 1))) return false;
+    float fx = f.x, fy = f.y;
+    float wx[4] = float[4](fx * (-0.5 + fx * (1.0 - 0.5 * fx)), 1.0 + fx * fx * (-2.5 + 1.5 * fx),
+                           fx * (0.5 + fx * (2.0 - 1.5 * fx)), fx * fx * (-0.5 + 0.5 * fx));
+    float wy[4] = float[4](fy * (-0.5 + fy * (1.0 - 0.5 * fy)), 1.0 + fy * fy * (-2.5 + 1.5 * fy),
+                           fy * (0.5 + fy * (2.0 - 1.5 * fy)), fy * fy * (-0.5 + 0.5 * fy));
+    vec3 s = vec3(0.0), mn = vec3(1e4), mx = vec3(-1e4);
+    for (int j = 0; j < 4; j++) {
+        for (int i = 0; i < 4; i++) {
+            vec3 c = gsTile[(a.y + j) * TILE + a.x + i];
+            s += c * (wx[i] * wy[j]);
+            if ((i == 1 || i == 2) && (j == 1 || j == 2)) { mn = min(mn, c); mx = max(mx, c); }
+        }
+    }
+    o = clamp(s, mn, mx);
+    return true;
+}
+
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    uvec2 gid = gl_WorkGroupID.xy;
+    uint li = gl_LocalInvocationIndex;
+    float e = encExposure();
+    ivec2 cs = ivec2(dc.rs) - 1;
+    uvec2 g0 = gid * uvec2(GX, GY);
+    ivec2 t0 = sampleBase(g0) - 2;
+    ivec2 tw = sampleBase(min(g0 + uvec2(GX - 1, GY - 1), uvec2(dc.os) - 1u)) + 3 - t0;
+    bool tiled = tw.x <= TILE && tw.y <= TILEH;
+    if (tiled) {
+        // (the row by a float reciprocal: an integer division by tw.x costs more than the loads)
+        float rw = 1.0 / float(tw.x);
+        for (int i = int(li); i < tw.x * tw.y; i += GX * GY) {
+            int y = int((float(i) + 0.5) * rw);
+            ivec2 o = ivec2(i - y * tw.x, y);
+            gsTile[o.y * TILE + o.x] = sampleAt(t0 + o, cs, e);
+        }
+    }
+    groupMemoryBarrier();
+    barrier();
+    if (any(greaterThanEqual(id, uvec2(dc.os)))) return;
+    vec2 uv = (vec2(id) + 0.5) * dc.osRcp, q = uv * dc.rs;
+    vec4 mda4 = dittoSample(di.iMda, uv);
+    float mlen = length(0.5 * mda4.xy * dc.os);
+    float mf = saturate((mlen - 0.5) / 3.5), wd = dc.width > 0.0 ? dc.width : 1.0;
+    float ks = max(dc.ratio, 1.0) / wd;
+    ivec2 b0 = sampleBase(id);
+    bool inTile = tiled && all(greaterThanEqual(b0 - t0, ivec2(1))) && all(lessThanEqual(b0 - t0, tw - 2));
+    // (the samples' colour work in float; positions and weights in float, the
+    // moments about the centre sample - no cancellation; the whole estimate in
+    // YCoCg, back to RGB once at the end)
+    vec3 cc[9];
+    if (inTile) {  // (one branch around the 9 reads, not one in each)
+        int o0 = (b0.y - t0.y - 1) * TILE + b0.x - t0.x - 1;
+        for (int i = 0; i < 9; i++) cc[i] = gsTile[o0 + (i / 3) * TILE + i % 3];
+    } else {
+        for (int i = 0; i < 9; i++) cc[i] = sampleAt(b0 + ivec2(i % 3 - 1, i / 3 - 1), cs, e);
+    }
+    vec3 sg = vec3(0.0), ymn = vec3(1e4), ymx = vec3(-1e4), m1h = vec3(0.0), m2h = vec3(0.0);
+    float wg = 0.0;
+    const float L2E = 1.44269504;
+    vec2 d0 = vec2(b0) + 0.5 - dc.jit - q;
+    vec3 dx = d0.x + vec3(-1.0, 0.0, 1.0), dy = d0.y + vec3(-1.0, 0.0, 1.0);
+    // (the samples' range and moments first: the edge's luma range is theirs)
+    for (int i = 0; i < 9; i++) {
+        ymn = min(ymn, cc[i]); ymx = max(ymx, cc[i]);
+        if (i != 4) { vec3 d3 = cc[i] - cc[4]; m1h += d3; m2h += d3 * d3; }
+    }
+    float lmnh = ymn.x, lmxh = ymx.x;
+    // (upBits 128, the thin-feature lock: a line one sample thin — the centre
+    // above or below both its neighbours on an axis or a diagonal, by a real
+    // step and against the 3 x 3's range)
+    float lockF = 0.0;
+    if (upOn(128u) && mlen < 4.0) {  // (at rest or slow, up to 4 output pixels a frame)
+        float lc0 = cc[4].x;
+        vec4 la = vec4(cc[3].x, cc[1].x, cc[0].x, cc[2].x), lb = vec4(cc[5].x, cc[7].x, cc[8].x, cc[6].x);
+        vec4 rgl = max(min(lc0 - la, lc0 - lb), min(la - lc0, lb - lc0));
+        float ridge = max(max(rgl.x, rgl.y), max(rgl.z, rgl.w));
+        lockF = saturate(ridge / max(lmxh - lmnh, 0.02) * 2.0) * saturate(ridge * 25.0);
+    }
+    // the edge: the samples' luma gradient (Sobel); the narrow Gaussian stretched along it, narrow across it
+    float gx = (cc[2].x + 2.0 * cc[5].x + cc[8].x) - (cc[0].x + 2.0 * cc[3].x + cc[6].x);
+    float gy = (cc[6].x + 2.0 * cc[7].x + cc[8].x) - (cc[0].x + 2.0 * cc[1].x + cc[2].x);
+    float g2 = gx * gx + gy * gy, rg = inversesqrt(max(g2, 1e-10));
+    float es = saturate(g2 * rg / (4.0 * (lmxh - lmnh) + 1e-3));
+    vec2 tng = g2 > 1e-10 ? vec2(-gy, gx) * rg : vec2(0.0, 1.0);
+    float kn = -2.26 * L2E * ks * ks, ke = 0.75 * es;
+    float dt0 = dot(d0, tng);
+    vec3 m1 = m1h / 9.0, sig = sqrt(max(m2h / 9.0 - m1 * m1, vec3(0.0)));
+    m1 += cc[4];
+    // (the smooth estimate — the bilinear of the 4 samples around the pixel)
+    vec2 gq = q + dc.jit - 0.5, fb = gq - floor(gq);
+    bool hx = floor(gq.x) >= float(b0.x), hy0 = floor(gq.y) >= float(b0.y);
+    vec3 c00 = hy0 ? (hx ? cc[4] : cc[3]) : (hx ? cc[1] : cc[0]);
+    vec3 c10 = hy0 ? (hx ? cc[5] : cc[4]) : (hx ? cc[2] : cc[1]);
+    vec3 c01 = hy0 ? (hx ? cc[7] : cc[6]) : (hx ? cc[4] : cc[3]);
+    vec3 c11 = hy0 ? (hx ? cc[8] : cc[7]) : (hx ? cc[5] : cc[4]);
+    vec3 cs2 = mix(mix(c00, c10, fb.x), mix(c01, c11, fb.x), fb.y);
+    // (the narrow Gaussian over those same 4 samples — the pixel's cell)
+    {
+        float ix = hx ? 0.0 : -1.0, iy = hy0 ? 0.0 : -1.0;
+        vec2 ddx = hx ? dx.yz : dx.xy, ddy = hy0 ? dy.yz : dy.xy;
+        vec2 tx = dt0 + tng.x * vec2(ix, ix + 1.0), ty = tng.y * vec2(iy, iy + 1.0);
+        vec4 dt4 = vec4(tx.x + ty.x, tx.y + ty.x, tx.x + ty.y, tx.y + ty.y);
+        vec4 r2 = vec4(ddx.x * ddx.x + ddy.x * ddy.x, ddx.y * ddx.y + ddy.x * ddy.x,
+                       ddx.x * ddx.x + ddy.y * ddy.y, ddx.y * ddx.y + ddy.y * ddy.y);
+        vec4 w4 = exp2(kn * (r2 - ke * dt4 * dt4));
+        sg = c00 * w4.x + c10 * w4.y + c01 * w4.z + c11 * w4.w;
+        wg = w4.x + w4.y + w4.z + w4.w;
+        // (upBits 2, the linear blend: the 4 samples averaged in linear light;
+        // glints: the same where one of the 4 is bright)
+        bool lin4 = (upOn(2u) && !upOn(16u)) || max(max(c00.x, c10.x), max(c01.x, c11.x)) > 0.7;
+        if (lin4) {  // (16: the blend alone)
+            vec3 lsum = toLin(rgb(c00)) * w4.x + toLin(rgb(c10)) * w4.y + toLin(rgb(c01)) * w4.z + toLin(rgb(c11)) * w4.w;
+            sg = ycc(fromLin(lsum / max(wg, 1e-6))) * max(wg, 1e-6);
+        }
+    }
+    vec3 cg = sg / max(wg, 1e-6);
+    float cf = saturate(wg);
+    vec3 cur = mix(cs2, cg, smoothstep(0.05, dc.conf > 0.0 ? dc.conf : 0.6, cf));
+    float dcur = cur.x - cs2.x;  // (fused sharpening: the new frame's detail)
+    vec2 puv = uv - 0.5 * mda4.xy;
+    if (dc.debugView > 0.5 && dc.debugView < 1.5) {
+        put(id, vec3(saturate(abs(0.5 * mda4.xy * dc.os) * 64.0), 0.0), vec2(0.0, 0.5), 1.0);
+        return;
+    }
+    // (debug view 7, the jitter plot in the top right corner)
+    if (dc.debugView > 6.5 && dc.debugView < 7.5) {
+        float bs = floor(192.0 * dc.os.y / 1080.0), mg = floor(16.0 * dc.os.y / 1080.0);
+        vec2 pp = vec2(id) + 0.5 - vec2(dc.os.x - mg - bs, mg);
+        if (all(greaterThanEqual(pp, vec2(0.0))) && all(lessThan(pp, vec2(bs)))) {
+            vec2 dp = 0.5 * bs + dc.jit * (bs - 2.0 * mg);
+            float rd = max(1.5, bs / 64.0);
+            float now = 1.0 - smoothstep(rd - 1.0, rd + 0.5, length(pp - dp));
+            float trail = dc.reset > 0.5 ? now : max(dittoFetch(di.iHist, ivec2(id)).r * 0.94, now);
+            float axes = abs(pp.x - 0.5 * bs) < 0.5 || abs(pp.y - 0.5 * bs) < 0.5 ? 0.2 : 0.0;
+            float edge = (any(lessThan(pp, vec2(1.0))) || any(greaterThan(pp, vec2(bs) - 1.0))) ? 0.6 : 0.0;
+            dittoStore(di.iHistOut, ivec2(id), vec4(trail, trail, trail, 0.0));
+            dittoStore(di.iStabOut, ivec2(id), vec4(0.0));
+            dittoStore(di.iMomOut, ivec2(id), vec4(0.0));
+            vec3 v = vec3(max(0.05 + 0.85 * trail, axes + edge));
+            dittoStore(di.iOutput, ivec2(id), vec4(mix(v, vec3(1.0, 0.15, 0.15), now), 1.0));
+            return;
+        }
+    }
+    bool off = any(lessThan(puv, vec2(0.0))) || any(greaterThan(puv, vec2(1.0)));
+    if (dc.reset > 0.5 || off) {  // (no history: the disocclusion's fill, else the smooth estimate)
+        vec3 fill = vec3(0.0);
+        dittoStore(di.iMomOut, ivec2(id), vec4(cs2.x, cs2.x * cs2.x, 0.0, 0.0));
+        put(id, rgb(inTile && spatial(q, t0, tw, fill) ? fill : cs2), vec2(0.0, 0.5), e);
+        // (debug views 5 and 6: no history to compare — magenta)
+        if (dc.debugView > 4.5 && dc.debugView < 6.5) dittoStore(di.iOutput, ivec2(id), vec4(1.0, 0.0, 1.0, 1.0));
+        return;
+    }
+    // the motion pass's, at render size: x = the motion's change against its
+    // neighbours' (rj), y = the disocclusion (dz), z = the derived reactive mask
+    vec4 ax = dittoSample(di.iMotion, uv);
+    float rj = ax.x, dz = ax.y;
+    // (where the history is lost — something revealed, another object's edge —
+    // the fill takes the place of the Gaussians' estimate: sharp from the first frame)
+    float lost = saturate(max(rj, dz) * 1.5 - 0.25);
+    if (lost > 0.0 && inTile) {
+        vec3 fill;
+        if (spatial(q, t0, tw, fill)) cur = mix(cur, fill, lost);
+    }
+    vec3 hl = vec3(0.0);
+    vec3 hy = ycc(hist(puv, hl));
+    hl = ycc(hl);
+    vec3 hyRaw = hy;  // (debug views 5 and 6: the moved history, before its clip)
+    vec2 sp2 = dittoSample(di.iStab, puv).xy;  // (x the stability level, y the anti-shimmer's running sign)
+    float sp = sp2.x, up = sp2.y * 2.0 - 1.0;
+    // (the share of the image that changed against its history — the change pass's one pixel)
+    float gch = dc.changeScale * smoothstep(0.2, 0.5, dittoFetch(di.iChangeIn, ivec2(0)).x);
+    float rest = dc.gammaRest > 0.0 ? dc.gammaRest : 1.5;
+    float gam = mix(rest, dc.motionGamma, saturate(mlen * 0.25)) * (1.0 - 0.5 * dz);
+    gam *= 1.0 - 0.6 * rj;
+    // (the temporal clip box: at rest and stable, the box's luma about its mean
+    // over the frames — the last frame's moments, read only where the box uses them)
+    vec2 pm = vec2(0.0);
+    if (upOn(1u) && sp > 0.0 && mlen < 1.0) pm = dittoSample(di.iMom, puv).xy;
+    // (the particles' response: the 3 x 3's mean against the history's low
+    // frequencies, by the samples' spread — there the box narrows toward 1 sigma)
+    float chg = saturate((abs(m1.x - hl.x) / (sig.x + 0.03) - 0.5 * (1.0 + 2.0 * saturate(dc.ratio - 1.5))) * 1.2);
+    float lockK = lockF * (1.0 - saturate(mlen * 0.25)) * (1.0 - chg);
+    gam *= 1.0 + lockK;
+    gam = mix(gam, min(gam, 1.0), chg);
+    float tmY = m1.x, tm2 = m1.x * m1.x + sig.x * sig.x;
+    {
+        float rf = sp * (1.0 - saturate(mlen)) * (pm.y > 0.0 ? 1.0 : 0.0) * (upOn(1u) ? 1.0 : 0.0) * (1.0 - chg);
+        float wM = mix(1.0, 0.1, rf);
+        tmY = mix(pm.x, tmY, wM); tm2 = mix(pm.y, tm2, wM);
+        float tsg = sqrt(max(tm2 - tmY * tmY, 0.0));
+        m1.x = mix(m1.x, tmY, rf); sig.x = mix(sig.x, max(sig.x, tsg), rf);
+    }
+    vec3 blo = m1 - gam * sig, bhi = m1 + gam * sig;
+    float mm = dc.motionMinMax * saturate(mlen * 0.5);
+    blo = mix(blo, max(blo, ymn), vec3(mm)); bhi = mix(bhi, min(bhi, ymx), vec3(mm));
+    vec3 bc = 0.5 * (blo + bhi), ext3 = 0.5 * (bhi - blo) + 1.0 / 255.0;
+    // (splitClip: the box against the history's low frequencies — the jittered
+    // samples' aliasing of fine detail no longer counts as a change)
+    vec3 hc = dc.splitClip > 0.5 ? hl : hy;
+    vec3 dir = hc - bc;
+    vec3 ad = abs(dir) / ext3;
+    float t = max(ad.x, max(ad.y, ad.z));
+    vec3 hcc = t > 1.0 ? bc + dir / t : hc;
+    // (historySharpen: that detail a little stronger as far as the history was
+    // resampled off whole pixels, 4 f (1 - f) — the axes' mean)
+    vec2 rf = fract(puv * dc.os - 0.5), rl = 4.0 * rf * (1.0 - rf);
+    float dk = 1.0 + dc.historySharpen * (1.0 + 2.0 * lockK) * 0.5 * (rl.x + rl.y);
+    // (the extra held within the samples' range — past it, it grew into the tiles' zone plate over the frames)
+    vec3 dtl = (hy - hl) * (1.0 - smoothstep(1.0, 2.5, t)), bse = hcc + dtl;
+    vec3 lo = min(bse, min(hcc, ymn)), hi = max(bse, max(hcc, ymx));
+    hy = dc.splitClip > 0.5 ? clamp(bse + (dk - 1.0) * dtl, lo, hi) : hcc;
+    float dhis = hy.x - hcc.x;  // (fused sharpening: the history's detail over its low frequencies)
+    float hr = saturate(dc.ratio - 2.0);
+    float bRest = mix(0.2, dc.alphaRest > 0.0 ? dc.alphaRest : 0.035, sp), bMove = dc.motionShare * (1.0 + 0.67 * hr);
+    float rmp = saturate((mlen - dc.rampLo) / max(dc.rampHi - dc.rampLo, 1e-3));
+    float base = dc.alphaSlow > 0.0
+                     ? mix(mix(bRest, max(bRest, dc.alphaSlow), rmp), bMove, saturate((mlen - dc.rampHi) / max(8.0 - dc.rampHi, 1e-3)))
+                     : mix(bRest, bMove, rmp);
+    // (moving, less contrast between the pixels a sample landed near and the rest)
+    float near = dc.motionNear > 0.0 ? mix(dc.shareNear, dc.motionNear, mf) : dc.shareNear;
+    // (below 1.5x, still and stable, less of each near sample)
+    near *= 1.0 - 0.33 * (1.0 - saturate((dc.ratio - 1.0) * 2.0)) * sp * (1.0 - saturate(mlen));
+    float landw = smoothstep(0.05, 0.8, cf);
+    float a = base * mix(dc.shareFar, near, landw);
+    // (frameWeight: the user's persistence; above 1, a quarter of its excess at rest)
+    float fwRest = dc.frameWeight > 1.0 ? 1.0 + 0.25 * (dc.frameWeight - 1.0) : dc.frameWeight;
+    a = saturate(a * mix(fwRest, dc.frameWeight, mf));
+    // (antiShimmer: the sign of the new frame's difference from the history, its
+    // running mean where the pixel was. Alternating — aliasing — less of the new
+    // frame; consistent — the history lagging — as it is)
+    float sIn = clamp((cur.x - hy.x) * 250.0, -1.0, 1.0);
+    float un = mix(up, sIn, 0.5 * landw);
+    a *= 1.0 - dc.antiShimmer * (1.0 - abs(un)) * sp * saturate(2.0 - 2.0 * t);
+    a *= 1.0 - 0.6 * lockK;  // (the thin-feature lock: less of each new frame)
+    // (depthStab, an experiment: far content at rest or slow steadier)
+    if (dc.depthStab > 0.0) {
+        float far = saturate((dc.farNear - mda4.w) / max(0.5 * dc.farNear, 1e-8)) * (1.0 - saturate(mlen * 0.5)) * sp;
+        a *= 1.0 - 0.6 * dc.depthStab * far;
+    }
+    a = mix(a, 0.6, dz);
+    // the reaction: the history outside the samples' range by t — something
+    // changed — the new frame by it
+    a = mix(a, mix(0.5, 0.95, gch), saturate((t - 1.0) * dc.react));
+    a = mix(a, max(a, 0.5), gch);
+    a = mix(a, max(a, 0.6), rj);
+    // (the game's reactive mask: particles, transparencies without motion of their own)
+    float rv = 0.0;
+    if (dc.hasReactive > 0.5) rv = max(saturate(dittoSample(di.iReactive, uv).x * dc.reactiveScale), ax.z);
+    else rv = ax.z;
+    a = max(a, rv);
+    // (the stability for the next frame: 0 where the history was cut, else one step up)
+    bool cut = t > 1.25 || rj > 0.5 || dz > 0.5 || gch > 0.5 || rv > 0.5;
+    vec3 res = rgb(mix(hy, cur, saturate(a)));
+    // (upBits 2: the blend in linear light — the box, the clip and the reactions encoded as before)
+    if (upOn(2u)) res = fromLin(mix(toLin(rgb(hy)), toLin(rgb(cur)), saturate(a)));
+    // (very bright: each channel no higher than the brightest sample's brightest one)
+    float rb = max3(res);
+    if (rb > 0.8 && inTile) {
+        int o0 = (b0.y - t0.y - 1) * TILE + b0.x - t0.x - 1;
+        float smx = 0.0;
+        for (int i = 0; i < 9; i++) smx = max(smx, mxc(gsTile[o0 + (i / 3) * TILE + i % 3]));
+        res = mix(res, min(res, vec3(smx)), smoothstep(0.8, 0.9, rb));
+    }
+    dittoStore(di.iMomOut, ivec2(id), vec4(tmY, tm2, 0.0, 0.0));  // (the moments for the next frame)
+    bool landed = hr <= 0.0 || cf > 0.15 * hr || mlen > 1.0;
+    float stab = cut ? 0.0 : min(sp + (landed ? dc.stabStep : 0.0), 1.0);
+    vec2 stab2 = vec2(stab, 0.5 + 0.5 * (cut ? sIn : un));
+    if (dc.debugView > 1.5 && dc.debugView < 6.5) {  // (the history as usual, the output a view of the decision)
+        vec3 v = dc.debugView < 2.5 ? vec3(saturate(a))
+                 : dc.debugView < 3.5 ? vec3(sp)
+                                      : vec3(saturate(t - 1.0), cut ? 1.0 : 0.0, cf);
+        if (dc.debugView > 4.5 && dc.debugView < 5.5) {
+            float er = saturate(8.0 * length((hyRaw - cur) * vec3(1.0, 0.5, 0.5)));
+            vec3 ht = saturate(vec3(1.5 - abs(4.0 * er - 3.0), 1.5 - abs(4.0 * er - 2.0), 1.5 - abs(4.0 * er - 1.0)));
+            v = 0.25 * vec3(saturate(cur.x)) + ht * smoothstep(0.1, 0.3, er);
+        }
+        if (dc.debugView > 5.5) {
+            float mY = 0.5 * (hyRaw.x + cur.x), dY = 2.0 * (hyRaw.x - cur.x);
+            v = saturate(vec3(mY + dY, mY - dY, mY - dY));
+        }
+        dittoStore(di.iHistOut, ivec2(id), hstore(id, res, stab));
+        dittoStore(di.iStabOut, ivec2(id), vec4(stab2, 0.0, 0.0));
+        dittoStore(di.iOutput, ivec2(id), vec4(v, 1.0));
+        return;
+    }
+    // the fused sharpening (fusedSharpen > 0): the output, not the history — the
+    // blend's detail added to the luma by sharpen.hlsl's strength, within the
+    // samples' luma range and a quarter beyond moving; not on very bright pixels
+    vec3 shown = res;
+    if (dc.fusedSharpen > 0.0) {
+        float sh = saturate(dc.sharpness);
+        float boost = 1.0 + 0.3 * saturate((dc.ratio - 1.5) / 1.5) + 0.3 * saturate((2160.0 - dc.os.y) / 1080.0);
+        float kr = sh < 0.6 ? 0.25 * (sh - 0.6) : min(0.125 * boost, 0.2) * (sh - 0.6) / 0.4;
+        float km = 0.1 * sh * (1.0 + 1.25 * hr);
+        float mv = saturate(mlen * 0.5);
+        float kk = min(mix(kr > 0.0 ? kr * (0.5 + 0.5 * stab) : kr, km, mv), 0.2);
+        // (as CAS: by the room the samples' luma range leaves before black or white over its peak)
+        if (kk > 0.0) kk *= sqrt(saturate(min(ymn.x, 1.0 - ymx.x) / max(ymx.x, 1e-4)));
+        float g = dc.fusedSharpen * (0.8 - 0.5 * hr) * 4.0 * kk / (1.0 - 4.0 * kk);
+        float yb = 0.25 * res.r + 0.5 * res.g + 0.25 * res.b;
+        float mrg = 0.25 * (1.0 - hr) * (ymx.x - ymn.x) * mv;
+        float yt = clamp(yb + g * mix(dhis, dcur, saturate(a)), min(yb, ymn.x - mrg), max(yb, ymx.x + mrg));
+        shown = res + (yt - yb) * (1.0 - smoothstep(0.8, 0.9, max3(res)));
+    }
+    put(id, res, stab2, e, shown);
+}

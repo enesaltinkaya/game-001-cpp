@@ -99,16 +99,50 @@ void ecsPreUpdate(void) {  // runs every frame
     }
 }
 
+/* Key edges (input.pressed / input.released) are raised once per *render*
+ * frame, but this loop runs on a fixed 60 Hz tick: at a higher render rate
+ * most frames drain no substep at all (measured ~83% at ~320 fps), and the
+ * next frame's sdlInputReset() clears the edge. Any system sampling
+ * input.pressed in update() — the pause-menu ESC key among them — therefore
+ * never sees most presses, so the key has to be pressed several times.
+ * heldPressed/heldReleased keep an edge until one substep has read it. */
+static i32 heldPressed  = -1;
+static i32 heldReleased = -1;
+
 static void ecsUpdateForTimer(void) {
     frameLogUpdateSubstep();
+    // Feed the substeps the edge held over from an earlier frame when this
+    // frame polled none: the skipped frames queued it up for this one.
+    if (input.pressed == -1)  input.pressed  = heldPressed;
+    if (input.released == -1) input.released = heldReleased;
+
     const i32 n = static_cast<i32>(ecs.systems.size());
     for (i32 i = 0; i < n; i++) {
         systemUpdate(ecs.systems[i]);
     }
+
+    // Consumed. Later substeps of this frame must not act on the same press
+    // again (a hitch frame runs many substeps and used to handle one ESC key
+    // as many times), and nothing may carry over past this frame.
+    heldPressed  = -1;
+    heldReleased = -1;
+    input.pressed  = -1;
+    input.released = -1;
 }
 
 void ecsUpdate(void) {  // might not run every frame, might run multiple times per frame
+    // Queue this frame's edges for the substeps, then hand them back so the
+    // once-per-frame readers (preUpdate/postUpdate: player actions, flying
+    // camera, physics/sound/RMLUI hotkeys) keep seeing exactly their own edge.
+    const i32 framePressed  = input.pressed;
+    const i32 frameReleased = input.released;
+    if (framePressed != -1)  heldPressed  = framePressed;
+    if (frameReleased != -1) heldReleased = frameReleased;
+
     utils::timerUpdate(ecsUpdateForTimer);
+
+    input.pressed  = framePressed;
+    input.released = frameReleased;
 }
 
 void ecsPostUpdate(void) {  // runs every frame

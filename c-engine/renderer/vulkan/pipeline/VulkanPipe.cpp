@@ -11,8 +11,6 @@
 #include "renderer/vulkan/resources/VulkanBuffer.h"
 
 namespace engine {
-static VkShaderModule vulkanCreateShader(const char* path);
-static void vulkanDestroyShader(VkShaderModule shader);
 static void createGraphicsPipe(VulkanPipe* pipe, VulkanPipeInfo pipeInfo);
 static void createComputePipe(VulkanPipe* pipe, VulkanPipeInfo pipeInfo);
 

@@ -70,7 +70,9 @@ void GameSystem::added() {
 
 void GameSystem::removed() {}
 
-void GameSystem::preUpdate() {}
+void GameSystem::preUpdate() {
+    gameStatePreUpdate();
+}
 
 void GameSystem::update() {
     gameStateUpdate();

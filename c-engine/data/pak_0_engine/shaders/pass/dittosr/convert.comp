@@ -1,0 +1,143 @@
+// DittoSR's convert pass — GLSL port of convert.hlsl (Snapdragon GSR 2, BSD-3).
+// See dittosr_common.shader for how upstream's cbuffer and registers map here.
+//
+// The motion of the nearest of the 3x3. Render size. iMdaOut (RGBA16F):
+// xy = the motion in NDC (2 x (uv - the previous uv)), z unused, w = the
+// nearest of the 3x3's nearness (1 - depth) — the next frame's disocclusion
+// test reads it where the pixel went.
+//   One group row more, below the image: its first group the fast settling
+// (how much of the image changed against the history, into iChange's one
+// texel), its second the auto exposure (into iExposure's).
+
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#include "../../includes/globalset.shader"
+#include "dittosr_common.shader"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+float depthAt(ivec2 p, ivec2 ds) {
+    float d = dittoFetch(di.iDepth, clamp(p, ivec2(0), ds)).x;
+    return dc.depthInverted > 0.5 ? 1.0 - d : d;
+}
+
+// the motion at render pixel p, from the motion vectors' texel offset by best
+// (in render pixels), in uv (uv - the previous uv)
+vec2 motionOf(ivec2 p, ivec2 best) {
+    vec2 texCoord = (vec2(p) + 0.5) * dc.rsRcp;
+    ivec2 ms = ivec2(dc.mvSize);
+    ivec2 mp = clamp(ivec2(texCoord * dc.mvSize), ivec2(0), ms - 1);
+    // (the offset in the vectors' own texels: they may be at the output resolution)
+    // (roundEven, not round: HLSL's round is round-half-to-even (dxc emits GLSL.std.450
+    // RoundEven), GLSL's is half away from zero. A tie here would snap the motion by a
+    // whole texel.)
+    ivec2 mb = ivec2(roundEven(vec2(best) * dc.mvSize * dc.rsRcp));
+    vec2 mv = dittoFetch(di.iVelocity, clamp(mp + mb, ivec2(0), ms - 1)).xy;
+    return -(mv * dc.mvScale - dc.jitCancel);
+}
+
+// the motion of the nearest of the 3x3 around render pixel p, in uv; dmin: its depth
+vec2 motionAt(ivec2 p, out float dmin) {
+    ivec2 ds = ivec2(dc.rs) - 1;
+    ivec2 best = ivec2(0);
+    dmin = depthAt(p, ds);  // (the centre unless a neighbour is strictly nearer)
+    for (int i = 0; i < 9; i++) {
+        ivec2 q = ivec2(i % 3 - 1, i / 3 - 1);
+        float dd = depthAt(p + q, ds);
+        if (dd < dmin) { dmin = dd; best = q; }
+    }
+    return motionOf(p, best);
+}
+
+shared float gsHit[64];
+shared float gsSeen[64];
+
+void change(uint li) {
+    // (64 threads: 4 per cell, 4 points each)
+    float e = encExposure();
+    int cell = int(li) / 4, part = int(li) % 4;
+    ivec2 cp = ivec2(cell % 4, cell / 4);
+    ivec2 r = ivec2(dc.rs);
+    float n = 0.0, c = 0.0;
+    for (int i = part * 4; i < part * 4 + 4; i++) {
+        vec2 g = (vec2(cp * 4 + ivec2(i % 4, i / 4)) + 0.5) / 16.0;
+        ivec2 q = ivec2(g * vec2(r));
+        float dmin;
+        vec2 puv = (vec2(q) + 0.5) * dc.rsRcp - motionAt(q, dmin);
+        if (any(lessThan(puv, vec2(0.0))) || any(greaterThan(puv, vec2(1.0)))) continue;
+        vec3 cur = enc(dittoFetch(di.iColor, q).rgb, e);
+        float d = abs(dot(cur - dittoSample(di.iHist, puv).rgb, vec3(0.25, 0.5, 0.25)));
+        c += step(0.1, d); n += 1.0;
+    }
+    gsHit[li] = c; gsSeen[li] = n;
+    groupMemoryBarrier(); barrier();
+    if (li != 0u) return;
+    float s = 0.0;
+    for (int k = 0; k < 16; k++) {
+        float cc = gsHit[k * 4] + gsHit[k * 4 + 1] + gsHit[k * 4 + 2] + gsHit[k * 4 + 3];
+        float nn = gsSeen[k * 4] + gsSeen[k * 4 + 1] + gsSeen[k * 4 + 2] + gsSeen[k * 4 + 3];
+        s += nn > 0.0 ? cc / nn : 0.0;
+    }
+    dittoStore(di.iChange, ivec2(0), vec4(dc.reset > 0.5 ? 0.0 : s / 16.0));
+}
+
+shared float gsLog[64];
+shared float gsDepth[100];  // (the group's 8 x 8 and a pixel around: the depths, un-inverted)
+
+// The auto exposure (the game asked for it, giving none): FSR 3.1's, over
+// 32 x 32 points of the render image, eased over the frames. See convert.hlsl
+// for why a game's HDR far above 1 needs it.
+void autoexp(uint li) {
+    ivec2 r = ivec2(dc.rs);
+    float s = 0.0;
+    for (int i = 0; i < 16; i++) {
+        int k = int(li) * 16 + i;
+        ivec2 q = ivec2((vec2(float(k % 32), float(k / 32)) + 0.5) / 32.0 * vec2(r));
+        vec3 c = max(dittoFetch(di.iColor, q).rgb, vec3(0.0)) / max(dc.preExposure, 1e-8);
+        s += log2(max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-5));
+    }
+    gsLog[li] = s;
+    groupMemoryBarrier(); barrier();
+    if (li != 0u) return;
+    float t = 0.0;
+    for (int j = 0; j < 64; j++) t += gsLog[j];
+    /* dxc folds -log2(2.4) to -1.26303434; glslc folds the same expression to
+     * -1.26303446, one ULP up. The harness compares bits and the HLSL is the
+     * reference, so the port pins the reference's constant rather than asking a
+     * second compiler for its own opinion. */
+    float target = min(-1.26303434 - t / 1024.0, 0.0);
+    float prev = dittoFetch(di.iExposure, ivec2(0)).x;
+    bool fresh = dc.reset > 0.5 || !(prev > 1e-12 && prev < 1e12);
+    dittoStore(di.iExposureOut, ivec2(0), vec4(exp2(fresh ? target : mix(log2(prev), target, 0.1))));
+}
+
+void main() {
+    uvec2 gid = gl_WorkGroupID.xy;
+    uint li = gl_LocalInvocationIndex;
+    if (gid.y == (uint(dc.rs.y) + 7u) / 8u) {  // (the extra row: its first group the change, its second the exposure)
+        if (gid.x == 0u) change(li);
+        else if (gid.x == 1u && dc.autoExposure > 0.5) autoexp(li);
+        return;
+    }
+    ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+    // (the nearest of the 3x3: a moving silhouette's own motion over the
+    // background around it — its depths from the group's 10 x 10 tile, each
+    // loaded once)
+    ivec2 ds = ivec2(dc.rs) - 1;
+    for (int i = int(li); i < 100; i += 64)
+        gsDepth[i] = depthAt(ivec2(gid * 8u) - 1 + ivec2(i % 10, i / 10), ds);
+    groupMemoryBarrier(); barrier();
+    if (id.x >= int(dc.rs.x) || id.y >= int(dc.rs.y)) return;
+    ivec2 o = id - ivec2(gid * 8u);
+    ivec2 best = ivec2(0);
+    float dmin = gsDepth[(o.y + 1) * 10 + o.x + 1];  // (the centre unless a neighbour is strictly nearer)
+    for (int i = 0; i < 9; i++) {
+        float dd = gsDepth[(o.y + i / 3) * 10 + o.x + i % 3];
+        if (dd < dmin) { dmin = dd; best = ivec2(i % 3 - 1, i / 3 - 1); }
+    }
+    vec2 v = motionOf(id, best);
+    dittoStore(di.iMdaOut, id, vec4(2.0 * v, 0.0, 1.0 - dmin));
+}

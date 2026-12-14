@@ -20,6 +20,10 @@ enum GameState {
 struct StateCallbacks {
     void (*enter)(void);
     void (*exit)(void);
+    /* preUpdate runs once per render frame, before the fixed-timestep update().
+     * Put key handling here: a GUI's own key handling (RMLUI document handlers)
+     * also runs once per render frame, so the two stay in step. */
+    void (*preUpdate)(void);
     void (*update)(void);
 };
 
@@ -27,6 +31,7 @@ struct StateCallbacks {
 
 void gameStateInit(void);
 void gameStateTransition(GameState target);
+void gameStatePreUpdate(void);
 void gameStateUpdate(void);
 GameState gameStateCurrent(void);
 
@@ -49,6 +54,7 @@ void gameStateLoadingAzgaarUpdate(void);
 
 void gameStateGameplayEnter(void);
 void gameStateGameplayExit(void);
+void gameStateGameplayPreUpdate(void);
 void gameStateGameplayUpdate(void);
 
 /* ── Load state for async transitions ──────────────────────────────────────── */

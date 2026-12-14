@@ -15,6 +15,8 @@
 #include "renderer/vulkan/pass/ao/VulkanAOPass.h"
 #include "renderer/vulkan/pass/bloom/VulkanBloomPass.h"
 #include "renderer/vulkan/pass/contact_shadow/VulkanContactShadowPass.h"
+#include "renderer/vulkan/pass/dittosr/VulkanDittoSrPass.h"
+#include "renderer/vulkan/pass/fsr/VulkanFsrPass.h"
 #include "renderer/vulkan/pass/fsr/VulkanFsrUtils.h"
 #include "renderer/vulkan/pass/gi/VulkanGiPass.h"
 #include "renderer/vulkan/pass/shadow/VulkanShadowPass.h"
@@ -27,11 +29,13 @@ namespace engine {
 static AAMode sanitizeAAMode(AAMode mode);
 static RendererAASettings sanitizeAASettings(RendererAASettings settings);
 static RendererUpscalerMode sanitizeUpscalerMode(RendererUpscalerMode mode);
+static RendererUpscalerProvider sanitizeUpscalerProvider(RendererUpscalerProvider provider);
 static float sanitizeRenderScale(float scale);
 
 Renderer renderer;
 static AAMode aaMode                     = AA_OFF;
 static RendererUpscalerMode upscalerMode = RENDERER_UPSCALER_OFF;
+static RendererUpscalerProvider upscalerProvider = RENDERER_UPSCALER_PROVIDER_FSR;
 static RendererAASettings aaSettings     = {
     .casStrength = 1.0f,
     .taaWeight   = 0.9f,
@@ -51,11 +55,41 @@ void RenderSystem::added() {
         savedScale = 1.0f;
     }
 
-    rendererSetUpscalerMode((RendererUpscalerMode)(int)utils::settingsGetDouble("upscalerMode"));
+    /* ENGINE_UPSCALER_MODE overrides the stored ratio axis (0 = Off, then
+     * Native AA / Quality / Balanced / Performance / Ultra Performance). It
+     * exists so a measurement run can pick a configuration without editing the
+     * saved settings — see scripts/shimtest.sh. */
+    RendererUpscalerMode mode = (RendererUpscalerMode)(int)utils::settingsGetDouble("upscalerMode");
+    if (const char* modeEnv = getenv("ENGINE_UPSCALER_MODE")) {
+        mode = (RendererUpscalerMode)atoi(modeEnv);
+    }
+    rendererSetUpscalerMode(mode);
+    /* The provider axis: which temporal upscaler takes the ratio axis. Set
+     * before vulkanInit() so the passes see it while they are added.
+     * ENGINE_UPSCALER_PROVIDER ("fsr" / "ditto", or 0 / 1) and the older
+     * ENGINE_DITTO_SR (non-zero = DittoSR, "0" = FSR) override the stored
+     * setting, so a verification run never has to persist a change. */
+    RendererUpscalerProvider provider =
+        (RendererUpscalerProvider)(int)utils::settingsGetDouble("upscalerProvider");
+    if (const char* dittoEnv = getenv("ENGINE_DITTO_SR")) {
+        provider = (dittoEnv[0] && strcmp(dittoEnv, "0") != 0) ? RENDERER_UPSCALER_PROVIDER_DITTO
+                                                              : RENDERER_UPSCALER_PROVIDER_FSR;
+    }
+    if (const char* provEnv = getenv("ENGINE_UPSCALER_PROVIDER")) {
+        provider = (strcmp(provEnv, "ditto") == 0 || atoi(provEnv) != 0) ? RENDERER_UPSCALER_PROVIDER_DITTO
+                                                                        : RENDERER_UPSCALER_PROVIDER_FSR;
+    }
+    rendererSetUpscalerProvider(provider);
     rendererSetRenderScale(savedScale);
     /* taaEnabled is authoritative for TAA; a stale aaMode value must not
-     * re-enable it. */
-    rendererSetAAMode(utils::settingsGetBool("taaEnabled") ? AA_TAA : AA_OFF);
+     * re-enable it. ENGINE_TAA_ENABLED overrides it for the same reason the
+     * upscaler vars do: the three temporal configurations are compared without
+     * rewriting the player's settings file. */
+    bool taaOn = utils::settingsGetBool("taaEnabled");
+    if (const char* taaEnv = getenv("ENGINE_TAA_ENABLED")) {
+        taaOn = atoi(taaEnv) != 0;
+    }
+    rendererSetAAMode(taaOn ? AA_TAA : AA_OFF);
     rendererSetAASettings(RendererAASettings{
         .casStrength = (float)(utils::settingsGetDouble("aaCasStrength") / 100.0),
         .taaWeight   = (float)utils::settingsGetDouble("taaWeight"),
@@ -202,6 +236,37 @@ bool rendererIsUpscalerEnabled(void) {
     return upscalerMode != RENDERER_UPSCALER_OFF;
 }
 
+void rendererSetUpscalerProvider(RendererUpscalerProvider provider) {
+    RendererUpscalerProvider oldProvider = upscalerProvider;
+    upscalerProvider                     = sanitizeUpscalerProvider(provider);
+    if (upscalerProvider == oldProvider) {
+        return;
+    }
+    /* Both providers answer the ratio axis with the same render resolution and
+     * the same jitter, so switching needs no resize and no swapchain recreate;
+     * each provider starts its own history over when it takes the frame. */
+    rendererUpdateRenderDimensions();
+    utils::info("renderer: upscaler provider %s",
+                upscalerProvider == RENDERER_UPSCALER_PROVIDER_DITTO ? "dittosr" : "fsr");
+}
+
+RendererUpscalerProvider rendererGetUpscalerProvider(void) {
+    return upscalerProvider;
+}
+
+VulkanImage* rendererGetUpscaledColor(void) {
+    if (!rendererIsUpscalerEnabled()) {
+        return nullptr;
+    }
+    /* Only the selected provider may answer, and only while it actually runs:
+     * the other one's output image survives a switch and would otherwise be
+     * handed out stale. */
+    if (rendererGetUpscalerProvider() == RENDERER_UPSCALER_PROVIDER_DITTO) {
+        return vulkanDittoSrPassIsEnabled() ? vulkanDittoSrPassGetOutput() : nullptr;
+    }
+    return vulkanFsrPassIsEnabled() ? vulkanFsrPassGetOutput() : nullptr;
+}
+
 void rendererUploadTexture(Texture* texture, bool nonColor, bool genMips) {
     if (!vulkan.device) return;  // vulkan not initialized yet
     vulkanLoadTexture(texture, nonColor, genMips);
@@ -297,6 +362,9 @@ static void taaJitterOffset(float* jitterX, float* jitterY, int32_t index) {
 }
 
 int32_t rendererGetJitterPhaseCount(u32 renderWidth, u32 displayWidth) {
+    /* The upscaler axis answers for both providers: DittoSR's own
+     * ditto_jitter_phase_count is FSR 3.1's formula, so there is nothing
+     * provider-specific to select here. */
     if (rendererIsUpscalerEnabled()) {
         return vulkanFsrGetJitterPhaseCount(renderWidth, displayWidth);
     }
@@ -378,6 +446,13 @@ static RendererUpscalerMode sanitizeUpscalerMode(RendererUpscalerMode mode) {
     return mode;
 }
 
+static RendererUpscalerProvider sanitizeUpscalerProvider(RendererUpscalerProvider provider) {
+    if (provider < RENDERER_UPSCALER_PROVIDER_FSR || provider >= RENDERER_UPSCALER_PROVIDER_COUNT) {
+        return RENDERER_UPSCALER_PROVIDER_FSR;
+    }
+    return provider;
+}
+
 static float sanitizeRenderScale(float scale) {
     if (scale < 0.5f) scale = 0.5f;
     if (scale > 2.0f) scale = 2.0f;
@@ -405,6 +480,10 @@ float rendererGetRenderScale(void) {
 }
 
 void rendererUpdateRenderDimensions(void) {
+    /* The ratio axis answers for both providers (ditto_ratio_from_quality is
+     * FSR 3.1's formula), so vulkanFsrGetRenderResolution() is the
+     * implementation for DittoSR too. A provider-specific table only becomes
+     * worth having if DittoSR's ini ratio[4] overrides are ever exposed. */
     if (rendererIsUpscalerEnabled() && window.width > 0 && window.height > 0) {
         u32 rw = 0, rh = 0;
         if (vulkanFsrGetRenderResolution(rendererGetUpscalerMode(),
