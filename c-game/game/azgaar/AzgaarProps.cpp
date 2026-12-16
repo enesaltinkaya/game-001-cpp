@@ -266,7 +266,9 @@ namespace game {
         [AZGAAR_PROP_CACTUS]    = {"cactus", 1.0f, 2.5f, 0.35f, 0.15f, AZGAAR_PROP_CACTUS, 0},
         [AZGAAR_PROP_DEAD_TREE] = {"dead_tree", 3.0f, 7.0f, 0.5f, 0.5f, AZGAAR_PROP_DEAD_TREE, 0},
         [AZGAAR_PROP_REED]      = {"reed", 0.8f, 1.5f, 0.15f, 1.0f, AZGAAR_PROP_REED, 0},
-        [AZGAAR_PROP_SHRUB]     = {"shrub", 0.4f, 1.0f, 0.6f, 0.2f, AZGAAR_PROP_SHRUB, 0},
+        // Shrubs are the forest undergrowth: knee-to-head height so they read
+        // as bushy understory rather than ground cover.
+        [AZGAAR_PROP_SHRUB]     = {"shrub", 0.7f, 1.8f, 0.6f, 0.2f, AZGAAR_PROP_SHRUB, 0},
         [AZGAAR_PROP_ROCK]      = {"rock", 0.5f, 3.0f, 1.0f, 0.0f, AZGAAR_PROP_ROCK, 0},
         [AZGAAR_PROP_FLOWER]    = {"flower", 0.2f, 0.5f, 0.4f, 0.8f, AZGAAR_PROP_FLOWER, 1},
         // Buildings (Phase 3, workstream D): placed by AzgaarSettlements on the
@@ -768,10 +770,16 @@ namespace game {
     static const TreeSpeciesSpec kConiferFarSpec = {
         engine::tree::Preset::PineMedium, {5, 0.35, 4, 1.9, engine::tree::Billboard::Single}, false,
         -1, -1, 0, 0.0f, -1, 0};
-    // Shrubs are 0.4-1.0 m tall, so they get the cheapest preset (a low,
+    // Shrubs are 0.7-1.8 m tall, so they get the cheapest preset (a low,
     // spreading 2-level bush) and heavy thinning: ~860 verts, not 3300.
     static const TreeSpeciesSpec kShrubSpec = {
         engine::tree::Preset::Bush2, {5, 0.35, 5, 2.0, engine::tree::Billboard::Single}, false, 0,
+        -1, 0, 0.0f, -1, 0};
+    // Second bush silhouette: the 3-level bush_1 preset.  Shrub variants 0-1
+    // are Bush2, 2-3 are Bush1, so an understory patch mixes low-spreadening
+    // and taller, finer-branched bushes instead of one cloned bush.
+    static const TreeSpeciesSpec kShrubSpec1 = {
+        engine::tree::Preset::Bush1, {5, 0.35, 5, 2.0, engine::tree::Billboard::Single}, false, 0,
         -1, 0, 0.0f, -1, 0};
     static const TreeSpeciesSpec kDeadTreeSpec = {
         engine::tree::Preset::OakMedium, {5, 0.35, 1, 1.0, engine::tree::Billboard::Single}, true,
@@ -932,7 +940,7 @@ namespace game {
         switch (species) {
             case AZGAAR_PROP_CONIFER: return &kConiferSpec;
             case AZGAAR_PROP_CONIFER_FAR: return &kConiferFarSpec;
-            case AZGAAR_PROP_SHRUB: return &kShrubSpec;
+            case AZGAAR_PROP_SHRUB: return (v < 2) ? &kShrubSpec : &kShrubSpec1;
             case AZGAAR_PROP_DEAD_TREE: return &kDeadTreeSpec;
             case AZGAAR_PROP_DECIDUOUS: return &kDeciduousSpecs[v];
             case AZGAAR_PROP_DECIDUOUS_FAR: return &kDeciduousFarSpecs[v];
@@ -1401,7 +1409,8 @@ namespace game {
         for (u32 v = 0; v < kTreeVariants; v++) {
             buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER][v], kConiferSpec, v);
             buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER_FAR][v], kConiferFarSpec, v);
-            buildGeneratedTree(&builders[AZGAAR_PROP_SHRUB][v], kShrubSpec, v);
+            buildGeneratedTree(&builders[AZGAAR_PROP_SHRUB][v],
+                               (v < 2) ? kShrubSpec : kShrubSpec1, v);
             buildGeneratedTree(&builders[AZGAAR_PROP_DEAD_TREE][v], kDeadTreeSpec, v);
             buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS][v], kDeciduousSpecs[v], v);
             buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS_FAR][v], kDeciduousFarSpecs[v], v);
@@ -1842,6 +1851,11 @@ namespace game {
         u32 weight[AZGAAR_PROP_COUNT];
         u32 count;
         u32 totalWeight;
+        // Fraction of the icon mix made of tree icons (0..1).  Drives the
+        // understory shrub roll (see kUnderstoryDensity): FMG forest biomes
+        // list only trees ("Temperate deciduous forest" = ["deciduous"]), so
+        // the weighted species roll can never pick the shrub species.
+        float understory;
     };
 
 #define AZGAAR_PROPS_MAX_BIOMES 32
@@ -1884,6 +1898,24 @@ namespace game {
         [AZGAAR_PROP_MINE_FRAME]     = 0.0f,
         [AZGAAR_PROP_BRIDGE]         = 0.0f,
     };
+
+    // Forest understory shrub density (instances/m^2 at full tree cover and
+    // iconsDensity 120), scaled per biome by BiomeSpecies::understory and the
+    // biome's iconsDensity.  Forest biomes' FMG icon lists carry tree icons
+    // only, so this independent roll is what spreads the eztree bush presets
+    // as undergrowth (the forest looked bare-thin without it).
+    // ENGINE_AZGAAR_UNDERSTORY scales it (0 = no understory at all) for A/B
+    // perf runs; read once at boot like the other ENGINE_* knobs.
+    static float propsUnderstoryDensity(void) {
+        static const float density = [] {
+            const float base = 0.025f;
+            const char* env  = getenv("ENGINE_AZGAAR_UNDERSTORY");
+            if (!env || !*env) return base;
+            const float v = static_cast<float>(atof(env));
+            return (v > 0.0f) ? base * v : 0.0f;
+        }();
+        return density;
+    }
 
     // Per-species minimum separation (m) for the overlap gate.  Trees get the
     // largest value (placeholder canopy radius reaches ~3.4 m at max scale) so
@@ -2097,6 +2129,20 @@ namespace game {
                 out[b].weight[fslot] += static_cast<u32>(grassW * 0.1f + 0.5f);
                 out[b].totalWeight += static_cast<u32>(grassW * 0.1f + 0.5f);
             }
+            // Forest understory fraction: the tree-icon share of the mix (the
+            // *_FAR twins never enter the mix, so only base species count).
+            u32 treeW = 0;
+            for (u32 s = 0; s < out[b].count; s++) {
+                u32 sp = out[b].species[s];
+                if (sp == AZGAAR_PROP_CONIFER || sp == AZGAAR_PROP_DECIDUOUS ||
+                    sp == AZGAAR_PROP_ACACIA || sp == AZGAAR_PROP_PALM) {
+                    treeW += out[b].weight[s];
+                }
+            }
+            out[b].understory =
+                (out[b].totalWeight > 0)
+                    ? static_cast<float>(treeW) / static_cast<float>(out[b].totalWeight)
+                    : 0.0f;
         }
     }
 
@@ -2152,8 +2198,8 @@ namespace game {
     // The margin keeps stale culls between re-culls from popping (screen-space
     // error shrinks with distance, so the far field is safe).
 
-    // Per-species distance caps (metres): trees 800, grass/reed/flower/shrub/
-    // cactus 400, rocks 500, buildings + landmarks 2000.
+    // Per-species distance caps (metres): trees 800, grass/reed/flower/
+    // cactus 400, shrub 180, rocks 500, buildings + landmarks 2000.
     static const float kCullDist[AZGAAR_PROP_COUNT] = {
         [AZGAAR_PROP_GRASS_TUFT]     = 400.0f,
         [AZGAAR_PROP_CONIFER]        = 800.0f,
@@ -2165,7 +2211,10 @@ namespace game {
         [AZGAAR_PROP_CACTUS]         = 400.0f,
         [AZGAAR_PROP_DEAD_TREE]      = 800.0f,
         [AZGAAR_PROP_REED]           = 400.0f,
-        [AZGAAR_PROP_SHRUB]          = 400.0f,
+        // Understory bushes are ~1 m tall and hidden by the grass blades beyond
+        // a short distance, so they get a much tighter cap than the grass cards
+        // (400 m doubled the distant instance set for no visible pixels).
+        [AZGAAR_PROP_SHRUB]          = 400.0f,  // A-B TEST
         [AZGAAR_PROP_ROCK]           = 500.0f,
         [AZGAAR_PROP_FLOWER]         = 400.0f,
         [AZGAAR_PROP_HUT]            = 2000.0f,
@@ -3123,6 +3172,59 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                                 temp[tempCount++] = inst;
                                 perSpecies[AZGAAR_PROP_GRASS_TUFT]++;
                             }
+                        }
+                    }
+                }
+
+                // ── Forest understory shrubs ──
+                // Independent density roll (like the grass undergrowth above,
+                // and for the same reason: it must run before the vegetation
+                // block, whose `continue`s would skip most texels).  Scaled by
+                // the biome's tree-icon fraction and iconsDensity, so grassland
+                // gets none, taiga some, temperate rainforest plenty.
+                //
+                // No overlap gate and no hash insert: on the ~4 m candidate
+                // lattice the 1.5 m shrub floor can never fire, and inserting
+                // BEFORE the tree roll would let a shrub block trees (a tree
+                // candidate keeps its own 5 m floor against any placed point).
+                // A shrub landing on a tree's texel centre is natural undergrowth
+                // at the trunk base, not an artifact.
+                if (biome < g_world->biomeCount && biome < AZGAAR_PROPS_MAX_BIOMES &&
+                    g_biomeSpecies[biome].understory > 0.0f &&
+                    g_variantCount[AZGAAR_PROP_SHRUB] > 0 &&
+                    slope <= kSpecies[AZGAAR_PROP_SHRUB].slopeMax &&
+                    !roadNear(&g_roadHash, wx, wz, 20.0f)) {
+                    float usD = propsUnderstoryDensity() * g_biomeSpecies[biome].understory *
+                                (static_cast<float>(g_world->biomes[biome].iconsDensity) / 120.0f);
+                    if (propsRand(tileSeed, tx, tz, 0x1B) < usD * keep * forestBoost * (tsz * tsz)) {
+                        const PropSpeciesDef* sdef = &kSpecies[AZGAAR_PROP_SHRUB];
+                        float usScale =
+                            sdef->baseMin + (sdef->baseMax - sdef->baseMin) *
+                                                propsRand(tileSeed, tx, tz, 0x1C);
+                        engine::PropInstance inst = {};
+                        inst.pos[0]               = wx;
+                        inst.pos[1]               = hGround;
+                        inst.pos[2]               = wz;
+                        inst.yaw =
+                            propsRand(tileSeed, tx, tz, 0x1D) * 2.0f * static_cast<float>(M_PI);
+                        inst.scale = usScale;
+                        propsVegetationColor(
+                            g_world, biome, wx, wz, tileSeed, tx, tz, 0x22u, inst.color);
+                        // The bush canopy is an alpha-masked leaf card (ash
+                        // sprig), same as the trees: keep the texture's value.
+                        propsCanopyTintToTexture(inst.color);
+                        inst.phase =
+                            propsRand(tileSeed, tx, tz, 0x1E) * 2.0f * static_cast<float>(M_PI);
+                        inst.species = AZGAAR_PROP_SHRUB;
+                        u32 uvc      = g_variantCount[AZGAAR_PROP_SHRUB];
+                        inst.variant =
+                            (uvc > 1)
+                                ? static_cast<u32>(propsRand(tileSeed, tx, tz, 0x26) *
+                                                   static_cast<float>(uvc))
+                                : 0;
+                        if (tempCount < AZGAAR_PROPS_TILE_CAP) {
+                            temp[tempCount++] = inst;
+                            perSpecies[AZGAAR_PROP_SHRUB]++;
                         }
                     }
                 }

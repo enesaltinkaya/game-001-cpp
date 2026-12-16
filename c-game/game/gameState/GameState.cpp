@@ -273,6 +273,15 @@ static void headlessSettingsOpen(void) {
     }
 }
 
+/* Debug hook: ENGINE_OPEN_PLAYER_GUI=1 opens the player debug panel a moment
+ * after gameplay starts, so its Azgaar readouts can be screenshot-verified
+ * without input. */
+static bool headlessPlayerGuiOpened;
+
+static void headlessPlayerGuiOpen(void) {
+    engine::guiManagerAddGuiNextFrame(&playerGui);
+}
+
 void gameStateGameplayEnter(void) {
     gameplayLoadState = GAMEPLAY_LOADED_READY;
     engine::flyingCameraLoadForGameplay();
@@ -306,6 +315,10 @@ void gameStateGameplayEnter(void) {
     if (headlessSettingsEnv[0] && !headlessSettingsOpened && !hideGameplayGui) {
         headlessSettingsOpened = 1;
         utils::futureTaskAddNoParam(2000, headlessSettingsOpen);
+    }
+    if (getenv("ENGINE_OPEN_PLAYER_GUI") && !headlessPlayerGuiOpened && !hideGameplayGui) {
+        headlessPlayerGuiOpened = true;
+        utils::futureTaskAddNoParam(2000, headlessPlayerGuiOpen);
     }
 }
 
