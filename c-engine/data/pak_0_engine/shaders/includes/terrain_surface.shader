@@ -171,6 +171,7 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
     float beachT    = 0.0;
     uint sandAlbedo = sceneBuffer.terrain.sandAlbedoIndex;
     uint snowAlbedo = sceneBuffer.terrain.snowAlbedoIndex;
+    vec3 sandColor  = TERRAIN_FALLBACK_SAND_COLOR;
 
     if (climateOn) {
         mapUV = clamp(vec2((sceneBuffer.terrain.worldMax.x - worldPos.x) / mapExtent.x,
@@ -223,7 +224,7 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
             float beachMask = smoothstep(-1.5, 0.2, worldPos.y);
             beachT = (1.0 - smoothstep(beachH * 0.24, beachH, worldPos.y)) * beachMask;
             float wetT = (1.0 - smoothstep(0.1, 1.2, worldPos.y)) * landMask;
-            vec3 sandColor =
+            sandColor =
                 sandAlbedo != 0u
                     ? texture(sampler2D(textures[nonuniformEXT(sandAlbedo)],
                                         samplers[SAMPLER_LINEAR]),
@@ -339,6 +340,32 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
             // the terrain FS, which reads well on snow).
             N = normalize(mix(N, geometryNormal, snowT));
         }
+    }
+
+    // The heightmap is also the seabed.  Do not leave the land material
+    // chain active below the waterline: dry grass, rock and snow have bright
+    // albedos that show through the translucent water from a distance.
+    // Keep the shoreline transition, but use sand in the shallows and the
+    // water's deep colour as the seabed gets deeper.
+    float waterY      = sceneBuffer.water.surfaceY.x;
+    float underwaterT = 0.0;
+    if (sceneBuffer.water.enabled > 0.5) {
+        underwaterT = 1.0 - smoothstep(waterY - 0.2, waterY, worldPos.y);
+    }
+    if (underwaterT > 0.001) {
+        float depth  = max(waterY - worldPos.y, 0.0);
+        float depthT = smoothstep(0.0, max(sceneBuffer.water.deepColor.a, 1.0), depth);
+        vec3 seabedColor = mix(sandColor * 0.45, sceneBuffer.water.deepColor.rgb, depthT);
+        baseColor = mix(baseColor, seabedColor, underwaterT);
+        roughness = mix(roughness, 0.95, underwaterT);
+        N         = terrainSafeNormalize(mix(N, geometryNormal, underwaterT), geometryNormal);
+
+        // These masks describe land only.  Clearing them also keeps any
+        // shared grass/material consumers from treating the seabed as land.
+        dryMask = 0.0;
+        beachT  = 0.0;
+        rockT   = 0.0;
+        snowT   = 0.0;
     }
 
     // Roughness follows the same material chain (snow smooth, sand rough).
