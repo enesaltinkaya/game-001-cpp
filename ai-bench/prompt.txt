@@ -14,7 +14,7 @@ with the same settings.
 
 ## Baseline
 
-The frozen baseline (git tag `perf-baseline-v1`) runs at about:
+The frozen baseline (git tag `perf-baseline-v2`) runs at about:
 
     70 fps, 14.3 ms frame time
 
