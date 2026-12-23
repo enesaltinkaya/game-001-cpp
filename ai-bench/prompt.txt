@@ -1,0 +1,68 @@
+Optimize rendering performance in this repository without losing visual quality.
+
+## The scene
+
+The parked camera looks at dense trees, leaves and grass. That is the workload
+to optimize. Everything else (physics, audio, gameplay, UI) is not the target.
+
+The vantage point is frozen: player at (-851.10, 14.58, -858.51), camera at
+(-844.83, 16.44, -857.00), looking at the grass. The graphics settings are
+frozen too (build/c-game/data/settings.json: DittoSR AA, shadows on, no
+fps limit, etc.). Both are frozen in build/ai-bench/parked/ and copied back
+by `./ai-bench/bench.sh new` / `reset`, so every run starts from the same view
+with the same settings.
+
+## Baseline
+
+The frozen baseline (git tag `perf-baseline-v1`) runs at about:
+
+    70 fps, 14.3 ms frame time
+
+Beating that number is the goal. A change that improves the numbers but shows
+visible quality loss (less detail, missing effects, artifacts, popping) is not
+a win.
+
+## How to measure
+
+Run the game for 15 seconds and record the frame times:
+
+    ENGINE_FRAME_TIMES_LOG=/tmp2/frame_times.txt \
+      ./scripts/run.sh play hidden log 15000
+
+- `scripts/run.sh` builds first (`scripts/build.sh`, shaders included), then
+  runs gameplay with a hidden window and no sound. Always keep the `hidden`
+  token: it stops the run from popping a window or making noise.
+- When the run ends, the summary is in `build/c-game/data/game.log`:
+
+      grep FRAME_TIMES build/c-game/data/game.log
+
+  It prints `frameTime`, `cpuWork` and `gpuWork` with n, mean, stdev, p50, p95,
+  p99 and max. Compare mean and p95 against the baseline.
+- The raw per-frame samples are in `/tmp2/frame_times.txt` (columns:
+  `time_offset_s frame_time_ms cpu_work_ms gpu_ms`).
+- The 15000 ms timeout counts from engine start, so the samples also include
+  the asset-loading frames. Compare runs of the same length only.
+- To find where the time goes, add `ENGINE_GPULOG=/tmp2/gpulog.csv
+  ENGINE_GPULOG_SECONDS=15`. That writes one CSV row per frame with CPU time
+  per ECS system and GPU time per render pass (see `c-engine/perf/FrameLog.h`).
+
+## Check the visuals
+
+    ./scripts/run.sh play hidden screenshot /tmp2/shot.jpg
+
+Add `ENGINE_HIDE_GUI=1` to drop the HUD overlays. Compare the screenshot
+against one taken from the baseline before you keep a change.
+
+## Rules
+
+- Work on your own branch: `./ai-bench/bench.sh new <model-name>` gives you
+  `bench/<model-name>` at the baseline. Commit there if you want to keep a
+  result; never work on `master`.
+- Do not move the parked player or camera, and do not edit
+  `build/c-game/data/db/db.db` or `build/c-game/data/settings.json` — the
+  parked vantage point and the graphics settings must stay the same for every
+  run. If a run ever starts somewhere else, re-run `./ai-bench/bench.sh new`
+  (or `reset`) to restore the frozen snapshot.
+- Temporary files go under `/tmp2`, never `/tmp`.
+- Read `AGENTS.md` first, and the docs it points to for the systems you touch
+  (`docs/grass-blades.md`, `docs/vegetation-map.md`, `docs/renderdoc-capture.md`).
