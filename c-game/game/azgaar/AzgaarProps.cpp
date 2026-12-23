@@ -765,21 +765,21 @@ namespace game {
     // part that costs.
     // ─────────────────────────────────────────────────────────────────────────
     static const TreeSpeciesSpec kConiferSpec = {
-        engine::tree::Preset::PineMedium, {3, 0.5, 4, 1.9, engine::tree::Billboard::Single}, false,
+        engine::tree::Preset::PineMedium, {3, 0.5, 2, 1.9, engine::tree::Billboard::Single}, false,
         -1, -1, 0, 0.0f, -1, 0};
     static const TreeSpeciesSpec kConiferFarSpec = {
-        engine::tree::Preset::PineMedium, {5, 0.35, 4, 1.9, engine::tree::Billboard::Single}, false,
+        engine::tree::Preset::PineMedium, {5, 0.35, 2, 1.9, engine::tree::Billboard::Single}, false,
         -1, -1, 0, 0.0f, -1, 0};
     // Shrubs are 0.7-1.8 m tall, so they get the cheapest preset (a low,
     // spreading 2-level bush) and heavy thinning: ~860 verts, not 3300.
     static const TreeSpeciesSpec kShrubSpec = {
-        engine::tree::Preset::Bush2, {5, 0.35, 5, 2.0, engine::tree::Billboard::Single}, false, 0,
+        engine::tree::Preset::Bush2, {5, 0.35, 3, 2.0, engine::tree::Billboard::Single}, false, 0,
         -1, 0, 0.0f, -1, 0};
     // Second bush silhouette: the 3-level bush_1 preset.  Shrub variants 0-1
     // are Bush2, 2-3 are Bush1, so an understory patch mixes low-spreadening
     // and taller, finer-branched bushes instead of one cloned bush.
     static const TreeSpeciesSpec kShrubSpec1 = {
-        engine::tree::Preset::Bush1, {5, 0.35, 5, 2.0, engine::tree::Billboard::Single}, false, 0,
+        engine::tree::Preset::Bush1, {5, 0.35, 3, 2.0, engine::tree::Billboard::Single}, false, 0,
         -1, 0, 0.0f, -1, 0};
     static const TreeSpeciesSpec kDeadTreeSpec = {
         engine::tree::Preset::OakMedium, {5, 0.35, 1, 1.0, engine::tree::Billboard::Single}, true,
@@ -829,15 +829,17 @@ namespace game {
     // changes the tree, not just its density (only `detail` thins without
     // reshaping).
     //
-    // leafStride 10, leafScale 0.95 (upstream default is stride 1 / scale 1.0):
+    // leafStride 5, leafScale 0.95 (upstream default is stride 1 / scale 1.0):
     // every leaf card is an alpha-tested discard in the colour, depth AND shadow
     // passes, so leaf count is the frame budget, and at the upstream density the
     // crown reads as a solid green mass with no sky through it.  Coverage is
     // cards x leafScale^2, so stride is the only knob that buys frame time —
-    // leafScale moves coverage without buying anything.  The stride is thinned
-    // hard against upstream (~17% of its card count) and screenshots at 1.0 /
-    // 0.6 / 0.5 / 0.35 of this value show the silhouette holding to 0.6 and going
-    // wispy below it.
+    // leafScale moves coverage without buying anything.  The stride was thinned
+    // hard against upstream (~17% of its card count at stride 10) and screenshots
+    // at 1.0 / 0.6 / 0.5 / 0.35 of that value show the silhouette holding to 0.6
+    // and going wispy below it.  Halved to 5 (2x cards) together with the 3x
+    // tree-count increase (propsTreeDensity): crowns read as a leaf mass, not a
+    // skeleton, at the cost of the leaf passes.
     //
     // Measured on the parked camera (savanna: a couple of trees at ~25 m, several
     // dozen at 60-200 m), avg of 600 frames, ENGINE_LOG_PASS_GPU=1.  The first
@@ -849,7 +851,7 @@ namespace game {
     //   stride 6 / 12  azgaar_props 1.00 ms   total 5.85 ms   166 fps
     //   stride 9 / 17  azgaar_props 0.81 ms   total 5.60 ms   178 fps
     //
-    // and this the current scheme — leaves fixed at stride 10 on both LODs, bark
+    // and this the current scheme — leaves fixed at stride 5 on both LODs, bark
     // the only LOD knob.  These two rows are back-to-back at ONE parked camera (a
     // trunk ~5 m off the lens, a tree line at 40-70 m), so they are directly
     // comparable:
@@ -864,7 +866,7 @@ namespace game {
     // tree line at 60-200 m the old pair cost 1.28 ms there.
     //
     // If crowns ever read too bare up close, the knob is DOUBLE billboards, not a
-    // second leaf LOD — stride 10 + DOUBLE on both LODs costs about what the old
+    // second leaf LOD — stride 5 + DOUBLE on both LODs costs about what the old
     // pair did and fills the crown from every angle, but every tree out to 800 m
     // pays for it.
     //
@@ -876,28 +878,28 @@ namespace game {
     // ships here.
     static const TreeSpeciesSpec kDeciduousSpecs[kTreeVariants] = {
         // the ez-tree.dev reference architecture
-        {engine::tree::Preset::AshMedium, {3, 0.5, 10, 0.95, engine::tree::Billboard::Single},
+        {engine::tree::Preset::AshMedium, {3, 0.5, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 32, 0.0f, -1, 0},
         // tallest, widest crown
-        {engine::tree::Preset::AshLarge, {3, 0.5, 10, 0.95, engine::tree::Billboard::Single},
+        {engine::tree::Preset::AshLarge, {3, 0.5, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 24, 0.0f, -1, 0},
         // small, narrow crown
-        {engine::tree::Preset::AshSmall, {3, 0.5, 10, 0.95, engine::tree::Billboard::Single},
+        {engine::tree::Preset::AshSmall, {3, 0.5, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 56, 0.0f, -1, 0},
         // columnar, sparse branching: shape contrast to the ashes
-        {engine::tree::Preset::AspenMedium, {3, 0.5, 10, 0.95, engine::tree::Billboard::Single},
+        {engine::tree::Preset::AspenMedium, {3, 0.5, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 28, 0.0f, -1, 0},
     };
     // Same four trees, bark tessellated down (sectionStride 5, segmentFactor 0.35)
     // and the leaf fields copied through untouched, so the switch cannot be seen.
     static const TreeSpeciesSpec kDeciduousFarSpecs[kTreeVariants] = {
-        {engine::tree::Preset::AshMedium, {5, 0.35, 10, 0.95, engine::tree::Billboard::Single},
+        {engine::tree::Preset::AshMedium, {5, 0.35, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 32, 0.0f, -1, 0},
-        {engine::tree::Preset::AshLarge, {5, 0.35, 10, 0.95, engine::tree::Billboard::Single},
+        {engine::tree::Preset::AshLarge, {5, 0.35, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 24, 0.0f, -1, 0},
-        {engine::tree::Preset::AshSmall, {5, 0.35, 10, 0.95, engine::tree::Billboard::Single},
+        {engine::tree::Preset::AshSmall, {5, 0.35, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 56, 0.0f, -1, 0},
-        {engine::tree::Preset::AspenMedium, {5, 0.35, 10, 0.95, engine::tree::Billboard::Single},
+        {engine::tree::Preset::AspenMedium, {5, 0.35, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 28, 0.0f, -1, 0},
     };
 
@@ -1111,8 +1113,9 @@ namespace game {
         u32 trunkStart = mb->vertCount;
         mbCone(mb, 0.0f, 0.0f, 0.0f, 0.85f, 0.08f, 0.05f, 6);  // trunk
         mbColorSince(mb, trunkStart, kTrunkColor);
-        // fronds: flat quads radiating from the crown.
-        u32 crown = 8;
+        // fronds: flat quads radiating from the crown (12, up from 8, for a
+        // denser crown to match the generated trees' leafStride halving).
+        u32 crown = 12;
         for (u32 k = 0; k < crown; k++) {
             float a  = static_cast<float>(k) / static_cast<float>(crown) * 2.0f * M_PI;
             float fx = cosf(a) * 0.4f;
@@ -1861,7 +1864,8 @@ namespace game {
 #define AZGAAR_PROPS_MAX_BIOMES 32
 
     // Per-species within-patch base density (instances/m^2 before the biome's
-    // iconsDensity/120 scale).  Grass is dense, forests moderate, deserts sparse
+    // iconsDensity/120 scale; tree species are then scaled by
+    // propsTreeDensity).  Grass is dense, forests moderate, deserts sparse
     // (workstream B density table, expressed per species so it generalises across
     // maps rather than hardcoding per-biome species).  Grass runs 4× the old
     // blade-tuft value in the main pass (plus the uniform undergrowth pass below
@@ -1917,6 +1921,24 @@ namespace game {
         return density;
     }
 
+    // Tree density multiplier (main vegetation roll only: conifer / deciduous /
+    // acacia / palm / dead tree).  Default 3.0 over the kSpeciesDensity 0.008/m^2
+    // base — at 1.0 forests read sparse (and savanna's single acacia icon in
+    // ten dilutes it to ~1 tree per 1250 m^2).  ENGINE_AZGAAR_TREE_DENSITY
+    // overrides it (1.0 = old look, 0 = no trees); read once at boot like the
+    // other ENGINE_* knobs.  The canopy overlap gate (kCanopyFactor) is sized
+    // so this multiplier is actually realised instead of saturating on packing.
+    static float propsTreeDensity(void) {
+        static const float density = [] {
+            const float base = 3.0f;
+            const char* env  = getenv("ENGINE_AZGAAR_TREE_DENSITY");
+            if (!env || !*env) return base;
+            const float v = static_cast<float>(atof(env));
+            return (v > 0.0f) ? v : 0.0f;
+        }();
+        return density;
+    }
+
     // Per-species minimum separation (m) for the overlap gate.  Trees get the
     // largest value (placeholder canopy radius reaches ~3.4 m at max scale) so
     // trees on the ~4 m candidate lattice stop interpenetrating; grass/reed/
@@ -1941,17 +1963,21 @@ namespace game {
         [AZGAAR_PROP_BRIDGE] = 0.0f,
     };
 
-    // Canopy radius as a fraction of the instance's height (scale), read from the
-    // placeholder mesh builders (conifer cone 0.38, deciduous blob 0.42, acacia
-    // disc 0.55, palm fronds 0.40, cactus 0.14, dead tree 0.12).  The overlap
-    // gate uses this to reject two trees whose canopy discs would intersect
-    // (center distance < r_cand + r_placed).  Non-tree species keep the fixed
-    // kMinDist floor only (zero canopy factor).
+    // Effective canopy radius as a fraction of the instance's height (scale),
+    // from the placeholder mesh builders (conifer cone 0.38, deciduous blob
+    // 0.42, acacia disc 0.55, palm fronds 0.40, cactus 0.14, dead tree 0.12).
+    // The overlap gate uses this to reject two trees whose canopy discs would
+    // intersect (center distance < r_cand + r_placed).  Deciduous / acacia sit
+    // slightly BELOW the mesh radius so neighbouring canopies overlap a little
+    // instead of the old inflated factors (0.70-0.80) packing trees ~14 m
+    // apart and saturating the density roll before propsTreeDensity could
+    // bite; the 5 m kMinDist floor still keeps trunks from merging.
+    // Non-tree species keep the fixed kMinDist floor only (zero canopy factor).
     static const float kCanopyFactor[AZGAAR_PROP_COUNT] = {
-        [AZGAAR_PROP_GRASS_TUFT] = 0.0f,     [AZGAAR_PROP_CONIFER] = 0.55f,
-        [AZGAAR_PROP_CONIFER_FAR] = 0.50f,   [AZGAAR_PROP_DECIDUOUS] = 0.80f,
-        [AZGAAR_PROP_DECIDUOUS_FAR] = 0.70f, [AZGAAR_PROP_ACACIA] = 0.70f,
-        [AZGAAR_PROP_PALM] = 0.60f,          [AZGAAR_PROP_CACTUS] = 0.14f,
+        [AZGAAR_PROP_GRASS_TUFT] = 0.0f,     [AZGAAR_PROP_CONIFER] = 0.38f,
+        [AZGAAR_PROP_CONIFER_FAR] = 0.38f,   [AZGAAR_PROP_DECIDUOUS] = 0.38f,
+        [AZGAAR_PROP_DECIDUOUS_FAR] = 0.38f, [AZGAAR_PROP_ACACIA] = 0.40f,
+        [AZGAAR_PROP_PALM] = 0.40f,          [AZGAAR_PROP_CACTUS] = 0.14f,
         [AZGAAR_PROP_DEAD_TREE] = 0.12f,     [AZGAAR_PROP_REED] = 0.0f,
         [AZGAAR_PROP_SHRUB] = 0.0f,          [AZGAAR_PROP_ROCK] = 0.0f,
         [AZGAAR_PROP_FLOWER] = 0.0f,         [AZGAAR_PROP_HUT] = 0.0f,
@@ -3255,6 +3281,15 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                     float density =
                         kSpeciesDensity[sp] *
                         (static_cast<float>(g_world->biomes[biome].iconsDensity) / 120.0f);
+                    // Trees get the extra density dial (see propsTreeDensity);
+                    // the _FAR twins are never picked here, but share the dial
+                    // if that ever changes.  Grass / reed / shrub keep the
+                    // flat kSpeciesDensity values above.
+                    if (sp == AZGAAR_PROP_CONIFER || sp == AZGAAR_PROP_CONIFER_FAR ||
+                        sp == AZGAAR_PROP_DECIDUOUS || sp == AZGAAR_PROP_DECIDUOUS_FAR ||
+                        sp == AZGAAR_PROP_ACACIA || sp == AZGAAR_PROP_PALM ||
+                        sp == AZGAAR_PROP_DEAD_TREE)
+                        density *= propsTreeDensity();
                     if (density <= 0.0f) continue;
                     float expected = density * keep * forestBoost * (tsz * tsz);
                     if (expected <= 0.0f) continue;
