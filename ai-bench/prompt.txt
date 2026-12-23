@@ -37,11 +37,16 @@ Run the game for 15 seconds and record the frame times:
       grep FRAME_TIMES build/c-game/data/game.log
 
   It prints `frameTime`, `cpuWork` and `gpuWork` with n, mean, stdev, p50, p95,
-  p99 and max. Compare mean and p95 against the baseline.
+  p99 and max. Recording starts on the `gameLoaded` signal, so asset-loading
+  frames are excluded. The first frames after loading still contain one-time
+  warm-up hitches, so compare **p50 (median)** — that is what the in-game
+  display shows — and mean as a secondary number. A steady baseline is about
+  p50 14.3 ms / 70 fps.
 - The raw per-frame samples are in `/tmp2/frame_times.txt` (columns:
-  `time_offset_s frame_time_ms cpu_work_ms gpu_ms`).
-- The 15000 ms timeout counts from engine start, so the samples also include
-  the asset-loading frames. Compare runs of the same length only.
+  `time_offset_s frame_time_ms cpu_work_ms gpu_ms`); `time_offset_s` is
+  measured from engine start, so gameplay samples begin a few seconds in.
+- The 15000 ms timeout counts from engine start, so the first seconds of the
+  run are asset loading. Compare runs of the same length only.
 - To find where the time goes, add `ENGINE_GPULOG=/tmp2/gpulog.csv
   ENGINE_GPULOG_SECONDS=15`. That writes one CSV row per frame with CPU time
   per ECS system and GPU time per render pass (see `c-engine/perf/FrameLog.h`).

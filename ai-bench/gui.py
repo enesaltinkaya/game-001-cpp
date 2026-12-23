@@ -624,15 +624,17 @@ class BenchWindow(QMainWindow):
         frame = metrics.get("frameTime")
         if frame is not None:
             n, mean, stdev, p50, p95, p99, vmax = frame
-            fps = 1000.0 / mean if mean > 0 else 0.0
+            # Headline the median: it is what the in-game display shows and it
+            # ignores the one-time warm-up hitches right after loading.
+            fps = 1000.0 / p50 if p50 > 0 else 0.0
             delta = (fps - BASELINE_FPS) / BASELINE_FPS * 100.0
             self.frame_card.set(
-                f"{mean:.2f} ms",
-                f"p95 {p95:.2f} · max {vmax:.2f} · baseline {BASELINE_MS:.1f} ms",
+                f"{p50:.2f} ms",
+                f"median · mean {mean:.2f} · p95 {p95:.2f} · max {vmax:.2f}",
             )
             self.fps_card.set(
                 f"{fps:.1f} fps",
-                f"baseline {BASELINE_FPS:.0f} fps · {delta:+.1f}%",
+                f"from median · baseline {BASELINE_FPS:.0f} fps · {delta:+.1f}%",
             )
 
     def on_screenshot(self) -> None:

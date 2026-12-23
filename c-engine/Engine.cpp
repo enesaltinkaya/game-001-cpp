@@ -19,6 +19,22 @@ volatile char engineRunning = 1;
 static double engineStartNanos = 0;
 static char logTimeoutEnabled = 0;
 
+// Opt-in frame-time recorder (ENGINE_FRAME_TIMES_LOG). Recording starts on the
+// "gameLoaded" signal, so asset-loading frames never reach the summary: their
+// short frames would drag the mean down and the numbers would not match the
+// in-game display. The per-frame CSV logger (ENGINE_GPULOG) uses the same gate.
+static char frameTimesEnv     = 0;
+static char frameTimesLogging = 0;
+
+static void onGameLoaded(void* _) {
+    (void)_;
+    if (!frameTimesEnv || frameTimesLogging) {
+        return;
+    }
+    frameTimesLogging = 1;
+    utils::info("frameTimes: recording frame times from now on (game loaded)");
+}
+
 static System* gameSystem;
 
 void engineSetGameSystem(System* system) {
@@ -55,9 +71,13 @@ void engineStart(void) {
         double gpu;
     };
     char* frameTimesLogEnv = getenv("ENGINE_FRAME_TIMES_LOG");
-    bool frameTimesLogging = frameTimesLogEnv != nullptr;
+    frameTimesEnv          = (frameTimesLogEnv && *frameTimesLogEnv) ? 1 : 0;
+    frameTimesLogging      = 0;
     std::vector<FrameTimeSample> frameTimeSamples;
-    if (frameTimesLogging) frameTimeSamples.reserve(8192);
+    if (frameTimesEnv) {
+        frameTimeSamples.reserve(8192);
+        utils::signalSubscribe("gameLoaded", onGameLoaded);
+    }
 
     do {
         utils::timerBegin();
@@ -127,6 +147,8 @@ void engineStart(void) {
             summarize("gpuWork", frameTimeSamples, &FrameTimeSample::gpu);
             utils::info("FRAME_TIMES: wrote %zu samples to %s", frameTimeSamples.size(), frameTimesLogEnv);
         }
+    } else if (frameTimesEnv) {
+        utils::warn("frameTimes: 'gameLoaded' never fired, nothing was recorded");
     }
 
     frameLogFlush();
