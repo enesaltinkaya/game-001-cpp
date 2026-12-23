@@ -32,7 +32,7 @@ layout(push_constant) uniform PropPush {
     vec4  boundsMin;  // xyz = local AABB min (metres)
     vec4  boundsMax;  // xyz = local AABB max (metres)
     float swayFactor; // 0..1, how much this species sways
-    float lodRole;    // 0 = near LOD, 1 = far LOD, 2 = no LOD (always visible)
+    float  lodRole;    // 0 = near LOD, 1 = far LOD, 2 = no LOD (always visible), 3 = far2 LOD
 } pc;
 
 layout(location = 0) out vec3 outWorldPos;
@@ -44,16 +44,19 @@ layout(location = 5) flat out uint outTexId;
 layout(location = 6) out vec3 outVertColor;
 
 void main() {
-    // Hard distance LOD switch: the near and far LODs are two instances of the
+    // Hard distance LOD switch: the near/far/far2 tiers are instances of the
     // same tree; exactly one is visible based on the live camera distance (no
-    // cross-fade blend).  The hidden side collapses to a point (visScale 0) so
-    // it produces no fragments.  The cull stage keeps both only within the
-    // hysteresis ring around the switch, so this is the final arbiter there.
+    // cross-fade blend).  The hidden sides collapse to a point (visScale 0) so
+    // they produce no fragments.  The cull stage keeps only the tiers within
+    // the hysteresis ring around each switch, so this is the final arbiter
+    // there.
     float dist = length(inPos.xz - sceneBuffer.cameras[0].position.xz);
     float visible;
     if (pc.lodRole < 0.5)      visible = (dist <  sceneBuffer.props.lod.x) ? 1.0 : 0.0; // near
-    else if (pc.lodRole < 1.5) visible = (dist >= sceneBuffer.props.lod.x) ? 1.0 : 0.0; // far
-    else                        visible = 1.0;                                          // no LOD
+    else if (pc.lodRole < 1.5) visible = (dist >= sceneBuffer.props.lod.x &&
+                                          dist <  sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far
+    else if (pc.lodRole < 2.5) visible = 1.0;                                          // no LOD
+    else                       visible = (dist >= sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far2
     float visScale = (visible < 0.5) ? 0.0 : 1.0;
 
     // Uniform scale (mesh local is already metre-scale; inScale ==

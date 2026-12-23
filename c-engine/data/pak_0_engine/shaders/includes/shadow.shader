@@ -34,25 +34,22 @@
  * ----------------------------------------------------------------------- */
 
 int selectCascade(vec3 worldPos) {
-    ShadowData sd = sceneBuffer.shadow;
-    Camera cam = sceneBuffer.cameras[0];
-
     /* Compute view-space depth of the fragment */
-    vec4 viewPos = cam.view * vec4(worldPos, 1.0);
+    vec4 viewPos = sceneBuffer.cameras[0].view * vec4(worldPos, 1.0);
     float depth = -viewPos.z; /* view-space depth (positive forward) */
 
-    for (int i = 0; i < int(sd.cascadeCount); i++) {
-        if (depth < sd.cascadeSplits[i]) {
+    uint cascadeCount = sceneBuffer.shadow.cascadeCount;
+    for (int i = 0; i < int(cascadeCount); i++) {
+        if (depth < sceneBuffer.shadow.cascadeSplits[i]) {
             return i;
         }
     }
-    return int(sd.cascadeCount) - 1;
+    return int(cascadeCount) - 1;
 }
 
 /* Returns the view-space depth for cascade blending */
 float getViewDepth(vec3 worldPos) {
-    Camera cam = sceneBuffer.cameras[0];
-    vec4 viewPos = cam.view * vec4(worldPos, 1.0);
+    vec4 viewPos = sceneBuffer.cameras[0].view * vec4(worldPos, 1.0);
     return -viewPos.z;
 }
 
@@ -68,17 +65,15 @@ vec4 cascadeDebugColor(int cascade) {
  * ----------------------------------------------------------------------- */
 
 vec4 debugShadow(vec3 worldPos, vec3 normal) {
-    ShadowData sd = sceneBuffer.shadow;
-
     int cascade = selectCascade(worldPos);
-    uint mapIndex = sd.shadowMapIndex[cascade];
+    uint mapIndex = sceneBuffer.shadow.shadowMapIndex[cascade];
 
-    if (mapIndex == 0u && sd.shadowParams.z == 0.0)
+    if (mapIndex == 0u && sceneBuffer.shadow.shadowParams.z == 0.0)
         return vec4(1.0, 0.0, 1.0, 1.0); // magenta = no shadow map
 
-    vec3 biasedPos = worldPos + normal * sd.shadowParams.y;
+    vec3 biasedPos = worldPos + normal * sceneBuffer.shadow.shadowParams.y;
 
-    vec4 lightClip = sd.shadowViewProjection[cascade] * vec4(biasedPos, 1.0);
+    vec4 lightClip = sceneBuffer.shadow.shadowViewProjection[cascade] * vec4(biasedPos, 1.0);
     vec3 projCoords = lightClip.xyz / lightClip.w;
 
     vec2 shadowUV = vec2(projCoords.x * 0.5 + 0.5, 0.5 - projCoords.y * 0.5);
@@ -93,7 +88,7 @@ vec4 debugShadow(vec3 worldPos, vec3 normal) {
         shadowUV
     ).r;
 
-    float bias = sd.shadowParams.x;
+    float bias = sceneBuffer.shadow.shadowParams.x;
 
     if (SHADOW_DEBUG == 1) {
         return cascadeDebugColor(cascade);
@@ -145,8 +140,7 @@ float cascadeWorldTexelSize(int cascade) {
  * ----------------------------------------------------------------------- */
 float sampleShadowCascade(int cascade, vec3 worldPos, vec3 normal,
                            float bias, float NdotL) {
-    ShadowData sd = sceneBuffer.shadow;
-    uint mapIndex = sd.shadowMapIndex[cascade];
+    uint mapIndex = sceneBuffer.shadow.shadowMapIndex[cascade];
 
     /* Normal bias scaled by cascade texel size and by sin(angle-to-light).
      * Biasing by at least ~2 shadow texels is much more stable than a fixed
@@ -154,12 +148,12 @@ float sampleShadowCascade(int cascade, vec3 worldPos, vec3 normal,
      * offset to avoid self-shadowing. */
     float sinAngle = sqrt(max(1.0 - NdotL * NdotL, 0.0));
     float texelWorld = cascadeWorldTexelSize(cascade);
-    float normalBias = max(sd.shadowParams.y, texelWorld * 2.0);
+    float normalBias = max(sceneBuffer.shadow.shadowParams.y, texelWorld * 2.0);
     normalBias = min(normalBias, 0.25); /* avoid obvious Peter Panning far away */
     vec3 biasedPos = worldPos + normal * normalBias * sinAngle;
 
     /* Project world position into light clip space */
-    vec4 lightClip = sd.shadowViewProjection[cascade] * vec4(biasedPos, 1.0);
+    vec4 lightClip = sceneBuffer.shadow.shadowViewProjection[cascade] * vec4(biasedPos, 1.0);
     vec3 projCoords = lightClip.xyz / lightClip.w;
 
     /* Remap XY from [-1,1] to [0,1]; Y flipped for Vulkan shadow pass */
@@ -170,7 +164,7 @@ float sampleShadowCascade(int cascade, vec3 worldPos, vec3 normal,
      * receiver shadows it changed abruptly between cascades and produced a
      * visible straight seam through the shadow.  The texel-scaled normal bias
      * above handles the acne case without that cascade-dependent depth term. */
-    float receiverDepth = projCoords.z - sd.shadowParams.x;
+    float receiverDepth = projCoords.z - sceneBuffer.shadow.shadowParams.x;
 
     /* Out of shadow map bounds */
     if (shadowUV.x < 0.0 || shadowUV.x > 1.0 ||
@@ -185,7 +179,7 @@ float sampleShadowCascade(int cascade, vec3 worldPos, vec3 normal,
     /* 3×3 tent-filtered hardware bilinear PCF.
      * This keeps the visible edge smoothing while avoiding the heavy 25-tap
      * kernel cost. */
-    float texelSize = sd.shadowParams.w;
+    float texelSize = sceneBuffer.shadow.shadowParams.w;
     float sum = 0.0;
     float weightSum = 0.0;
     for (int y = -1; y <= 1; y++) {
@@ -210,17 +204,15 @@ vec4 sampleShadowFull(vec3 worldPos, vec3 normal) {
     if (SHADOW_DEBUG > 0)
         return debugShadow(worldPos, normal);
 
-    ShadowData sd = sceneBuffer.shadow;
-
     /* No shadow map bound */
-    if (sd.cascadeCount == 0u)
+    if (sceneBuffer.shadow.cascadeCount == 0u)
         return vec4(1.0);
 
     /* Select cascade based on view-space depth */
     int cascade = selectCascade(worldPos);
-    uint mapIndex = sd.shadowMapIndex[cascade];
+    uint mapIndex = sceneBuffer.shadow.shadowMapIndex[cascade];
 
-    if (mapIndex == 0u && sd.shadowParams.z == 0.0)
+    if (mapIndex == 0u && sceneBuffer.shadow.shadowParams.z == 0.0)
         return vec4(1.0);
 
     /* NdotL is still needed for the normal bias inside sampleShadowCascade. */
@@ -230,10 +222,10 @@ vec4 sampleShadowFull(vec3 worldPos, vec3 normal) {
     float shadow = sampleShadowCascade(cascade, worldPos, normal, 0.0, NdotL);
 
     /* Cascade blending: smooth the transition between cascades. */
-    if (cascade < int(sd.cascadeCount) - 1) {
+    if (cascade < int(sceneBuffer.shadow.cascadeCount) - 1) {
         float viewDepth = getViewDepth(worldPos);
-        float cascadeFar = sd.cascadeSplits[cascade];
-        float cascadeNear = (cascade == 0) ? sceneBuffer.cameras[0].zNear : sd.cascadeSplits[cascade - 1];
+        float cascadeFar = sceneBuffer.shadow.cascadeSplits[cascade];
+        float cascadeNear = (cascade == 0) ? sceneBuffer.cameras[0].zNear : sceneBuffer.shadow.cascadeSplits[cascade - 1];
         float cascadeRange = cascadeFar - cascadeNear;
         float blendRegion = cascadeRange * CASCADE_BLEND_FRACTION;
         float distToEdge = cascadeFar - viewDepth;

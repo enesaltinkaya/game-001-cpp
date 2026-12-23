@@ -17,6 +17,7 @@
 #include "thread/Thread.h"
 #include "logger/Logger.h"
 #include "timer/Timer.h"
+#include <algorithm>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -256,11 +257,15 @@ namespace game {
             {"grass_tuft", 0.3f, 1.0f, 0.40f, 0.45f, AZGAAR_PROP_GRASS_TUFT, 0},
         [AZGAAR_PROP_CONIFER] = {"conifer", 4.0f, 9.0f, 0.55f, 0.5f, AZGAAR_PROP_CONIFER_FAR, 0},
         [AZGAAR_PROP_CONIFER_FAR] =
-            {"conifer_far", 4.0f, 9.0f, 0.55f, 0.5f, AZGAAR_PROP_CONIFER_FAR, 0},
+            {"conifer_far", 4.0f, 9.0f, 0.55f, 0.5f, AZGAAR_PROP_CONIFER_FAR2, 0},
+        [AZGAAR_PROP_CONIFER_FAR2] =
+            {"conifer_far2", 4.0f, 9.0f, 0.55f, 0.5f, AZGAAR_PROP_CONIFER_FAR2, 0},
         [AZGAAR_PROP_DECIDUOUS] =
             {"deciduous", 5.0f, 12.0f, 0.45f, 0.4f, AZGAAR_PROP_DECIDUOUS_FAR, 0},
         [AZGAAR_PROP_DECIDUOUS_FAR] =
-            {"deciduous_far", 5.0f, 12.0f, 0.45f, 0.4f, AZGAAR_PROP_DECIDUOUS_FAR, 0},
+            {"deciduous_far", 5.0f, 12.0f, 0.45f, 0.4f, AZGAAR_PROP_DECIDUOUS_FAR2, 0},
+        [AZGAAR_PROP_DECIDUOUS_FAR2] =
+            {"deciduous_far2", 5.0f, 12.0f, 0.45f, 0.4f, AZGAAR_PROP_DECIDUOUS_FAR2, 0},
         [AZGAAR_PROP_ACACIA]    = {"acacia", 6.0f, 10.0f, 0.35f, 0.35f, AZGAAR_PROP_ACACIA, 0},
         [AZGAAR_PROP_PALM]      = {"palm", 5.0f, 8.0f, 0.20f, 0.4f, AZGAAR_PROP_PALM, 0},
         [AZGAAR_PROP_CACTUS]    = {"cactus", 1.0f, 2.5f, 0.35f, 0.15f, AZGAAR_PROP_CACTUS, 0},
@@ -268,7 +273,8 @@ namespace game {
         [AZGAAR_PROP_REED]      = {"reed", 0.8f, 1.5f, 0.15f, 1.0f, AZGAAR_PROP_REED, 0},
         // Shrubs are the forest undergrowth: knee-to-head height so they read
         // as bushy understory rather than ground cover.
-        [AZGAAR_PROP_SHRUB]     = {"shrub", 0.7f, 1.8f, 0.6f, 0.2f, AZGAAR_PROP_SHRUB, 0},
+        [AZGAAR_PROP_SHRUB]     = {"shrub", 0.7f, 1.8f, 0.6f, 0.2f, AZGAAR_PROP_SHRUB_FAR, 0},
+        [AZGAAR_PROP_SHRUB_FAR] = {"shrub_far", 0.7f, 1.8f, 0.6f, 0.2f, AZGAAR_PROP_SHRUB_FAR, 0},
         [AZGAAR_PROP_ROCK]      = {"rock", 0.5f, 3.0f, 1.0f, 0.0f, AZGAAR_PROP_ROCK, 0},
         [AZGAAR_PROP_FLOWER]    = {"flower", 0.2f, 0.5f, 0.4f, 0.8f, AZGAAR_PROP_FLOWER, 1},
         // Buildings (Phase 3, workstream D): placed by AzgaarSettlements on the
@@ -298,13 +304,17 @@ namespace game {
         [AZGAAR_PROP_BRIDGE] = {"bridge", 8.0f, 40.0f, 1.0f, 0.0f, AZGAAR_PROP_BRIDGE, 0},
     };
 
-    // GPU LOD role for a species: 0 = near, 1 = far, 2 = no LOD (always visible).
-    // A tree is instanced twice and azgaar_props.vert collapses one side to a
-    // point by live camera distance; the two sides differ in bark only, so the
-    // switch is invisible (see the BARK-ONLY LOD pair note above kConiferSpec).
+    // GPU LOD role for a species: 0 = near, 1 = far, 2 = no LOD (always visible),
+    // 3 = far2 (second far tier).  A tree is instanced three times and
+    // azgaar_props.vert collapses the hidden sides to a point by live camera
+    // distance; the tiers differ in tessellation only, so the switches are
+    // invisible at their distances (see PROPS_LOD_FAR2_SWITCH).
     static u32 propsLodRole(u32 species) {
         if (species == AZGAAR_PROP_CONIFER || species == AZGAAR_PROP_DECIDUOUS) return 0;
-        if (species == AZGAAR_PROP_CONIFER_FAR || species == AZGAAR_PROP_DECIDUOUS_FAR) return 1;
+        if (species == AZGAAR_PROP_CONIFER_FAR || species == AZGAAR_PROP_DECIDUOUS_FAR ||
+            species == AZGAAR_PROP_SHRUB_FAR)
+            return 1;
+        if (species == AZGAAR_PROP_CONIFER_FAR2 || species == AZGAAR_PROP_DECIDUOUS_FAR2) return 3;
         return 2;
     }
 
@@ -743,6 +753,11 @@ namespace game {
     // close.  meshSkeleton draws no randomness (only generateSkeleton does), so
     // the two LODs are the same tree tessellated twice, not two trees.
     //
+    // A third *_FAR2 tier (beyond PROPS_LOD_FAR2_SWITCH) adds leaf thinning on
+    // top of the coarser bark.  At that distance the crown is small on screen,
+    // so fewer, proportionally larger cards keep the same coverage and
+    // silhouette while cutting the alpha-tested triangle count.
+    //
     // That is the whole point.  The old pair changed the leaves too (near: leaf
     // stride 5 + DOUBLE billboards, far: stride 10 + single), and that jump in the
     // crown silhouette was the tree pop-in.  It was also the worst value in the
@@ -770,6 +785,12 @@ namespace game {
     static const TreeSpeciesSpec kConiferFarSpec = {
         engine::tree::Preset::PineMedium, {5, 0.35, 2, 1.9, engine::tree::Billboard::Single}, false,
         -1, -1, 0, 0.0f, -1, 0};
+    // Far2 tier: coarser bark, a third of the leaf cards (stride 2 -> 6) with a
+    // sqrt(3) larger card so the crown keeps the same coverage
+    // (cards x leafScale^2) at PROPS_LOD_FAR2_SWITCH and beyond.
+    static const TreeSpeciesSpec kConiferFar2Spec = {
+        engine::tree::Preset::PineMedium, {10, 0.2, 6, 3.291, engine::tree::Billboard::Single},
+        false, -1, -1, 0, 0.0f, -1, 0};
     // Shrubs are 0.7-1.8 m tall, so they get the cheapest preset (a low,
     // spreading 2-level bush) and heavy thinning: ~860 verts, not 3300.
     static const TreeSpeciesSpec kShrubSpec = {
@@ -781,6 +802,15 @@ namespace game {
     static const TreeSpeciesSpec kShrubSpec1 = {
         engine::tree::Preset::Bush1, {5, 0.35, 3, 2.0, engine::tree::Billboard::Single}, false, 0,
         -1, 0, 0.0f, -1, 0};
+    // Far shrub tier (beyond PROPS_LOD_SWITCH): same bush skeleton/seed as the
+    // near tier, coarser bark and half the leaf cards with a sqrt(2) larger card
+    // so the silhouette and coverage hold while the triangle count drops.
+    static const TreeSpeciesSpec kShrubFarSpec = {
+        engine::tree::Preset::Bush2, {10, 0.25, 6, 2.828, engine::tree::Billboard::Single}, false,
+        0, -1, 0, 0.0f, -1, 0};
+    static const TreeSpeciesSpec kShrubFarSpec1 = {
+        engine::tree::Preset::Bush1, {10, 0.25, 6, 2.828, engine::tree::Billboard::Single}, false,
+        0, -1, 0, 0.0f, -1, 0};
     static const TreeSpeciesSpec kDeadTreeSpec = {
         engine::tree::Preset::OakMedium, {5, 0.35, 1, 1.0, engine::tree::Billboard::Single}, true,
         -1, 0, 0, 0.0f, -1, 0};
@@ -902,6 +932,19 @@ namespace game {
         {engine::tree::Preset::AspenMedium, {5, 0.35, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 28, 0.0f, -1, 0},
     };
+    // Far2 tier (beyond PROPS_LOD_FAR2_SWITCH): coarser bark and a third of the
+    // leaf cards (stride 5 -> 15) with a sqrt(3) larger card, so the crown
+    // coverage stays the same while the triangle count drops.
+    static const TreeSpeciesSpec kDeciduousFar2Specs[kTreeVariants] = {
+        {engine::tree::Preset::AshMedium, {10, 0.2, 15, 1.6454, engine::tree::Billboard::Single},
+         false, 0, 0, 32, 0.0f, -1, 0},
+        {engine::tree::Preset::AshLarge, {10, 0.2, 15, 1.6454, engine::tree::Billboard::Single},
+         false, 0, 0, 24, 0.0f, -1, 0},
+        {engine::tree::Preset::AshSmall, {10, 0.2, 15, 1.6454, engine::tree::Billboard::Single},
+         false, 0, 0, 56, 0.0f, -1, 0},
+        {engine::tree::Preset::AspenMedium, {10, 0.2, 15, 1.6454, engine::tree::Billboard::Single},
+         false, 0, 0, 28, 0.0f, -1, 0},
+    };
 
     // Live leaf-density dial (ENGINE_TREE_LEAF_DENSITY, default 1.0).  It scales
     // Detail::leafStride only, which the generator documents as consuming no
@@ -942,10 +985,13 @@ namespace game {
         switch (species) {
             case AZGAAR_PROP_CONIFER: return &kConiferSpec;
             case AZGAAR_PROP_CONIFER_FAR: return &kConiferFarSpec;
+            case AZGAAR_PROP_CONIFER_FAR2: return &kConiferFar2Spec;
             case AZGAAR_PROP_SHRUB: return (v < 2) ? &kShrubSpec : &kShrubSpec1;
+            case AZGAAR_PROP_SHRUB_FAR: return (v < 2) ? &kShrubFarSpec : &kShrubFarSpec1;
             case AZGAAR_PROP_DEAD_TREE: return &kDeadTreeSpec;
             case AZGAAR_PROP_DECIDUOUS: return &kDeciduousSpecs[v];
             case AZGAAR_PROP_DECIDUOUS_FAR: return &kDeciduousFarSpecs[v];
+            case AZGAAR_PROP_DECIDUOUS_FAR2: return &kDeciduousFar2Specs[v];
             default: return nullptr;
         }
     }
@@ -1412,11 +1458,15 @@ namespace game {
         for (u32 v = 0; v < kTreeVariants; v++) {
             buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER][v], kConiferSpec, v);
             buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER_FAR][v], kConiferFarSpec, v);
+            buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER_FAR2][v], kConiferFar2Spec, v);
             buildGeneratedTree(&builders[AZGAAR_PROP_SHRUB][v],
                                (v < 2) ? kShrubSpec : kShrubSpec1, v);
+            buildGeneratedTree(&builders[AZGAAR_PROP_SHRUB_FAR][v],
+                               (v < 2) ? kShrubFarSpec : kShrubFarSpec1, v);
             buildGeneratedTree(&builders[AZGAAR_PROP_DEAD_TREE][v], kDeadTreeSpec, v);
             buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS][v], kDeciduousSpecs[v], v);
             buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS_FAR][v], kDeciduousFarSpecs[v], v);
+            buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS_FAR2][v], kDeciduousFar2Specs[v], v);
         }
         buildAcacia(&builders[AZGAAR_PROP_ACACIA][0]);
         buildPalm(&builders[AZGAAR_PROP_PALM][0]);
@@ -2230,8 +2280,10 @@ namespace game {
         [AZGAAR_PROP_GRASS_TUFT]     = 400.0f,
         [AZGAAR_PROP_CONIFER]        = 800.0f,
         [AZGAAR_PROP_CONIFER_FAR]    = 800.0f,
+        [AZGAAR_PROP_CONIFER_FAR2]   = 800.0f,
         [AZGAAR_PROP_DECIDUOUS]      = 800.0f,
         [AZGAAR_PROP_DECIDUOUS_FAR]  = 800.0f,
+        [AZGAAR_PROP_DECIDUOUS_FAR2] = 800.0f,
         [AZGAAR_PROP_ACACIA]         = 800.0f,
         [AZGAAR_PROP_PALM]           = 800.0f,
         [AZGAAR_PROP_CACTUS]         = 400.0f,
@@ -2239,8 +2291,10 @@ namespace game {
         [AZGAAR_PROP_REED]           = 400.0f,
         // Understory bushes are ~1 m tall and hidden by the grass blades beyond
         // a short distance, so they get a much tighter cap than the grass cards
-        // (400 m doubled the distant instance set for no visible pixels).
-        [AZGAAR_PROP_SHRUB]          = 400.0f,  // A-B TEST
+        // (beyond this range they are sub-pixel dots, so the far shrub LOD also
+        // keeps them cheap while they are still visible).
+        [AZGAAR_PROP_SHRUB]          = 180.0f,
+        [AZGAAR_PROP_SHRUB_FAR]      = 180.0f,
         [AZGAAR_PROP_ROCK]           = 500.0f,
         [AZGAAR_PROP_FLOWER]         = 400.0f,
         [AZGAAR_PROP_HUT]            = 2000.0f,
@@ -2284,6 +2338,12 @@ namespace game {
 // Replaces the old near->far cross-fade band, which alpha-blended both LODs in a
 // 40 m ring and forced the whole props pass into blend state.
 #define PROPS_LOD_SWITCH 100.0f
+
+// Second far LOD switch (m): trees beyond this use the *_FAR2 meshes (coarser
+// bark, fewer leaf cards with coverage-compensated card size).  Far from the
+// camera the thinning is invisible; the hysteresis ring below keeps both tiers
+// alive around the switch so it cannot flicker.
+#define PROPS_LOD_FAR2_SWITCH 250.0f
 
 // Hysteresis margin (m) around the switch.  The cull stage keeps BOTH LOD
 // instances within [SWITCH-margin, SWITCH+margin] so a tree at the boundary
@@ -2407,8 +2467,16 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
 
     // Compacts `src` (grouped by (species, variant) per `ranges`) into `dst`,
     // keeping instances inside the frustum + per-species distance cap.  Fills
-    // `outRanges` (capacity >= rangeCount); returns the survivor counts via
-    // outCount / outRangeCount.
+    // `outRanges` (capacity >= total survivors; each surviving instance may
+    // start a new range) with spatially bucketed ranges so the GPU pass can
+    // cull tightly per range (shadow cascades, colour/prepass frustum).
+    // Returns the survivor counts via outCount / outRangeCount.
+    static const float PROPS_RANGE_CELL = 48.0f; // metres, spatial bucket side
+    struct PropsSurvivor {
+        engine::PropInstance inst;
+        float sx, sy, sz, sr;
+        u64 bucket;
+    };
     static void propsCullCompact(const engine::PropInstance* src,
                                  const engine::PropTileRange* ranges,
                                  u32 rangeCount,
@@ -2425,6 +2493,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             a += g_variantCount[s];
         }
 
+        std::vector<PropsSurvivor> surv;
         u32 w = 0, rc = 0;
         for (u32 r = 0; r < rangeCount; r++) {
             const engine::PropTileRange* rng = &ranges[r];
@@ -2446,10 +2515,13 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             } else if (role == 1) {
                 float m  = PROPS_LOD_SWITCH - PROPS_LOD_CULL_MARGIN;
                 lodMinSq = m * m;
+                float m2 = PROPS_LOD_FAR2_SWITCH + PROPS_LOD_CULL_MARGIN;
+                lodMaxSq = m2 * m2;
+            } else if (role == 3) {
+                float m  = PROPS_LOD_FAR2_SWITCH - PROPS_LOD_CULL_MARGIN;
+                lodMinSq = m * m;
             }
-            u32 c = 0;
-            float aabbMin[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
-            float aabbMax[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+            surv.clear();
             for (u32 i = c0; i < c1; i++) {
                 const engine::PropInstance* inst = &src[i];
                 float dx                         = inst->pos[0] - camPos[0];
@@ -2488,16 +2560,38 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                     }
                     if (out) continue;
                 }
-                if (sx - sr < aabbMin[0]) aabbMin[0] = sx - sr;
-                if (sy - sr < aabbMin[1]) aabbMin[1] = sy - sr;
-                if (sz - sr < aabbMin[2]) aabbMin[2] = sz - sr;
-                if (sx + sr > aabbMax[0]) aabbMax[0] = sx + sr;
-                if (sy + sr > aabbMax[1]) aabbMax[1] = sy + sr;
-                if (sz + sr > aabbMax[2]) aabbMax[2] = sz + sr;
-                dst[w + c] = *inst;
-                c++;
+                float cellX = floorf(sx / PROPS_RANGE_CELL);
+                float cellZ = floorf(sz / PROPS_RANGE_CELL);
+                u64   bucket = (static_cast<u64>(static_cast<u32>(static_cast<i32>(cellZ))) << 32) |
+                               static_cast<u32>(static_cast<i32>(cellX));
+                surv.push_back(PropsSurvivor{*inst, sx, sy, sz, sr, bucket});
             }
-            if (c > 0) {
+            if (surv.empty()) continue;
+            std::sort(surv.begin(), surv.end(),
+                      [](const PropsSurvivor& l, const PropsSurvivor& rr) {
+                          return l.bucket < rr.bucket;
+                      });
+            // Emit one range per spatial bucket with a tight AABB.
+            u32 start = 0;
+            while (start < surv.size()) {
+                u32 end = start + 1;
+                while (end < surv.size() && surv[end].bucket == surv[start].bucket) end++;
+                float aabbMin[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+                float aabbMax[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+                for (u32 k = start; k < end; k++) {
+                    const PropsSurvivor& s = surv[k];
+                    // Small sway/player-push margin so a tight range AABB never
+                    // clips geometry displaced beyond the rest-pose sphere.
+                    float rad = s.sr + 2.0f;
+                    if (s.sx - rad < aabbMin[0]) aabbMin[0] = s.sx - rad;
+                    if (s.sy - rad < aabbMin[1]) aabbMin[1] = s.sy - rad;
+                    if (s.sz - rad < aabbMin[2]) aabbMin[2] = s.sz - rad;
+                    if (s.sx + rad > aabbMax[0]) aabbMax[0] = s.sx + rad;
+                    if (s.sy + rad > aabbMax[1]) aabbMax[1] = s.sy + rad;
+                    if (s.sz + rad > aabbMax[2]) aabbMax[2] = s.sz + rad;
+                    dst[w + (k - start)] = s.inst;
+                }
+                u32 c = end - start;
                 outRanges[rc] = engine::PropTileRange{.species = sp,
                                                       .variant = rng->variant,
                                                       .start   = w,
@@ -2509,8 +2603,9 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                                                                   aabbMax[1],
                                                                   aabbMax[2]}};
                 rc++;
+                w += c;
+                start = end;
             }
-            w += c;
         }
         *outCount      = w;
         *outRangeCount = rc;
@@ -2538,7 +2633,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                 gs->culling = false;
                 if (gs->instanceCount > 0) {
                     cullOut.resize(gs->instanceCount);
-                    cullRO.resize(gs->rangeCount);
+                    cullRO.resize(gs->instanceCount);
                     propsCullCompact(gs->instances.data(),
                                      gs->ranges.data(),
                                      gs->rangeCount,
@@ -2604,7 +2699,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                 tile->instanceCount > 0) {
                 tile->culling = false;
                 cullOut.resize(tile->instanceCount);
-                cullRO.resize(tile->rangeCount);
+                cullRO.resize(tile->instanceCount);
                 propsCullCompact(tile->instances.data(),
                                  tile->ranges.data(),
                                  tile->rangeCount,
@@ -3357,19 +3452,26 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                         temp[tempCount++] = inst;
                         if (sp < AZGAAR_PROP_COUNT) perSpecies[sp]++;
                         placedHashInsert(&ph, wx, wz, sp, instScale);
-                        // Far LOD: a twin instance carrying the coarse-bark mesh,
-                        // same transform, and the GPU shows exactly one of the two
-                        // by live camera distance (azgaar_props.vert).  The meshes
-                        // differ in bark only, so the switch cannot be seen.
-                        u32 farSp = kSpecies[chosen].farVariant;
-                        if (farSp != sp && g_variantCount[farSp] > 0 &&
-                            tempCount < AZGAAR_PROPS_TILE_CAP) {
+                        // Far LOD tiers: twin instances carrying the coarser
+                        // meshes, same transform, and the GPU shows exactly one
+                        // by live camera distance (azgaar_props.vert).  The
+                        // meshes differ in tessellation only, so the switches
+                        // cannot be seen.
+                        u32 twinSp = kSpecies[chosen].farVariant;
+                        for (u32 tier = 0; tier < 2 && twinSp != sp &&
+                                           twinSp < AZGAAR_PROP_COUNT &&
+                                           g_variantCount[twinSp] > 0 &&
+                                           tempCount < AZGAAR_PROPS_TILE_CAP;
+                             tier++) {
                             engine::PropInstance finst = inst;
-                            finst.species              = farSp;
-                            u32 fvc                    = g_variantCount[farSp];
+                            finst.species              = twinSp;
+                            u32 fvc                    = g_variantCount[twinSp];
                             finst.variant = (fvc > 1) ? (inst.variant < fvc ? inst.variant : 0) : 0;
                             temp[tempCount++] = finst;
-                            if (farSp < AZGAAR_PROP_COUNT) perSpecies[farSp]++;
+                            perSpecies[twinSp]++;
+                            u32 nextSp = kSpecies[twinSp].farVariant;
+                            if (nextSp == twinSp) break;
+                            twinSp = nextSp;
                         }
                     }
                 }
@@ -3528,7 +3630,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         u32 cullW = 0, cullRC = 0;
         if (job->havePlanes && n > 0) {
             cullOut.resize(n);
-            cullRO.resize(pairCount > 0 ? pairCount : 1);
+            cullRO.resize(n);
             propsCullCompact(grouped.data(),
                              rangesArr.data(),
                              pairCount,
@@ -3669,7 +3771,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         engine::VulkanAzgaarPropsData data = {
             .wind    = {cosf(rad), sinf(rad), speed, strength},
             .density = {1.0f, 1.0f, 1.0f, enabled},
-            .lod     = {PROPS_LOD_SWITCH, PROPS_LOD_SWITCH, 0.0f, 0.0f},
+            .lod     = {PROPS_LOD_SWITCH, PROPS_LOD_FAR2_SWITCH, 0.0f, 0.0f},
         };
 
         // Player reaction: push the ground position + horizontal speed into the
@@ -3953,7 +4055,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         engine::VulkanAzgaarPropsData off = {
             .wind    = {0, 0, 0, 0},
             .density = {0, 0, 0, 0},
-            .lod     = {PROPS_LOD_SWITCH, PROPS_LOD_SWITCH, 0.0f, 0.0f},
+            .lod     = {PROPS_LOD_SWITCH, PROPS_LOD_FAR2_SWITCH, 0.0f, 0.0f},
             .playerPos = {1.0e9f, 1.0e9f, 1.0e9f, 0.0f}};
         engine::vulkanResourceSetAzgaarPropsData(&off);
 

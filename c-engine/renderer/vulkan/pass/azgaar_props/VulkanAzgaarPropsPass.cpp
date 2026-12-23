@@ -666,6 +666,18 @@ static bool aabbOutsideFrustum(const vec3 min, const vec3 max, vec4* planes) {
     return false;
 }
 
+// Per-range AABB test.  All-zero AABB means "unavailable" (initial uploads
+// before the first cull) -> treat as visible.
+static bool rangeOutsideFrustum(const PropTileRange* range, const vec4* planes) {
+    float a0 = range->aabb[0], a1 = range->aabb[1], a2 = range->aabb[2];
+    float a3 = range->aabb[3], a4 = range->aabb[4], a5 = range->aabb[5];
+    if (a0 == 0.0f && a1 == 0.0f && a2 == 0.0f && a3 == 0.0f && a4 == 0.0f && a5 == 0.0f)
+        return false;
+    vec3 rmin = {a0, a1, a2};
+    vec3 rmax = {a3, a4, a5};
+    return aabbOutsideFrustum(rmin, rmax, (vec4*)planes);
+}
+
 // ── System callbacks ──────────────────────────────────────────────────────
 
 void VulkanAzgaarPropsPass::added() {
@@ -724,6 +736,9 @@ static void drawGlobalSet(VulkanCommand* cmd, PropGpuGlobal* g, const vec4* cull
              (double)gmin[1], (double)gmax[1],
              (double)gmin[2], (double)gmax[2]);
     }
+    vulkanBindVertex(cmd, &meshVbo, 0, &g->ibo, 0, NULL, 0);
+    vulkanBindIndex(cmd, &meshIbo, 0, VK_INDEX_TYPE_UINT32);
+    const PropVariantRange* lastVariant = nullptr;
     for (u32 r = 0u; r < g->rangeCount; r++) {
         PropTileRange* range = &g->ranges[r];
         if (range->count == 0) continue;
@@ -741,31 +756,30 @@ static void drawGlobalSet(VulkanCommand* cmd, PropGpuGlobal* g, const vec4* cull
         const PropVariantRange* v = findVariant(range->species, range->variant);
         if (!v || v->indexCount == 0) continue;
 
-        vulkanBindVertex(cmd, &meshVbo, 0, &g->ibo,
-                         (u64)range->start * sizeof(PropInstance), NULL, 0);
-        vulkanBindIndex(cmd, &meshIbo, (u64)v->indexOffset * sizeof(u32),
-                         VK_INDEX_TYPE_UINT32);
-
-        if (!forShadow) {
-            PropPushConstants pc = {
-                .boundsMin  = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
-                .boundsMax  = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
-                .swayFactor = v->swayFactor,
-                .lodRole    = (float)v->lodRole,
-            };
-            vulkanPush(cmd, pipe, sizeof(pc), &pc);
-        } else {
-            PropShadowPushConstants spc = {
-                .boundsMin    = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
-                .boundsMax    = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
-                .swayFactor   = v->swayFactor,
-                .lodRole      = (float)v->lodRole,
-                .cascadeIndex = cascadeIndex,
-            };
-            vulkanPush(cmd, pipe, sizeof(spc), &spc);
+        if (v != lastVariant) {
+            if (!forShadow) {
+                PropPushConstants pc = {
+                    .boundsMin  = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
+                    .boundsMax  = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
+                    .swayFactor = v->swayFactor,
+                    .lodRole    = (float)v->lodRole,
+                };
+                vulkanPush(cmd, pipe, sizeof(pc), &pc);
+            } else {
+                PropShadowPushConstants spc = {
+                    .boundsMin    = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
+                    .boundsMax    = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
+                    .swayFactor   = v->swayFactor,
+                    .lodRole      = (float)v->lodRole,
+                    .cascadeIndex = cascadeIndex,
+                };
+                vulkanPush(cmd, pipe, sizeof(spc), &spc);
+            }
+            lastVariant = v;
         }
 
-        vkCmdDrawIndexed(cmd->cmd, v->indexCount, (u32)range->count, 0, 0, 0);
+        vkCmdDrawIndexed(cmd->cmd, v->indexCount, (u32)range->count, v->indexOffset, 0,
+                         range->start);
         renderer.drawCalls++;
         renderer.instanceCount += range->count;
         renderer.triangleCount += (v->indexCount / 3u) * range->count;
@@ -817,6 +831,14 @@ void VulkanAzgaarPropsPass::update() {
 
     vulkanBindPipe(cmd, &pipe);
     vulkanBindVertex(cmd, &meshVbo, 0, NULL, 0, NULL, 0);
+    vulkanBindIndex(cmd, &meshIbo, 0, VK_INDEX_TYPE_UINT32);
+
+    // Ranges are drawn with firstIndex = variant index offset and
+    // firstInstance = range start, so the merged mesh/index buffers are bound
+    // once and only the per-tile instance buffer needs rebinding.  Push
+    // constants depend only on the variant, so consecutive ranges of the same
+    // variant skip the re-push.
+    const PropVariantRange* lastVariant = nullptr;
 
     // Snapshot the tile table (the render thread owns it here; applyPending ran
     // in preUpdate, so no concurrent mutation).  We read it directly.
@@ -830,28 +852,28 @@ void VulkanAzgaarPropsPass::update() {
         vec3 bmax = {bmin[0] + 2048.0f + 2.0f * half, tileYMax, bmin[2] + 2048.0f + 2.0f * half};
         if (aabbOutsideFrustum(bmin, bmax, (vec4*)planes)) continue;
 
+        vulkanBindVertex(cmd, &meshVbo, 0, &e->ibo, 0, NULL, 0);
+
         for (u32 r = 0u; r < e->rangeCount; r++) {
             PropTileRange* range = &e->ranges[r];
             if (range->count == 0) continue;
+            if (rangeOutsideFrustum(range, planes)) continue;
             const PropVariantRange* v = findVariant(range->species, range->variant);
             if (!v || v->indexCount == 0) continue;
 
-            // Bind the instance buffer at this range's offset; the merged mesh
-            // index range selects the (species, variant) geometry.
-            vulkanBindVertex(cmd, &meshVbo, 0, &e->ibo,
-                             (u64)range->start * sizeof(PropInstance), NULL, 0);
-            vulkanBindIndex(cmd, &meshIbo, (u64)v->indexOffset * sizeof(u32),
-                            VK_INDEX_TYPE_UINT32);
+            if (v != lastVariant) {
+                PropPushConstants pc = {
+                    .boundsMin  = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
+                    .boundsMax  = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
+                    .swayFactor = v->swayFactor,
+                    .lodRole    = (float)v->lodRole,
+                };
+                vulkanPush(cmd, &pipe, sizeof(pc), &pc);
+                lastVariant = v;
+            }
 
-            PropPushConstants pc = {
-                .boundsMin  = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
-                .boundsMax  = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
-                .swayFactor = v->swayFactor,
-                .lodRole    = (float)v->lodRole,
-            };
-            vulkanPush(cmd, &pipe, sizeof(pc), &pc);
-
-            vkCmdDrawIndexed(cmd->cmd, v->indexCount, (u32)range->count, 0, 0, 0);
+            vkCmdDrawIndexed(cmd->cmd, v->indexCount, (u32)range->count, v->indexOffset, 0,
+                             range->start);
             renderer.drawCalls++;
             renderer.instanceCount += range->count;
             renderer.triangleCount += (v->indexCount / 3u) * range->count;
@@ -897,6 +919,8 @@ void vulkanAzgaarPropsDrawShadow(VulkanCommand* cmd, u32 cascadeIndex, const vec
 
     vulkanBindPipe(cmd, &shadowPipe);
     vulkanBindVertex(cmd, &meshVbo, 0, NULL, 0, NULL, 0);
+    vulkanBindIndex(cmd, &meshIbo, 0, VK_INDEX_TYPE_UINT32);
+    const PropVariantRange* lastVariant = nullptr;
 
     for (u32 t = 0u; t < tileCount; t++) {
         PropGpuTile* e = &gpuTiles[t];
@@ -910,6 +934,8 @@ void vulkanAzgaarPropsDrawShadow(VulkanCommand* cmd, u32 cascadeIndex, const vec
         // cascade's map when the tile AABB is outside the cascade's light
         // frustum (same reasoning as the global sets below).
         if (aabbOutsideFrustum(bmin, bmax, (vec4*)cascadePlanes)) continue;
+
+        vulkanBindVertex(cmd, &meshVbo, 0, &e->ibo, 0, NULL, 0);
 
         for (u32 r = 0u; r < e->rangeCount; r++) {
             PropTileRange* range = &e->ranges[r];
@@ -927,21 +953,20 @@ void vulkanAzgaarPropsDrawShadow(VulkanCommand* cmd, u32 cascadeIndex, const vec
             const PropVariantRange* v = findVariant(range->species, range->variant);
             if (!v || v->indexCount == 0) continue;
 
-            vulkanBindVertex(cmd, &meshVbo, 0, &e->ibo,
-                             (u64)range->start * sizeof(PropInstance), NULL, 0);
-            vulkanBindIndex(cmd, &meshIbo, (u64)v->indexOffset * sizeof(u32),
-                            VK_INDEX_TYPE_UINT32);
+            if (v != lastVariant) {
+                PropShadowPushConstants pc = {
+                    .boundsMin    = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
+                    .boundsMax    = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
+                    .swayFactor   = v->swayFactor,
+                    .lodRole      = (float)v->lodRole,
+                    .cascadeIndex = cascadeIndex,
+                };
+                vulkanPush(cmd, &shadowPipe, sizeof(pc), &pc);
+                lastVariant = v;
+            }
 
-            PropShadowPushConstants pc = {
-                .boundsMin    = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
-                .boundsMax    = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
-                .swayFactor   = v->swayFactor,
-                .lodRole      = (float)v->lodRole,
-                .cascadeIndex = cascadeIndex,
-            };
-            vulkanPush(cmd, &shadowPipe, sizeof(pc), &pc);
-
-            vkCmdDrawIndexed(cmd->cmd, v->indexCount, (u32)range->count, 0, 0, 0);
+            vkCmdDrawIndexed(cmd->cmd, v->indexCount, (u32)range->count, v->indexOffset, 0,
+                             range->start);
             renderer.drawCalls++;
             renderer.instanceCount += range->count;
             renderer.triangleCount += (v->indexCount / 3u) * range->count;
@@ -998,6 +1023,8 @@ void vulkanAzgaarPropsDrawPrepass(void) {
 
     vulkanBindPipe(cmd, &prepassPipe);
     vulkanBindVertex(cmd, &meshVbo, 0, NULL, 0, NULL, 0);
+    vulkanBindIndex(cmd, &meshIbo, 0, VK_INDEX_TYPE_UINT32);
+    const PropVariantRange* lastVariant = nullptr;
 
     for (u32 t = 0u; t < tileCount; t++) {
         PropGpuTile* e = &gpuTiles[t];
@@ -1008,26 +1035,28 @@ void vulkanAzgaarPropsDrawPrepass(void) {
         vec3 bmax = {bmin[0] + 2048.0f + 2.0f * half, tileYMax, bmin[2] + 2048.0f + 2.0f * half};
         if (aabbOutsideFrustum(bmin, bmax, (vec4*)planes)) continue;
 
+        vulkanBindVertex(cmd, &meshVbo, 0, &e->ibo, 0, NULL, 0);
+
         for (u32 r = 0u; r < e->rangeCount; r++) {
             PropTileRange* range = &e->ranges[r];
             if (range->count == 0) continue;
+            if (rangeOutsideFrustum(range, planes)) continue;
             const PropVariantRange* v = findVariant(range->species, range->variant);
             if (!v || v->indexCount == 0) continue;
 
-            vulkanBindVertex(cmd, &meshVbo, 0, &e->ibo,
-                             (u64)range->start * sizeof(PropInstance), NULL, 0);
-            vulkanBindIndex(cmd, &meshIbo, (u64)v->indexOffset * sizeof(u32),
-                            VK_INDEX_TYPE_UINT32);
+            if (v != lastVariant) {
+                PropPushConstants pc = {
+                    .boundsMin  = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
+                    .boundsMax  = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
+                    .swayFactor = v->swayFactor,
+                    .lodRole    = (float)v->lodRole,
+                };
+                vulkanPush(cmd, &prepassPipe, sizeof(pc), &pc);
+                lastVariant = v;
+            }
 
-            PropPushConstants pc = {
-                .boundsMin  = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
-                .boundsMax  = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
-                .swayFactor = v->swayFactor,
-                .lodRole    = (float)v->lodRole,
-            };
-            vulkanPush(cmd, &prepassPipe, sizeof(pc), &pc);
-
-            vkCmdDrawIndexed(cmd->cmd, v->indexCount, (u32)range->count, 0, 0, 0);
+            vkCmdDrawIndexed(cmd->cmd, v->indexCount, (u32)range->count, v->indexOffset, 0,
+                             range->start);
             renderer.drawCalls++;
             renderer.instanceCount += range->count;
             renderer.triangleCount += (v->indexCount / 3u) * range->count;

@@ -32,7 +32,7 @@ layout(push_constant) uniform PropShadowPush {
     vec4  boundsMin;    // xyz = local AABB min (metres), w unused
     vec4  boundsMax;    // xyz = local AABB max (metres), w unused
     float swayFactor;   // 0..1, how much this species sways
-    float lodRole;      // 0 = near LOD, 1 = far LOD, 2 = no LOD (always visible)
+    float lodRole;      // 0 = near LOD, 1 = far LOD, 2 = no LOD (always visible), 3 = far2 LOD
     uint  cascadeIndex; // selects sceneBuffer.shadow.shadowViewProjection[i]
 } pc;
 
@@ -42,8 +42,10 @@ void main() {
     float dist = length(inPos.xz - sceneBuffer.cameras[0].position.xz);
     float visible;
     if (pc.lodRole < 0.5)      visible = (dist <  sceneBuffer.props.lod.x) ? 1.0 : 0.0; // near
-    else if (pc.lodRole < 1.5) visible = (dist >= sceneBuffer.props.lod.x) ? 1.0 : 0.0; // far
-    else                        visible = 1.0;                                          // no LOD
+    else if (pc.lodRole < 1.5) visible = (dist >= sceneBuffer.props.lod.x &&
+                                          dist <  sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far
+    else if (pc.lodRole < 2.5) visible = 1.0;                                          // no LOD
+    else                       visible = (dist >= sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far2
     float visScale = (visible < 0.5) ? 0.0 : 1.0;
 
     vec3 local = inPosition * (inScale * visScale);

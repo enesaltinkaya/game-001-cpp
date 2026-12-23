@@ -62,7 +62,12 @@ enum AzgaarPropSpecies {
     AZGAAR_PROP_RUIN_ARCH     = 24,
     AZGAAR_PROP_MINE_FRAME    = 25,
     AZGAAR_PROP_BRIDGE        = 26,
-    AZGAAR_PROP_COUNT         = 27,
+    // Second far LOD tier for the generated trees (see PROPS_LOD_FAR2_SWITCH).
+    AZGAAR_PROP_CONIFER_FAR2  = 27,
+    AZGAAR_PROP_DECIDUOUS_FAR2 = 28,
+    // Far LOD tier for shrubs (same bush silhouettes, coarser tessellation).
+    AZGAAR_PROP_SHRUB_FAR     = 29,
+    AZGAAR_PROP_COUNT         = 30,
 };
 
 void azgaarPropsInit(const AzgaarWorld* world);

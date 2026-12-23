@@ -27,7 +27,7 @@ layout(push_constant) uniform PropPush {
     vec4  boundsMin;
     vec4  boundsMax;
     float swayFactor;
-    float lodRole; // 0 = near LOD, 1 = far LOD, 2 = no LOD (always visible)
+    float lodRole; // 0 = near LOD, 1 = far LOD, 2 = no LOD (always visible), 3 = far2 LOD
 } pc;
 
 layout(location = 0) out vec4 outClipCurrent;
@@ -38,14 +38,16 @@ layout(location = 4) flat out uint outTexId;
 layout(location = 5) flat out uint outSpecies;
 
 void main() {
-    // Match azgaar_props.vert: hard LOD switch, collapse the hidden side to a
-    // point so it writes no depth / velocity (the pre-pass is depth-only, no
+    // Match azgaar_props.vert: hard LOD switches, collapse the hidden tiers to
+    // a point so they write no depth / velocity (the pre-pass is depth-only, no
     // alpha blend).
     float dist = length(inPos.xz - sceneBuffer.cameras[0].position.xz);
     float visible;
     if (pc.lodRole < 0.5)      visible = (dist <  sceneBuffer.props.lod.x) ? 1.0 : 0.0;
-    else if (pc.lodRole < 1.5) visible = (dist >= sceneBuffer.props.lod.x) ? 1.0 : 0.0;
-    else                        visible = 1.0;
+    else if (pc.lodRole < 1.5) visible = (dist >= sceneBuffer.props.lod.x &&
+                                          dist <  sceneBuffer.props.lod.y) ? 1.0 : 0.0;
+    else if (pc.lodRole < 2.5) visible = 1.0;
+    else                       visible = (dist >= sceneBuffer.props.lod.y) ? 1.0 : 0.0;
     float visScale = (visible < 0.5) ? 0.0 : 1.0;
 
     vec3 local = inPosition * (inScale * visScale);
