@@ -1,0 +1,12 @@
+- collectables.
+- free respec.
+- variaty in playable characters.
+- aoe looting.
+- lore is important.
+- endgame focused.
+- good encounter design.
+- spell procs are fun.
+- transmog gear.
+- alt friendly.
+- respect player's time.
+- 1 day of playing to reach end game.
