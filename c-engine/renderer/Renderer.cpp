@@ -105,6 +105,12 @@ void RenderSystem::added() {
     if (shadowQuality < 0 || shadowQuality >= engine::SHADOW_QUALITY_COUNT) {
         shadowQuality = engine::SHADOW_QUALITY_MEDIUM;
     }
+    /* ENGINE_SHADOW_DISABLED is read by VulkanShadowPass::added(), which runs
+     * inside vulkanInit() above — this restore would silently overwrite it.
+     * Re-apply the override here so the A/B lever actually works. */
+    if (const char* shadowEnv = getenv("ENGINE_SHADOW_DISABLED")) {
+        if (*shadowEnv && atoi(shadowEnv)) shadowQuality = engine::SHADOW_QUALITY_OFF;
+    }
     /* One-time migration from the legacy on/off toggle: an old settings file
      * without shadowQuality is seeded with the template default (medium), so
      * a user who had shadows disabled is honoured via the legacy key.  The
