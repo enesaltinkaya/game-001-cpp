@@ -8,9 +8,9 @@
  * -----------
  * CPU side of the Azgaar vegetation / landmark system (workstream B of
  * plans/azgaar-world-population.md).  Owns:
- *   - the merged species-mesh buffer (procedural placeholders + the N hand-
- *     authored deciduous objects from deciduous.dat) + the per-(species,
- *     variant) metadata table,
+ *   - the merged species-mesh buffer (procedural placeholders, hand-authored
+ *     objects, and offline ProcThreeTree GLBs) + the per-(species, variant)
+ *     metadata table,
  *   - the per-tile scatter (deterministic, on a small thread pool, D7) that
  *     produces per-tile instance buffers grouped by (species, variant),
  *   - a road-distance hash (from section-37 routes) for the "no trees on

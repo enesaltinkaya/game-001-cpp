@@ -73,6 +73,8 @@ void settingsInit(void) {
     templates.push_back((Template{"dofFNumber", "double", 2.8}));
     templates.push_back((Template{"dofFocalLength", "double", 50.0}));
     templates.push_back((Template{"dofQuality", "double", 4.0}));
+    /* Night mode: moon lighting and a night sky with stars. */
+    templates.push_back((Template{"nightMode", "boolean", 1.}));
 
     settingsPath = stringNew("%s%s%s%s", platform.cwd, "data", platform.seperator, "settings.json");
     debug("settings: path %s", settingsPath->data);

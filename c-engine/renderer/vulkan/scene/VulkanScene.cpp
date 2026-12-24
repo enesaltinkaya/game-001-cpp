@@ -377,6 +377,27 @@ void vulkanSceneDestroy(Scene* scene) {
     scene->backendScene = nullptr;
 }
 
+static void collectSilhouetteMeshEntities(Scene* scene, Entity* entity, VulkanScene* vs) {
+    if (!entity) return;
+    if (getComponent(scene, Mesh, entity->id)) {
+        if (vs->silhouetteEntityCount < MAX_SILHOUETTE_ENTITIES) {
+            vs->silhouetteEntities[vs->silhouetteEntityCount++] = entity->id;
+        }
+    }
+    for (Entity* child : entity->children) {
+        collectSilhouetteMeshEntities(scene, child, vs);
+    }
+}
+
+void vulkanSceneSetSilhouetteEntity(Scene* scene, u32 entityId) {
+    if (!scene || !scene->backendScene) return;
+    VulkanScene* vs             = static_cast<VulkanScene*>(scene->backendScene);
+    vs->silhouetteEntityCount   = 0;
+    Entity* root                = getEntity(scene, entityId);
+    if (!root) return;
+    collectSilhouetteMeshEntities(scene, root, vs);
+}
+
 void vulkanSceneUploadTransform(Scene* scene, u32 entity, Transform* transform) {
     if (!scene || !scene->backendScene) return;
     VulkanScene* vulkanScene  = static_cast<VulkanScene*>(scene->backendScene);

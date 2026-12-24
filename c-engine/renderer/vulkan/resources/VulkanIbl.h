@@ -32,4 +32,8 @@ void vulkanIblRotateSun(float azimuthDeg, float elevationDeg);
 void vulkanIblSetIntensity(float intensity);
 float vulkanIblGetIntensity(void);
 
+// Night-mode multiplier applied to the effective diffuse + specular intensity
+// without changing the user-facing intensity value.
+void vulkanIblSetNightScale(float scale);
+
 }  // namespace engine

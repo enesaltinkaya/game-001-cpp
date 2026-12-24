@@ -48,7 +48,9 @@ void main() {
                         * sceneBuffer.cameras[0].viewport;
         cutUV += dFdx(inUV) * jitterPx.x + dFdy(inUV) * jitterPx.y;
     }
-    if (inSpecies == 12u) {
+    // Match azgaar_props.frag: only procedural flowers use the radial disc.
+    // Imported GLB flowers use their atlas alpha like every other textured prop.
+    if (inSpecies == 12u && inTexId == 0xFFFFFFFFu) {
         float d = length(cutUV - 0.5);
         if (d > 0.30) discard;
     }

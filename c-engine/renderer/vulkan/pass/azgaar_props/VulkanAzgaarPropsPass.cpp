@@ -23,8 +23,9 @@ VulkanAzgaarPropsPass::VulkanAzgaarPropsPass() : System("azgaar_props") {}
 typedef struct PropPushConstants {
     float boundsMin[4]; // xyz = local AABB min (metres), w unused
     float boundsMax[4]; // xyz = local AABB max (metres), w unused
-    float swayFactor;   // 0..1, how much this species sways
-    float lodRole;      // 0 = near LOD, 1 = far LOD, 2 = no LOD (always visible)
+    float swayFactor;   // 0..1, how much this species sways in wind
+    float lodRole;      // 0 near, 1 far, 2 always, 3 far2, 4 far-only
+    float playerPush;   // 0..1, reaction to the player brushing past (0 = trees)
 } PropPushConstants;
 
 // Same data as PropPushConstants plus the active cascade index, for the CSM
@@ -32,9 +33,10 @@ typedef struct PropPushConstants {
 typedef struct PropShadowPushConstants {
     float boundsMin[4]; // xyz = local AABB min (metres), w unused
     float boundsMax[4]; // xyz = local AABB max (metres), w unused
-    float swayFactor;   // 0..1, how much this species sways
-    float lodRole;      // 0 = near LOD, 1 = far LOD, 2 = no LOD (always visible)
+    float swayFactor;   // 0..1, how much this species sways in wind
+    float lodRole;      // 0 near, 1 far, 2 always, 3 far2, 4 far-only
     u32   cascadeIndex; // selects sceneBuffer.shadow.shadowViewProjection[i]
+    float playerPush;   // 0..1, reaction to the player brushing past (0 = trees)
 } PropShadowPushConstants;
 
 // ── State ─────────────────────────────────────────────────────────────────
@@ -50,9 +52,66 @@ static VulkanBuffer meshVbo;
 static VulkanBuffer meshIbo;
 static u32 meshVertCount = 0;
 static u32 meshIdxCount  = 0;
+static u32 meshVertCapacity = 0;
+static u32 meshIdxCapacity  = 0;
+
+// Non-blocking arena appends submitted on the graphics queue: polled on the
+// render thread and reaped once their fence signals.
+static std::vector<VulkanCommand*> pendingMeshUploads = {};
+
+// Mesh arena buffers replaced by a grow: retired for FRAMES_IN_FLIGHT frames
+// before destruction, because earlier frames may still be drawing from them.
+struct RetiredMeshBuffer {
+    VulkanBuffer buf;
+    u32 retireFrame;
+};
+static std::vector<RetiredMeshBuffer> retiredMeshes = {};
+static u32 meshRetireFrame = 0;
+
+static void finishPendingMeshUploads(void) {
+    for (size_t i = 0; i < pendingMeshUploads.size();) {
+        VulkanCommand* cmd = pendingMeshUploads[i];
+        if (vkGetFenceStatus(vulkan.device, cmd->fence) == VK_SUCCESS) {
+            vulkanTransientFinish(cmd);
+            pendingMeshUploads.erase(pendingMeshUploads.begin() + i);
+        } else {
+            i++;
+        }
+    }
+}
+
+static void retireMeshFlush(void) {
+    for (size_t i = 0; i < retiredMeshes.size();) {
+        if (meshRetireFrame - retiredMeshes[i].retireFrame >= FRAMES_IN_FLIGHT) {
+            VulkanBuffer b = retiredMeshes[i].buf;
+            retiredMeshes.erase(retiredMeshes.begin() + i);
+            vulkanDestroyBuffer(&b, VK_NULL_HANDLE);
+        } else {
+            i++;
+        }
+    }
+}
 
 // Per-(species, variant) metadata table (owned copy).
 static std::vector<PropVariantRange> variants;
+
+// Direct (species, variant) -> variants[] row lookup, rebuilt whenever the
+// table is replaced.  The render loop resolves one row per range; the linear
+// scan this replaces cost ~86 comparisons per range per pass on a props scene
+// with ~1000 ranges.  32 species * 32 variants covers the game's tables
+// (AZGAAR_PROP_COUNT = 30, kTreeVariants = 32).
+static const u32 kPropLookupSpecies = 32;
+static const u32 kPropLookupVariants = 32;
+static std::vector<i32> variantLookup;
+static void rebuildVariantLookup(void) {
+    variantLookup.assign(kPropLookupSpecies * kPropLookupVariants, -1);
+    for (u32 i = 0; i < variants.size(); i++) {
+        const PropVariantRange& v = variants[i];
+        if (v.species < kPropLookupSpecies && v.variant < kPropLookupVariants) {
+            variantLookup[v.species * kPropLookupVariants + v.variant] = (i32)i;
+        }
+    }
+}
 
 // Per-tile GPU instance buffers (one entry per resident props tile).
 typedef struct PropGpuTile {
@@ -145,9 +204,68 @@ static std::vector<PendingGlobalUpload> pendingLandmarks = {};
 
 static bool enabled = true; // master switch (vulkanAzgaarPropsSetEnabled)
 
+// Optional per-pass draw statistics (ENGINE_PROPS_STATS=1): one averaged line
+// every 600 frames per pass, to see how many ranges / draws the props cost.
+struct PropsDrawStats {
+    u64 ranges = 0, drawn = 0, instances = 0, triangles = 0, tiles = 0, tileTotal = 0;
+    u64 spTri[32] = {};
+    u64 spInst[32] = {};
+};
+static PropsDrawStats drawStats[3]; // 0 colour, 1 shadow, 2 prepass
+static u64 statSpTri[3][32] = {};
+static u64 statSpInst[3][32] = {};
+
+static void propsStatsLogSlot(u32 slot, const char* label, const PropsDrawStats& frame) {
+    static bool init = false, on = false;
+    static u32 frames[3] = {};
+    if (!init) {
+        init = true;
+        const char* env = getenv("ENGINE_PROPS_STATS");
+        on = env && *env && atoi(env);
+    }
+    if (!on) return;
+    drawStats[slot].ranges += frame.ranges;
+    drawStats[slot].drawn += frame.drawn;
+    drawStats[slot].instances += frame.instances;
+    drawStats[slot].triangles += frame.triangles;
+    drawStats[slot].tiles += frame.tiles;
+    drawStats[slot].tileTotal += frame.tileTotal;
+    for (u32 s = 0; s < 32; s++) {
+        statSpTri[slot][s] += frame.spTri[s];
+        statSpInst[slot][s] += frame.spInst[s];
+    }
+    frames[slot]++;
+    if (frames[slot] == 600) {
+        const PropsDrawStats& s = drawStats[slot];
+        utils::info("props-stats %-8s gpuTiles=%llu drawnTiles=%llu ranges=%llu drawn=%llu instances=%llu tris=%llu",
+                    label,
+                    (unsigned long long)(s.tileTotal / 600u),
+                    (unsigned long long)(s.tiles / 600u),
+                    (unsigned long long)(s.ranges / 600u),
+                    (unsigned long long)(s.drawn / 600u),
+                    (unsigned long long)(s.instances / 600u),
+                    (unsigned long long)(s.triangles / 600u));
+        if (slot == 0) {
+            for (u32 sp = 0; sp < 32; sp++) {
+                if (statSpTri[slot][sp] == 0) continue;
+                utils::info("props-stats   species %2u: instances=%llu tris=%llu",
+                            sp,
+                            (unsigned long long)(statSpInst[slot][sp] / 600u),
+                            (unsigned long long)(statSpTri[slot][sp] / 600u));
+            }
+        }
+        drawStats[slot] = PropsDrawStats{};
+        for (u32 sp = 0; sp < 32; sp++) {
+            statSpTri[slot][sp] = 0;
+            statSpInst[slot][sp] = 0;
+        }
+        frames[slot] = 0;
+    }
+}
+
 // ── Pipeline management ───────────────────────────────────────────────────
 
-// Mesh vertices (PropsVertex layout, 60 B) carry position (loc 0), normal
+// Mesh vertices (PropsVertex layout, 48 B) carry position (loc 0), normal
 // (loc 1), uv (loc 8, for the flower alpha test) and a per-vertex texture-array
 // index (loc 9, selects textures[id] in the global set 0).  Instances
 // (PropInstance, 44 B) are binding 1 at instance rate: pos (loc 2), yaw (loc 3),
@@ -161,9 +279,9 @@ static VkVertexInputBindingDescription vertexBindings[] = {
 static VkVertexInputAttributeDescription vertexAttrs[] = {
     {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
     {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 12},
-    {.location = 8, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 40},
-    {.location = 9, .binding = 0, .format = VK_FORMAT_R32_UINT, .offset = 56},
-    {.location = 10, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 60},
+    {.location = 8, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 24},
+    {.location = 9, .binding = 0, .format = VK_FORMAT_R32_UINT, .offset = 32},
+    {.location = 10, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 36},
     {.location = 2, .binding = 1, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
     {.location = 3, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 12},
     {.location = 4, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 16},
@@ -179,8 +297,8 @@ static VkVertexInputAttributeDescription vertexAttrs[] = {
 static VkVertexInputAttributeDescription depthPrepassAttrs[] = {
     {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
     {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 12},
-    {.location = 8, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT,       .offset = 40},
-    {.location = 9, .binding = 0, .format = VK_FORMAT_R32_UINT,             .offset = 56},
+    {.location = 8, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT,       .offset = 24},
+    {.location = 9, .binding = 0, .format = VK_FORMAT_R32_UINT,             .offset = 32},
     {.location = 2, .binding = 1, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
     {.location = 3, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 12},
     {.location = 4, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 16},
@@ -189,8 +307,8 @@ static VkVertexInputAttributeDescription depthPrepassAttrs[] = {
 };
 static VkVertexInputAttributeDescription shadowAttrs[] = { // only what azgaar_props_shadow.vert reads
     {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
-    {.location = 8, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 40},
-    {.location = 9, .binding = 0, .format = VK_FORMAT_R32_UINT, .offset = 56},
+    {.location = 8, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 24},
+    {.location = 9, .binding = 0, .format = VK_FORMAT_R32_UINT, .offset = 32},
     {.location = 2, .binding = 1, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
     {.location = 3, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 12},
     {.location = 4, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 16},
@@ -288,24 +406,27 @@ static void swapchainCreated(void*) {
     recreatePipelines();
 }
 
-// ── Mesh + species table (game thread, once per world load) ───────────────
+// ── Mesh + species table (game thread) ───────────────────────────────────
 
-void vulkanAzgaarPropsSetMeshes(const void* verts, u32 vertCount,
-                                const void* idx, u32 idxCount) {
+void vulkanAzgaarPropsSetMeshes(const void* verts, u32 vertCount, u32 vertCapacity,
+                                const void* idx, u32 idxCount, u32 idxCapacity) {
     utils::threadLock(&uploadLock);
+    finishPendingMeshUploads();
     if (meshVbo.buf) vulkanDestroyBuffer(&meshVbo, VK_NULL_HANDLE);
     if (meshIbo.buf) vulkanDestroyBuffer(&meshIbo, VK_NULL_HANDLE);
-    meshVertCount = vertCount;
-    meshIdxCount  = idxCount;
+    meshVertCount    = vertCount;
+    meshIdxCount     = idxCount;
+    meshVertCapacity = vertCapacity > vertCount ? vertCapacity : vertCount;
+    meshIdxCapacity  = idxCapacity > idxCount ? idxCapacity : idxCount;
     if (vertCount > 0 && idxCount > 0) {
         meshVbo = vulkanCreateGpuBuffer(
             utils::strtmp("azgaar_props_mesh_vbo"),
-            vertCount * sizeof(PropsVertex),
+            static_cast<u64>(meshVertCapacity) * sizeof(PropsVertex),
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         meshIbo = vulkanCreateGpuBuffer(
             utils::strtmp("azgaar_props_mesh_ibos"),
-            idxCount * sizeof(u32),
+            static_cast<u64>(meshIdxCapacity) * sizeof(u32),
             VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         VulkanCommand* cmd = vulkanTransientBegin();
@@ -340,9 +461,78 @@ void vulkanAzgaarPropsSetMeshes(const void* verts, u32 vertCount,
             vulkanDestroyBuffer(&rbVbo, NULL);
         }
     } else {
-        meshVbo = VulkanBuffer{};
-        meshIbo = VulkanBuffer{};
+        meshVbo          = VulkanBuffer{};
+        meshIbo          = VulkanBuffer{};
+        meshVertCapacity = 0;
+        meshIdxCapacity  = 0;
     }
+    utils::threadUnlock(&uploadLock);
+}
+
+void vulkanAzgaarPropsAppendMeshes(const void* verts, u32 vertOffset, u32 vertCount,
+                                   const void* idx, u32 idxOffset, u32 idxCount) {
+    if (vertCount == 0 && idxCount == 0) return;
+    utils::threadLock(&uploadLock);
+    if (vertOffset != meshVertCount || idxOffset != meshIdxCount || !meshVbo.buf ||
+        !meshIbo.buf) {
+        utils::warn("azgaarProps: mesh append (%u,%u) does not match arena (%u,%u)",
+                    vertOffset,
+                    idxOffset,
+                    meshVertCount,
+                    meshIdxCount);
+        utils::threadUnlock(&uploadLock);
+        return;
+    }
+    const u32 needVerts = vertOffset + vertCount;
+    const u32 needIdx   = idxOffset + idxCount;
+    VulkanCommand* cmd  = vulkanTransientBegin();
+    if (needVerts > meshVertCapacity || needIdx > meshIdxCapacity) {
+        u32 newVertCap = meshVertCapacity ? meshVertCapacity : 64u;
+        while (newVertCap < needVerts) newVertCap *= 2u;
+        u32 newIdxCap = meshIdxCapacity ? meshIdxCapacity : 64u;
+        while (newIdxCap < needIdx) newIdxCap *= 2u;
+        VulkanBuffer newVbo = vulkanCreateGpuBuffer(
+            utils::strtmp("azgaar_props_mesh_vbo"),
+            static_cast<u64>(newVertCap) * sizeof(PropsVertex),
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        VulkanBuffer newIbo = vulkanCreateGpuBuffer(
+            utils::strtmp("azgaar_props_mesh_ibos"),
+            static_cast<u64>(newIdxCap) * sizeof(u32),
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        if (meshVertCount > 0) {
+            vulkanCopy(.cmd = cmd, .source.buf = &meshVbo, .target.buf = &newVbo,
+                       .size = static_cast<u32>(meshVertCount * sizeof(PropsVertex)));
+        }
+        if (meshIdxCount > 0) {
+            vulkanCopy(.cmd = cmd, .source.buf = &meshIbo, .target.buf = &newIbo,
+                       .size = static_cast<u32>(meshIdxCount * sizeof(u32)));
+        }
+        vulkanCopy(.cmd = cmd, .source.data = (void*)verts, .target.buf = &newVbo,
+                   .target.bufferOffset = static_cast<u32>(vertOffset * sizeof(PropsVertex)),
+                   .size = static_cast<u32>(vertCount * sizeof(PropsVertex)));
+        vulkanCopy(.cmd = cmd, .source.data = (void*)idx, .target.buf = &newIbo,
+                   .target.bufferOffset = static_cast<u32>(idxOffset * sizeof(u32)),
+                   .size = static_cast<u32>(idxCount * sizeof(u32)));
+        retiredMeshes.push_back({meshVbo, meshRetireFrame});
+        retiredMeshes.push_back({meshIbo, meshRetireFrame});
+        meshVbo          = newVbo;
+        meshIbo          = newIbo;
+        meshVertCapacity = newVertCap;
+        meshIdxCapacity  = newIdxCap;
+    } else {
+        vulkanCopy(.cmd = cmd, .source.data = (void*)verts, .target.buf = &meshVbo,
+                   .target.bufferOffset = static_cast<u32>(vertOffset * sizeof(PropsVertex)),
+                   .size = static_cast<u32>(vertCount * sizeof(PropsVertex)));
+        vulkanCopy(.cmd = cmd, .source.data = (void*)idx, .target.buf = &meshIbo,
+                   .target.bufferOffset = static_cast<u32>(idxOffset * sizeof(u32)),
+                   .size = static_cast<u32>(idxCount * sizeof(u32)));
+    }
+    vulkanTransientEndAsync(cmd);
+    pendingMeshUploads.push_back(cmd);
+    meshVertCount = needVerts;
+    meshIdxCount  = needIdx;
     utils::threadUnlock(&uploadLock);
 }
 
@@ -352,6 +542,7 @@ void vulkanAzgaarPropsSetVariants(const PropVariantRange* table, u32 count) {
     if (table && count > 0) {
         variants.assign(table, table + count);
     }
+    rebuildVariantLookup();
     utils::threadUnlock(&uploadLock);
 }
 
@@ -542,15 +733,23 @@ static void applyPendingTiles(void) {
         PendingTileUpload* p = &batch[i];
         if (p->cmd) {
             if (vkGetFenceStatus(vulkan.device, p->cmd->fence) != VK_SUCCESS) {
-                // GPU copy still in flight: keep the entry queued and retry on
-                // the next preUpdate (ownership moves to the re-queued copy).
+                // GPU copy still in flight: keep this entry AND every later
+                // entry queued in original FIFO order.  Re-queueing only this
+                // entry would let later uploads overtake it: the compacted
+                // per-instance cull upload of a tile follows its full scatter
+                // upload, and adopting the cull first lets the older full set
+                // overwrite it once its fence signals (visible as a huge
+                // instance/triangle spike after a tile re-scatter).
                 utils::threadLock(&uploadLock);
-                pendingTiles.push_back(*p);
-                p->cmd   = NULL;
-                p->ranges.clear();
-                p->ibo   = VulkanBuffer{};
+                for (u32 j = i; j < batch.size(); j++) {
+                    PendingTileUpload moved = std::move(batch[j]);
+                    batch[j].cmd   = NULL;
+                    batch[j].ibo   = VulkanBuffer{};
+                    batch[j].ranges.clear();
+                    pendingTiles.push_back(std::move(moved));
+                }
                 utils::threadUnlock(&uploadLock);
-                continue;
+                break;
             }
             vulkanTransientFinish(p->cmd);
             p->cmd = NULL;
@@ -652,6 +851,7 @@ static void drainGlobalQueue(std::vector<PendingGlobalUpload>* queue, PropGpuGlo
 // ── Frustum culling ───────────────────────────────────────────────────────
 
 static bool aabbOutsideFrustum(const vec3 min, const vec3 max, vec4* planes) {
+    if (!planes) return false;  // stale camera: keep the full set visible
     for (i32 i = 0; i < 6; i++) {
         vec4 p = {planes[i][0], planes[i][1], planes[i][2], planes[i][3]};
         vec3 positive = {
@@ -669,6 +869,7 @@ static bool aabbOutsideFrustum(const vec3 min, const vec3 max, vec4* planes) {
 // Per-range AABB test.  All-zero AABB means "unavailable" (initial uploads
 // before the first cull) -> treat as visible.
 static bool rangeOutsideFrustum(const PropTileRange* range, const vec4* planes) {
+    if (!planes) return false;
     float a0 = range->aabb[0], a1 = range->aabb[1], a2 = range->aabb[2];
     float a3 = range->aabb[3], a4 = range->aabb[4], a5 = range->aabb[5];
     if (a0 == 0.0f && a1 == 0.0f && a2 == 0.0f && a3 == 0.0f && a4 == 0.0f && a5 == 0.0f)
@@ -688,7 +889,10 @@ void VulkanAzgaarPropsPass::added() {
 void VulkanAzgaarPropsPass::preUpdate() {
     // Retire IBOs that are past their FRAMES_IN_FLIGHT lifetime (runs even on
     // skipped frames so the list stays bounded).
+    meshRetireFrame++;
     retireFlush();
+    retireMeshFlush();
+    finishPendingMeshUploads();
     if (vulkan.skipFrame) return;
     applyPendingTiles();
     drainGlobalQueue(&pendingGlobals, &gpuGlobal, "azgaar_props_inst_global");
@@ -700,12 +904,64 @@ void VulkanAzgaarPropsPass::preUpdate() {
 // stable once set (only replaced at world teardown), so it is read directly on
 // the render thread.
 static const PropVariantRange* findVariant(u32 species, u32 variant) {
+    if (species < kPropLookupSpecies && variant < kPropLookupVariants &&
+        variantLookup.size() == kPropLookupSpecies * kPropLookupVariants) {
+        const i32 row = variantLookup[species * kPropLookupVariants + variant];
+        return row >= 0 ? &variants[(u32)row] : nullptr;
+    }
     for (u32 i = 0; i < variants.size(); i++) {
         if (variants[i].species == species && variants[i].variant == variant) {
             return &variants[i];
         }
     }
     return nullptr;
+}
+
+// Shadow casters that cannot contribute a visible shadow: ground-level cards
+// (grass, reed, flowers) and knee-high understory shrubs.  Their shadow is
+// sub-texel in the cascade maps and they are drawn in large numbers.
+static bool shadowCasterSkipped(u32 species) {
+    switch (species) {
+        case 0:  // AZGAAR_PROP_GRASS_TUFT
+        case 9:  // AZGAAR_PROP_REED
+        case 10: // AZGAAR_PROP_SHRUB
+        case 12: // AZGAAR_PROP_FLOWER
+        case 29: // AZGAAR_PROP_SHRUB_FAR
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Cheapest mesh used to cast a shadow for a variant.  The near/far/far2 rows
+// of a tree are the same tree at different mesh-detail factors (same seed and
+// silhouette, coverage-compensated leaf cards), so shadow casting can use the
+// far2 mesh: at 4k cascade texels the individual leaf cards are sub-texel
+// anyway, while the triangle count drops from ~30k (near) to ~3k.
+static u32 shadowGeometrySpecies(u32 species) {
+    switch (species) {
+        case 1:  // AZGAAR_PROP_CONIFER
+        case 2:  // AZGAAR_PROP_CONIFER_FAR
+            return 27; // AZGAAR_PROP_CONIFER_FAR2
+        case 3:  // AZGAAR_PROP_DECIDUOUS
+        case 4:  // AZGAAR_PROP_DECIDUOUS_FAR
+            return 28; // AZGAAR_PROP_DECIDUOUS_FAR2
+        case 10: // AZGAAR_PROP_SHRUB (skipped anyway)
+        case 29: // AZGAAR_PROP_SHRUB_FAR (skipped anyway)
+            return 29;
+        default:
+            return species;
+    }
+}
+
+// Resolves the mesh row used for a shadow draw; falls back to the visible row
+// when the cheaper tier is unavailable.
+static const PropVariantRange* shadowGeometryVariant(const PropVariantRange* v) {
+    const u32 shadowSpecies = shadowGeometrySpecies(v->species);
+    if (shadowSpecies == v->species) return v;
+    const PropVariantRange* cheap = findVariant(shadowSpecies, v->variant);
+    if (cheap && cheap->indexCount > 0) return cheap;
+    return v;
 }
 
 // Draw one whole-map instance set (settlement buildings, landmarks).  For the
@@ -717,7 +973,8 @@ static const PropVariantRange* findVariant(u32 species, u32 variant) {
 // be VS-transformed into both cascades' maps.
 static void drawGlobalSet(VulkanCommand* cmd, PropGpuGlobal* g, const vec4* cullPlanes,
                           bool* loggedOnce, const char* label,
-                          VulkanPipe* pipe, bool forShadow, u32 cascadeIndex) {
+                          VulkanPipe* pipe, bool forShadow, u32 cascadeIndex,
+                          PropsDrawStats* stats) {
     utils::threadLock(&uploadLock);
     bool draw = g->inUse && g->instanceCount > 0;
     vec3 gmin = {g->aabbMin[0], g->aabbMin[1], g->aabbMin[2]};
@@ -755,6 +1012,7 @@ static void drawGlobalSet(VulkanCommand* cmd, PropGpuGlobal* g, const vec4* cull
         }
         const PropVariantRange* v = findVariant(range->species, range->variant);
         if (!v || v->indexCount == 0) continue;
+        if (stats) stats->ranges++;
 
         if (v != lastVariant) {
             if (!forShadow) {
@@ -763,6 +1021,7 @@ static void drawGlobalSet(VulkanCommand* cmd, PropGpuGlobal* g, const vec4* cull
                     .boundsMax  = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
                     .swayFactor = v->swayFactor,
                     .lodRole    = (float)v->lodRole,
+                    .playerPush = v->playerPush,
                 };
                 vulkanPush(cmd, pipe, sizeof(pc), &pc);
             } else {
@@ -772,6 +1031,7 @@ static void drawGlobalSet(VulkanCommand* cmd, PropGpuGlobal* g, const vec4* cull
                     .swayFactor   = v->swayFactor,
                     .lodRole      = (float)v->lodRole,
                     .cascadeIndex = cascadeIndex,
+                    .playerPush   = v->playerPush,
                 };
                 vulkanPush(cmd, pipe, sizeof(spc), &spc);
             }
@@ -783,6 +1043,15 @@ static void drawGlobalSet(VulkanCommand* cmd, PropGpuGlobal* g, const vec4* cull
         renderer.drawCalls++;
         renderer.instanceCount += range->count;
         renderer.triangleCount += (v->indexCount / 3u) * range->count;
+        if (stats) {
+            stats->drawn++;
+            stats->instances += range->count;
+            stats->triangles += (u64)(v->indexCount / 3u) * range->count;
+            if (range->species < 32) {
+                stats->spInst[range->species] += range->count;
+                stats->spTri[range->species] += (u64)(v->indexCount / 3u) * range->count;
+            }
+        }
     }
 }
 
@@ -812,7 +1081,7 @@ void VulkanAzgaarPropsPass::update() {
     VulkanImage* depthImage     = vulkanFrameResourcesGetDepth();
     if (!sceneColor || !normals || !material || !albedo || !depthImage) return;
 
-    const vec4* planes = (const vec4*)cam->cameraUbo.frustumPlanes;
+    const vec4* planes = cameraIsCurrent() ? (const vec4*)cam->cameraUbo.frustumPlanes : nullptr;
 
     VulkanCommand* cmd = vulkan.currentCmd;
     if (!cmd) return;
@@ -839,6 +1108,8 @@ void VulkanAzgaarPropsPass::update() {
     // constants depend only on the variant, so consecutive ranges of the same
     // variant skip the re-push.
     const PropVariantRange* lastVariant = nullptr;
+    PropsDrawStats frameStats = {};
+    frameStats.tileTotal = tileCount;
 
     // Snapshot the tile table (the render thread owns it here; applyPending ran
     // in preUpdate, so no concurrent mutation).  We read it directly.
@@ -851,11 +1122,13 @@ void VulkanAzgaarPropsPass::update() {
         vec3 bmin = {e->tileX * 2048.0f - half, tileYMin, e->tileZ * 2048.0f - half};
         vec3 bmax = {bmin[0] + 2048.0f + 2.0f * half, tileYMax, bmin[2] + 2048.0f + 2.0f * half};
         if (aabbOutsideFrustum(bmin, bmax, (vec4*)planes)) continue;
+        frameStats.tiles++;
 
         vulkanBindVertex(cmd, &meshVbo, 0, &e->ibo, 0, NULL, 0);
 
         for (u32 r = 0u; r < e->rangeCount; r++) {
             PropTileRange* range = &e->ranges[r];
+            frameStats.ranges++;
             if (range->count == 0) continue;
             if (rangeOutsideFrustum(range, planes)) continue;
             const PropVariantRange* v = findVariant(range->species, range->variant);
@@ -867,6 +1140,7 @@ void VulkanAzgaarPropsPass::update() {
                     .boundsMax  = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
                     .swayFactor = v->swayFactor,
                     .lodRole    = (float)v->lodRole,
+                    .playerPush = v->playerPush,
                 };
                 vulkanPush(cmd, &pipe, sizeof(pc), &pc);
                 lastVariant = v;
@@ -877,6 +1151,13 @@ void VulkanAzgaarPropsPass::update() {
             renderer.drawCalls++;
             renderer.instanceCount += range->count;
             renderer.triangleCount += (v->indexCount / 3u) * range->count;
+            frameStats.drawn++;
+            frameStats.instances += range->count;
+            frameStats.triangles += (u64)(v->indexCount / 3u) * range->count;
+            if (range->species < 32) {
+                frameStats.spInst[range->species] += range->count;
+                frameStats.spTri[range->species] += (u64)(v->indexCount / 3u) * range->count;
+            }
         }
     }
 
@@ -885,10 +1166,11 @@ void VulkanAzgaarPropsPass::update() {
     static bool globalLogged = false;
     static bool landmarksLogged = false;
     drawGlobalSet(cmd, &gpuGlobal, planes, &globalLogged, "global settlement buildings",
-                  &pipe, false, 0);
+                  &pipe, false, 0, &frameStats);
     drawGlobalSet(cmd, &gpuLandmarks, planes, &landmarksLogged, "landmarks",
-                  &pipe, false, 0);
+                  &pipe, false, 0, &frameStats);
 
+    propsStatsLogSlot(0, "colour", frameStats);
     vulkanEndRender(cmd);
 }
 
@@ -915,12 +1197,14 @@ void vulkanAzgaarPropsDrawShadow(VulkanCommand* cmd, u32 cascadeIndex, const vec
     Camera* cam       = camEntity ? getComponent(camEntity->scene, Camera, camEntity->id) : NULL;
     if (!cam) return;
 
-    const vec4* planes = (const vec4*)cam->cameraUbo.frustumPlanes;
+    const vec4* planes = cameraIsCurrent() ? (const vec4*)cam->cameraUbo.frustumPlanes : nullptr;
 
     vulkanBindPipe(cmd, &shadowPipe);
     vulkanBindVertex(cmd, &meshVbo, 0, NULL, 0, NULL, 0);
     vulkanBindIndex(cmd, &meshIbo, 0, VK_INDEX_TYPE_UINT32);
     const PropVariantRange* lastVariant = nullptr;
+    PropsDrawStats frameStats = {};
+    frameStats.tileTotal = tileCount;
 
     for (u32 t = 0u; t < tileCount; t++) {
         PropGpuTile* e = &gpuTiles[t];
@@ -934,11 +1218,13 @@ void vulkanAzgaarPropsDrawShadow(VulkanCommand* cmd, u32 cascadeIndex, const vec
         // cascade's map when the tile AABB is outside the cascade's light
         // frustum (same reasoning as the global sets below).
         if (aabbOutsideFrustum(bmin, bmax, (vec4*)cascadePlanes)) continue;
+        frameStats.tiles++;
 
         vulkanBindVertex(cmd, &meshVbo, 0, &e->ibo, 0, NULL, 0);
 
         for (u32 r = 0u; r < e->rangeCount; r++) {
             PropTileRange* range = &e->ranges[r];
+            frameStats.ranges++;
             if (range->count == 0) continue;
             // Per-range cull against the cascade's light frustum.  An
             // all-zero AABB marks "unavailable" (initial uploads before the
@@ -952,33 +1238,42 @@ void vulkanAzgaarPropsDrawShadow(VulkanCommand* cmd, u32 cascadeIndex, const vec
             }
             const PropVariantRange* v = findVariant(range->species, range->variant);
             if (!v || v->indexCount == 0) continue;
+            if (shadowCasterSkipped(v->species)) continue;
+            const PropVariantRange* gv = shadowGeometryVariant(v);
 
             if (v != lastVariant) {
+                // Visibility (lodRole) comes from the visible tier, mesh bounds
+                // and sway come from the geometry actually drawn.
                 PropShadowPushConstants pc = {
-                    .boundsMin    = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
-                    .boundsMax    = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
-                    .swayFactor   = v->swayFactor,
+                    .boundsMin    = {gv->boundsMin[0], gv->boundsMin[1], gv->boundsMin[2], 0.0f},
+                    .boundsMax    = {gv->boundsMax[0], gv->boundsMax[1], gv->boundsMax[2], 0.0f},
+                    .swayFactor   = gv->swayFactor,
                     .lodRole      = (float)v->lodRole,
                     .cascadeIndex = cascadeIndex,
+                    .playerPush   = gv->playerPush,
                 };
                 vulkanPush(cmd, &shadowPipe, sizeof(pc), &pc);
                 lastVariant = v;
             }
 
-            vkCmdDrawIndexed(cmd->cmd, v->indexCount, (u32)range->count, v->indexOffset, 0,
+            vkCmdDrawIndexed(cmd->cmd, gv->indexCount, (u32)range->count, gv->indexOffset, 0,
                              range->start);
             renderer.drawCalls++;
             renderer.instanceCount += range->count;
-            renderer.triangleCount += (v->indexCount / 3u) * range->count;
+            renderer.triangleCount += (gv->indexCount / 3u) * range->count;
+            frameStats.drawn++;
+            frameStats.instances += range->count;
+            frameStats.triangles += (u64)(gv->indexCount / 3u) * range->count;
         }
     }
 
     static bool shadowGlobalLogged = false;
     static bool shadowLandmarksLogged = false;
     drawGlobalSet(cmd, &gpuGlobal, cascadePlanes, &shadowGlobalLogged,
-                  "shadow: global settlement buildings", &shadowPipe, true, cascadeIndex);
+                  "shadow: global settlement buildings", &shadowPipe, true, cascadeIndex, &frameStats);
     drawGlobalSet(cmd, &gpuLandmarks, cascadePlanes, &shadowLandmarksLogged, "shadow: landmarks",
-                  &shadowPipe, true, cascadeIndex);
+                  &shadowPipe, true, cascadeIndex, &frameStats);
+    propsStatsLogSlot(1, "shadow", frameStats);
 }
 
 // ── Depth/velocity pre-pass hook (called by VulkanDepthPass) ─────────────
@@ -1019,12 +1314,14 @@ void vulkanAzgaarPropsDrawPrepass(void) {
                    -((i32)velocityImage->extent.height));
     vulkanScissor(cmd, 0, 0, velocityImage->extent.width, velocityImage->extent.height);
 
-    const vec4* planes = (const vec4*)cam->cameraUbo.frustumPlanes;
+    const vec4* planes = cameraIsCurrent() ? (const vec4*)cam->cameraUbo.frustumPlanes : nullptr;
 
     vulkanBindPipe(cmd, &prepassPipe);
     vulkanBindVertex(cmd, &meshVbo, 0, NULL, 0, NULL, 0);
     vulkanBindIndex(cmd, &meshIbo, 0, VK_INDEX_TYPE_UINT32);
     const PropVariantRange* lastVariant = nullptr;
+    PropsDrawStats frameStats = {};
+    frameStats.tileTotal = tileCount;
 
     for (u32 t = 0u; t < tileCount; t++) {
         PropGpuTile* e = &gpuTiles[t];
@@ -1034,15 +1331,25 @@ void vulkanAzgaarPropsDrawPrepass(void) {
         vec3 bmin = {e->tileX * 2048.0f - half, tileYMin, e->tileZ * 2048.0f - half};
         vec3 bmax = {bmin[0] + 2048.0f + 2.0f * half, tileYMax, bmin[2] + 2048.0f + 2.0f * half};
         if (aabbOutsideFrustum(bmin, bmax, (vec4*)planes)) continue;
+        frameStats.tiles++;
 
         vulkanBindVertex(cmd, &meshVbo, 0, &e->ibo, 0, NULL, 0);
 
         for (u32 r = 0u; r < e->rangeCount; r++) {
             PropTileRange* range = &e->ranges[r];
+            frameStats.ranges++;
             if (range->count == 0) continue;
             if (rangeOutsideFrustum(range, planes)) continue;
             const PropVariantRange* v = findVariant(range->species, range->variant);
             if (!v || v->indexCount == 0) continue;
+            // Far2 tiers only exist beyond PROPS_LOD_FAR2_SWITCH (250 m).  At
+            // that distance a tree is a handful of pixels: its motion vector is
+            // dominated by camera parallax (the background terrain already
+            // writes that), wind sway is sub-pixel, and screen-space AO /
+            // contact-shadow / SSR see it as sub-pixel geometry.  Skipping them
+            // here removes half of the pre-pass triangles (the far2 tier is the
+            // most numerous instance set) with no visible difference.
+            if (v->species == 27u || v->species == 28u) continue;
 
             if (v != lastVariant) {
                 PropPushConstants pc = {
@@ -1050,6 +1357,7 @@ void vulkanAzgaarPropsDrawPrepass(void) {
                     .boundsMax  = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
                     .swayFactor = v->swayFactor,
                     .lodRole    = (float)v->lodRole,
+                    .playerPush = v->playerPush,
                 };
                 vulkanPush(cmd, &prepassPipe, sizeof(pc), &pc);
                 lastVariant = v;
@@ -1060,24 +1368,38 @@ void vulkanAzgaarPropsDrawPrepass(void) {
             renderer.drawCalls++;
             renderer.instanceCount += range->count;
             renderer.triangleCount += (v->indexCount / 3u) * range->count;
+            frameStats.drawn++;
+            frameStats.instances += range->count;
+            frameStats.triangles += (u64)(v->indexCount / 3u) * range->count;
         }
     }
 
     static bool prepassGlobalLogged = false;
     static bool prepassLandmarksLogged = false;
     drawGlobalSet(cmd, &gpuGlobal, planes, &prepassGlobalLogged, "prepass global",
-                  &prepassPipe, false, 0);
+                  &prepassPipe, false, 0, &frameStats);
     drawGlobalSet(cmd, &gpuLandmarks, planes, &prepassLandmarksLogged, "prepass landmarks",
-                  &prepassPipe, false, 0);
+                  &prepassPipe, false, 0, &frameStats);
+    propsStatsLogSlot(2, "prepass", frameStats);
 }
 
 void VulkanAzgaarPropsPass::removed() {
     vulkanAzgaarPropsClearAll();
     utils::threadLock(&uploadLock);
+    finishPendingMeshUploads();
+    pendingMeshUploads.clear();
+    while (!retiredMeshes.empty()) {
+        vulkanDestroyBuffer(&retiredMeshes[0].buf, VK_NULL_HANDLE);
+        retiredMeshes.erase(retiredMeshes.begin() + 0);
+    }
     if (meshVbo.buf) vulkanDestroyBuffer(&meshVbo, VK_NULL_HANDLE);
     if (meshIbo.buf) vulkanDestroyBuffer(&meshIbo, VK_NULL_HANDLE);
     meshVbo = VulkanBuffer{};
     meshIbo = VulkanBuffer{};
+    meshVertCount    = 0;
+    meshIdxCount     = 0;
+    meshVertCapacity = 0;
+    meshIdxCapacity  = 0;
     for (u32 i = 0; i < gpuTiles.size(); i++) {
         if (gpuTiles[i].inUse) gpuTileDestroy(&gpuTiles[i]);
     }
@@ -1106,6 +1428,7 @@ void VulkanAzgaarPropsPass::removed() {
         retiredIbos.erase(retiredIbos.begin() + 0);
     }
     variants.clear();
+    rebuildVariantLookup();
     utils::threadUnlock(&uploadLock);
     // Reap the garbage registered above (finished transient commands, their
     // staging buffers, retired IBOs): the engine's teardown cleanup may not

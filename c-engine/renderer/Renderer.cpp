@@ -42,6 +42,14 @@ static RendererAASettings aaSettings     = {
     .taaDepth    = 0.06f,
 };
 static float renderScale       = 1.0f;
+static bool nightMode          = false;
+
+/* Night tuning: moon radiance and ambient IBL scale. */
+static const vec3  NIGHT_MOON_COLOR     = {0.42f, 0.55f, 1.0f};
+static const float NIGHT_MOON_INTENSITY = 0.28f;
+static const float NIGHT_IBL_SCALE      = 0.035f;
+static const vec3  DAY_FOG_COLOR        = {0.45f, 0.53f, 0.65f};
+static const vec3  NIGHT_FOG_COLOR      = {0.030f, 0.045f, 0.090f};
 
 RenderSystem renderSystem;
 
@@ -143,6 +151,15 @@ void RenderSystem::added() {
         }
         vulkanResourceSetFogData(fog);
     }
+
+    /* Night mode: moon lighting, night sky with stars and dark ambient IBL.
+     * ENGINE_NIGHT overrides the stored setting so a verification run can
+     * compare day and night without editing settings.json. */
+    bool night = utils::settingsGetBool("nightMode");
+    if (const char* nightEnv = getenv("ENGINE_NIGHT")) {
+        night = atoi(nightEnv) != 0;
+    }
+    rendererSetNightMode(night);
 
     utils::debug("renderer: renderer bridge initialized");
     utils::signalEmit("rendererInitialized", nullptr);
@@ -320,6 +337,10 @@ void rendererSceneDestroy(Scene* scene) {
     vulkanSceneDestroy(scene);
 }
 
+void rendererSetSilhouetteEntity(Scene* scene, u32 entityId) {
+    vulkanSceneSetSilhouetteEntity(scene, entityId);
+}
+
 RendererSunLight rendererGetSun(void) {
     /* IBL-extracted sun when an environment map is loaded — direction points
      * TOWARD the sun; color is radiance. LightSystem clamps its norm to 5.0
@@ -330,10 +351,33 @@ RendererSunLight rendererGetSun(void) {
         .color         = {2.6f, 2.4f, 2.08f},
         .angularRadius = 0.0087f,  // ~0.5° solar disc
     };
-    if (vulkanIblGetEnvironmentImage()) {
-        return vulkanIblGetExtractedSun();
+    RendererSunLight sun =
+        vulkanIblGetEnvironmentImage() ? vulkanIblGetExtractedSun() : fallbackSun;
+    if (nightMode) {
+        /* Moon: same direction as the sun, dim cool-blue radiance. */
+        vec3 moonColor = {NIGHT_MOON_COLOR[0], NIGHT_MOON_COLOR[1], NIGHT_MOON_COLOR[2]};
+        glm_vec3_scale(moonColor, NIGHT_MOON_INTENSITY, sun.color);
     }
-    return fallbackSun;
+    return sun;
+}
+
+void rendererSetNightMode(bool enabled) {
+    nightMode = enabled;
+    vulkanIblSetNightScale(enabled ? NIGHT_IBL_SCALE : 1.0f);
+
+    VulkanFogData fog = vulkanResourceGetFogData();
+    const float* fogColor = enabled ? NIGHT_FOG_COLOR : DAY_FOG_COLOR;
+    fog.fogColor[0] = fogColor[0];
+    fog.fogColor[1] = fogColor[1];
+    fog.fogColor[2] = fogColor[2];
+    vulkanResourceSetFogData(fog);
+
+    /* Refresh the sun UBO (LightSystem::applySun subscribes to iblChanged). */
+    utils::signalEmit("iblChanged", nullptr);
+}
+
+bool rendererIsNightMode(void) {
+    return nightMode;
 }
 
 #define TAA_JITTER_PHASES 16

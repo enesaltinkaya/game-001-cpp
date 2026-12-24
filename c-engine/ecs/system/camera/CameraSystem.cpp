@@ -290,4 +290,33 @@ void perspective(u32 cameraEntity) {
 Entity* cameraGetEntity(void) {
     return cameraEntityObj;
 }
+
+bool cameraIsCurrent(void) {
+    Entity* entity = cameraGetEntity();
+    if (!entity) return false;
+    Camera* camera = getComponent(entity->scene, Camera, entity->id);
+    Transform* transform = getComponent(entity->scene, Transform, entity->id);
+    if (!camera || !transform) return false;
+    // The dolly test intentionally offsets the UBO from the transform.
+    if (getenv("ENGINE_TAA_GHOST_DOLLY")) return true;
+    vec3 direction;
+    transformGetDirection(entity->scene, entity->id, direction);
+    float posError = 0.0f, dirError = 0.0f;
+    for (u32 c = 0; c < 3; c++) {
+        const float pd = transform->pos[c] - camera->cameraUbo.renderLocation[c];
+        const float dd = direction[c] - camera->cameraUbo.renderDirection[c];
+        posError += pd * pd;
+        dirError += dd * dd;
+    }
+    // The UBO is rebuilt in CameraSystem::postUpdate, after game systems have
+    // run, so it can be one frame behind the transform during normal mouse-look
+    // or orbit motion.  Only reject it when it disagrees grossly with the
+    // current view (uninitialized UBO at load, teleport): the props cull sweep
+    // margins (PROPS_CULL_MOVE 8 m, PROPS_CULL_ROT 5 deg) cover ordinary
+    // frame-to-frame motion, and rejecting it there would force a full re-cull
+    // every frame while turning.  Direction chord^2 of 20 deg is ~0.117.
+    const float posLimit = 8.0f * 8.0f;
+    const float dirLimit = 0.12f;
+    return posError < posLimit && dirError < dirLimit;
+}
 }  // namespace engine

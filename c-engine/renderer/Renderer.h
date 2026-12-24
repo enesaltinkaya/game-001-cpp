@@ -149,6 +149,12 @@ void rendererDestroyMaterial(Material* material);
 void rendererSceneCreate(Scene* scene);
 void rendererSceneDestroy(Scene* scene);
 
+/* WoW-style occlusion silhouette.  Marks an entity subtree (the player root;
+ * its mesh descendants are collected) as always visible: when geometry lies
+ * between the camera and the marked meshes, their hidden fragments are drawn
+ * black over the occluder instead of disappearing. */
+void rendererSetSilhouetteEntity(struct Scene* scene, u32 entityId);
+
 /////////////////////
 /// frame state
 void rendererSetCamera(const Camera* camera);
@@ -159,6 +165,12 @@ void rendererSetVisibleScenes(Scene** visibleScenes, u32 sceneCount);
  * IBL was removed — this is the single source of the sun for lighting,
  * shadowing and the debug GUI. */
 RendererSunLight rendererGetSun(void);
+
+/* Night mode: dim cool moon instead of the sun, night sky with stars and a
+ * dark ambient IBL.  The sky shaders read the night factor from
+ * directionalLight.skyParams.x (uploaded by LightSystem). */
+void rendererSetNightMode(bool enabled);
+bool rendererIsNightMode(void);
 
 /* Persistent scene-state upload APIs. These patch renderer-owned scene data
  * and are intentionally separate from frame-level state above. */

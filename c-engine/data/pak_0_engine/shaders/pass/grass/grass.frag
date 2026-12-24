@@ -217,7 +217,12 @@ void main() {
     vec3  kD        = (1.0 - kS) * (1.0 - metallic);
     vec3  Lo        = (kD * baseColor / PI * NdotL + specular * NdotLSpec) * lightColor * shadow;
 
-    vec3 ambientDiffuse  = vec3(0.03) * baseColor;
+    // Night factor (0 = day, 1 = night): the fixed fill terms must not keep
+    // the grass glowing in the dark.
+    float night = clamp(sceneBuffer.directionalLight.skyParams.x, 0.0, 1.0);
+    float fillScale = mix(1.0, 0.1, night);
+
+    vec3 ambientDiffuse  = vec3(0.03) * baseColor * fillScale;
     vec3 ambientSpecular = vec3(0.0);
     if (sceneBuffer.ibl.enabled != 0u) {
         vec3  F_ibl            = fresnelSchlickRoughness(NdotV, F0, roughnessAA);
@@ -252,7 +257,7 @@ void main() {
     // Per-blade AO only: screen-space AO is applied to the whole scene later
     // (composite pass), so multiplying it in here would double-count.
     float ao         = 0.55 + 0.45 * smoothstep(0.0, 0.65, bladeT);
-    vec3  shadowFill = vec3(1.0 - SHADOW_DARKNESS) * (1.0 - shadowCascade) * 0.03;
+    vec3  shadowFill = vec3(1.0 - SHADOW_DARKNESS) * (1.0 - shadowCascade) * 0.03 * fillScale;
 
     vec3 color =
         (ambientDiffuse + ambientSpecular) * ao * shadowDarkFactor + shadowFill + Lo;

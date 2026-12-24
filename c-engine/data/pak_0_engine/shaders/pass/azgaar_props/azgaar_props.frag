@@ -83,12 +83,57 @@ void main() {
         cutUV += dFdx(inUV) * jitterPx.x + dFdy(inUV) * jitterPx.y;
     }
 
-    // Flower alpha test (species 12): keep only a small central disc of the
-    // unit-UV quad so it reads as a sparse flower dot rather than a card.
-    if (inSpecies == 12u) {
+    // Procedural flower alpha test (species 12): keep only a small central
+    // disc of the unit-UV quad. Textured GLB flowers already carry their own
+    // atlas cutouts, so they must use the texture alpha path below instead.
+    if (inSpecies == 12u && inTexId == 0xFFFFFFFFu) {
         float d = length(cutUV - 0.5);
         if (d > 0.30) discard;
     }
+
+    // Base colour / alpha test BEFORE any lighting: a discarded leaf-card
+    // fragment must not pay for the cascade-shadow / contact-shadow samples
+    // (and every textured leaf card is ~50% transparent pixels).
+    // Base colour: per-instance tint, multiplied by the per-vertex base-color
+    // texture when one is assigned (authored .glb species).  The texture lives
+    // in the global set 0 `textures` array (globalset.shader), indexed by the
+    // per-vertex texId.  Procedural species carry NO_PROPS_TEX (0xFFFFFFFF)
+    // and keep the plain tint.
+    // Per-part tint mask: a white vertex color marks a part as tintable
+    // (leaves / canopy) and receives the per-instance biome tint; a
+    // non-white vertex color (trunk) is NOT tinted.  For textured parts the
+    // trunk keeps its own base-color texture (brown bark) as-is; for
+    // untextured (procedural) parts the vertex color is the actual part
+    // colour.
+    float tintable = step(0.99, min(inVertColor.r, min(inVertColor.g, inVertColor.b)));
+    vec3 albedo;
+    if (inTexId != 0xFFFFFFFFu) {
+        /* Sample with the jitter-compensated UV so the colour and the
+         * alpha discard below agree on the world point. */
+        vec4 tex = texture(sampler2D(textures[nonuniformEXT(inTexId)],
+                                    samplers[SAMPLER_LINEAR]), cutUV);
+        // Tint only the tintable (white) parts; non-tintable parts (trunk)
+        // keep their own base-color texture (brown bark) unchanged.
+        vec3 tint = mix(vec3(1.0), inColor, tintable);
+        albedo = tint * tex.rgb;
+        // Alpha-masked textures (leaf / flower) discard transparent pixels.
+        // HARD test (frameIndex 0) + the UV jitter compensation above:
+        // the cutout boundary is pinned to the world point, so in a static
+        // scene it is frozen and TAA accumulates fully (a per-frame
+        // stochastic dither would instead make every boundary pixel flip
+        // between leaf and background, which the TAA's color rejection
+        // reads as a disocclusion and resets — full-canopy shimmer).
+        // Under motion the velocity buffer (which captures the wind sway)
+        // reprojects the edge to where it actually was, so the TAA only
+        // reacts at the genuinely moving edge.
+        if (stochasticAlphaDiscard(tex.a, 0.5, gl_FragCoord.xy, 0u))
+            discard;
+    } else {
+        // Procedural (no texture): tintable parts get the biome tint,
+        // non-tintable parts keep their baked vertex color.
+        albedo = mix(inVertColor, inColor, tintable);
+    }
+
 
     vec3 N = normalize(inNormal);
     // The props pipe renders double-sided (noCull), so back faces must store
@@ -134,7 +179,8 @@ void main() {
     // solid props (rock, hut, tower, dock, ...) must keep the scene's lighting
     // exactly.  Dead tree (8) is bare bark, so it is excluded too.
     // Tuned against the reference screenshot; see plans/eztree-port.md §9.
-    bool   isCanopy       = (inSpecies >= 1u && inSpecies <= 6u) || inSpecies == 10u;
+    bool   isCanopy       = (inSpecies >= 1u && inSpecies <= 6u) || inSpecies == 10u ||
+                            inSpecies == 29u;  // shrub far LOD
     const float kCanopySunGain   = 2.1;  // restores the sun the norm-division costs
     const vec3  kCanopySunTint   = vec3(1.0, 0.90, 0.70);  // the reference's warm sun
     const float kCanopyShadowLift = 0.6;  // stop the crown self-shadowing to black
@@ -156,46 +202,6 @@ void main() {
     // occluded.  Lifting the sun shadow keeps the dappled pattern (it is a
     // relative variation) without crushing the crown to black.
     if (isCanopy) shadow = mix(shadow, vec3(1.0), kCanopyShadowLift);
-
-    // Base colour: per-instance tint, multiplied by the per-vertex base-color
-    // texture when one is assigned (authored .glb species).  The texture lives
-    // in the global set 0 `textures` array (globalset.shader), indexed by the
-    // per-vertex texId.  Procedural species carry NO_PROPS_TEX (0xFFFFFFFF)
-    // and keep the plain tint.
-    // Per-part tint mask: a white vertex color marks a part as tintable
-    // (leaves / canopy) and receives the per-instance biome tint; a
-    // non-white vertex color (trunk) is NOT tinted.  For textured parts the
-    // trunk keeps its own base-color texture (brown bark) as-is; for
-    // untextured (procedural) parts the vertex color is the actual part
-    // colour.
-    float tintable = step(0.99, min(inVertColor.r, min(inVertColor.g, inVertColor.b)));
-    vec3 albedo;
-    if (inTexId != 0xFFFFFFFFu) {
-        /* Sample with the jitter-compensated UV so the colour and the
-         * alpha discard below agree on the world point. */
-        vec4 tex = texture(sampler2D(textures[nonuniformEXT(inTexId)],
-                                    samplers[SAMPLER_LINEAR]), cutUV);
-        // Tint only the tintable (white) parts; non-tintable parts (trunk)
-        // keep their own base-color texture (brown bark) unchanged.
-        vec3 tint = mix(vec3(1.0), inColor, tintable);
-        albedo = tint * tex.rgb;
-        // Alpha-masked textures (leaf / flower) discard transparent pixels.
-        // HARD test (frameIndex 0) + the UV jitter compensation above:
-        // the cutout boundary is pinned to the world point, so in a static
-        // scene it is frozen and TAA accumulates fully (a per-frame
-        // stochastic dither would instead make every boundary pixel flip
-        // between leaf and background, which the TAA's color rejection
-        // reads as a disocclusion and resets — full-canopy shimmer).
-        // Under motion the velocity buffer (which captures the wind sway)
-        // reprojects the edge to where it actually was, so the TAA only
-        // reacts at the genuinely moving edge.
-        if (stochasticAlphaDiscard(tex.a, 0.5, gl_FragCoord.xy, 0u))
-            discard;
-    } else {
-        // Procedural (no texture): tintable parts get the biome tint,
-        // non-tintable parts keep their baked vertex color.
-        albedo = mix(inVertColor, inColor, tintable);
-    }
 
     // Ambient / IBL — keep this matched with scene.frag.  Ambient comes
     // exclusively from the IBL resource (irradiance / SH / equirect

@@ -33,6 +33,7 @@
 #include "renderer/vulkan/pass/volumetric/VulkanVolumetricPass.h"
 #include "timer/Timer.h"
 #include "renderer/vulkan/pass/composite/VulkanCompositePass.h"
+#include "renderer/vulkan/pass/silhouette/VulkanSilhouettePass.h"
 #include "renderer/vulkan/pass/light_culling/VulkanLightCullingPass.h"
 #include "renderer/vulkan/pass/skybox/VulkanSkyboxPass.h"
 #include "renderer/vulkan/pass/azgaar_water/VulkanAzgaarWaterPass.h"
@@ -328,6 +329,9 @@ void vulkanInit(void) {
     addPass(&vulkanVolumetricPass);
     addPass(&vulkanDecalPass);
     addPass(&vulkanCompositePass);
+    // Occluded silhouette targets (the player) are stamped black onto the
+    // composite color before TAA/upscaling so the outline gets antialiased.
+    addPass(&vulkanSilhouettePass);
     addPass(&vulkanTaaPass);
     addPass(&vulkanDofPass);
     addPass(&vulkanFsrPass);

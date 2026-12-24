@@ -76,6 +76,8 @@ static void applySun(void* _) {
     glm_vec4_copy(colorVec, sunUbo.color);
     vec4 ambientVec = {0.0f, 0.0f, 0.0f, 0.0f};
     glm_vec4_copy(ambientVec, sunUbo.ambient);
+    vec4 skyParamsVec = {rendererIsNightMode() ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+    glm_vec4_copy(skyParamsVec, sunUbo.skyParams);
     rendererUploadSun(&sunUbo);
 }
 

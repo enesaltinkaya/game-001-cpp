@@ -5,6 +5,7 @@
 #include "azgaar/AzgaarWater.h"
 #include "azgaar/AzgaarWeather.h"
 #include "ecs/system/heightmap/HeightmapTerrain.h"
+#include "renderer/Renderer.h"
 #include "renderer/gui/rmlui/GuiManagerRmlUi.h"
 #include "renderer/vulkan/pass/debug_physics/VulkanDebugPhysicsPass.h"
 #include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
@@ -107,8 +108,6 @@ static char engineTpose(void) {
 
 namespace game {
     static void playerMovementTopDownOnly(void);
-    static void playerLightCreate(engine::Entity* playerEntity);
-    static void playerLightUpdate(void);
 
     PlayerSystem playerSystem;
 
@@ -218,9 +217,6 @@ namespace game {
     static float kickLightFade;                       // >0 while fading out (counts down to 0)
     static const float kickLightFadeDuration = 2.0f;  // seconds
     static const float kickLightIntensity    = 15.0f;
-    static engine::Entity* playerLightEntity;        // soft point light following the player
-    static const float playerLightHeight    = 3.0f;  // meters above the player origin
-    static const float playerLightIntensity = 50.0f;
     static bool isTposing;  // playing eve_t emote
 
     // ── Camera mode (ISO default, C to toggle) ─────────────────────────────────
@@ -438,6 +434,10 @@ namespace game {
                 playerEntityId = entityId;
                 playerReady    = true;
 
+                // WoW-style silhouette: keep the player visible as a black
+                // outline when geometry sits between the camera and her.
+                engine::rendererSetSilhouetteEntity(scene, entityId);
+
                 combatSetPlayerEntity(scene, entityId);
 
                 // Create CharacterStats for the player (used by HUD + combat)
@@ -482,8 +482,6 @@ namespace game {
                     player->moveYaw   = topDownCameraGetYaw();
                     player->facingYaw = player->moveYaw;
                 }
-
-                // playerLightCreate(playerEntity);
             }
         }
     }
@@ -525,8 +523,7 @@ namespace game {
             engine::rendererSceneDestroy(playerScene);
             engine::sceneDestroy(playerScene);
         }
-        playerLightEntity = nullptr;
-        playerScene       = nullptr;
+        playerScene = nullptr;
         playerReady       = false;
 
         // Grass follows the player; with no player there is nothing to follow.
@@ -807,52 +804,6 @@ namespace game {
             light->intensity = kickLightIntensity * t * t;             // quadratic ease-out
             engine::lightMarkDirty(kickLightEntity->scene, kickLightEntity->id);
         }
-    }
-
-    // ── Player follow light ───────────────────────────────────────────────────
-    [[maybe_unused]]
-    static void playerLightCreate(engine::Entity* playerEntity) {
-        if (!playerEntity || playerLightEntity) return;
-
-        engine::Transform* playerTransform =
-            getComponent(playerEntity->scene, engine::Transform, playerEntity->id);
-        if (!playerTransform) return;
-
-        playerLightEntity = engine::createEntity(playerEntity->scene, "player_light");
-
-        engine::Transform* transform =
-            createComponent(playerEntity->scene, engine::Transform, playerLightEntity->id);
-        glm_quat_identity(transform->rot);
-        glm_vec3_copy(playerTransform->pos, transform->pos);
-        transform->pos[0] += 1.0f;
-        transform->pos[1] += playerLightHeight;
-        transform->pos[3] = 1.0f;
-
-        engine::Light* light =
-            createComponent(playerEntity->scene, engine::Light, playerLightEntity->id);
-        light->lightType    = engine::LIGHT_POINT;
-        light->color[0]     = 1.0f;
-        light->color[1]     = 0.86f;
-        light->color[2]     = 0.65f;
-        light->intensity    = playerLightIntensity;
-        light->range        = 6.0f;
-        light->castsShadows = false;
-        engine::lightMarkDirty(playerEntity->scene, playerLightEntity->id);
-    }
-
-    static void playerLightUpdate(void) {
-        if (!playerLightEntity || !playerReady || !playerScene) return;
-
-        engine::Transform* playerTransform =
-            getComponent(playerScene, engine::Transform, playerEntityId);
-        engine::Transform* lightTransform =
-            getComponent(playerLightEntity->scene, engine::Transform, playerLightEntity->id);
-        if (!playerTransform || !lightTransform) return;
-
-        glm_vec3_copy(playerTransform->pos, lightTransform->pos);
-        // lightTransform->pos[0] -= 1.0f;
-        lightTransform->pos[1] += playerLightHeight;
-        // lightTransform->pos[3] = 1.0f;
     }
 
     // ── Fireball (KEY_5: throw a point-light projectile) ─────────────────────
@@ -1617,8 +1568,6 @@ namespace game {
             player->facingYaw   = player->moveYaw;
             thirdPersonCameraSetAngles(player->cameraYaw, player->cameraPitch);
         }
-
-        // playerLightUpdate();
     }
 
     void PlayerSystem::update() {
@@ -1658,7 +1607,6 @@ namespace game {
             if (_p) _p->moveYaw = topDownCameraGetYaw();
 
             playerMovementTopDownOnly();
-            // playerLightUpdate();
 
             topDownCameraScrollZoom(playerInput.scrollY);
 
@@ -1668,7 +1616,6 @@ namespace game {
             kickLightUpdate();
             fireballUpdate();
             playerMovement();
-            playerLightUpdate();
         }
 
         // Clear accumulated one-shot / summed inputs after consumption.

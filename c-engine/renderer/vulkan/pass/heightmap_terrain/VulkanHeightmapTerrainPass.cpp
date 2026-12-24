@@ -400,12 +400,21 @@ static void heightmapPassReset(void) {
 // Upload one tile's CPU height grid to the GPU (R32F) and (re)bind the
 // entry's descriptor set. The CPU height grid is f32 and the texture is R32F,
 // so the grid pointer is copied straight to the image (no staging buffer of
-// our own, no conversion). The transient command's fence is waited on, so
-// the texture is complete before the scene pass samples it.
+// our own, no conversion).  The copy is recorded into the FRAME command buffer
+// (preUpdate runs after vulkanSwapchainBegin), not into a transient command
+// whose fence the main thread would wait on: the copy executes in queue order
+// before the terrain / depth prepass draws that sample the image, and the CPU
+// never stalls behind a GPU that is busy rendering the trees.
 static bool heightmapPassUploadTile(HeightmapGpuTile* e, const HeightmapTileView* v) {
     static int hitchOn = -1;
     if (hitchOn < 0) hitchOn = getenv("ENGINE_HITCH_DEBUG") != NULL;
     double hitchT0 = utils::nanos();
+
+    // preUpdate runs after vulkanSwapchainBegin(), so vulkan.currentCmd is the
+    // frame's command buffer.  Everything below is recorded into it (see the
+    // comment above the function): no transient command, no fence wait.
+    VulkanCommand* cmd = vulkan.currentCmd;
+    if (!cmd) return false;  // no frame command buffer yet: retry next frame
 
     const u32   tex = HEIGHTMAP_TEX;
     const size_t n  = (size_t)tex * tex;
@@ -426,29 +435,13 @@ static bool heightmapPassUploadTile(HeightmapGpuTile* e, const HeightmapTileView
         return false;
     }
 
-    VulkanCommand* cmd = vulkanTransientBegin();
-    vulkanTransition(cmd, &heightImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 1);
-    vulkanCopy(.cmd = cmd,
-               .source.data = (void*)v->heights,
-               .target.img  = &heightImg,
-               .size        = (u32)(n * sizeof(float)));
-    vulkanTransition(cmd, &heightImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
-    {
-        double te0 = utils::nanos();
-        vulkanTransientEnd(cmd, 1);
-        if (hitchOn) utils::info("HITCH: heightmap upload tile(%d,%d) total=%.1f ms (transient+fence=%.1f ms)",
-                          v->tileX, v->tileZ, (utils::nanos() - hitchT0) / 1e6, (utils::nanos() - te0) / 1e6);
-    }
-
-    if (!e->heightDesc.set) {
-        e->heightDesc = vulkanCreateDesc(.name = "heightmap_height_set", .combinedImageSamplers = 1);
-    }
-    vulkanUpdateDesc(&e->heightDesc, VULKAN_BINDING_COMBINED_IMAGE_SAMPLER, &heightImg, 0, 0);
-
     // Corner VBO (pos+normal per lattice corner) — same heights as the
     // texture, precomputed on the CPU so the VS no longer enumerates the
     // implicit lattice or re-fetches up to 5 texels per vertex.
-    if (!latticeIboEnsure()) return false;
+    if (!latticeIboEnsure()) {
+        vulkanDestroyImage(&heightImg, VK_NULL_HANDLE);
+        return false;
+    }
     const u32 cornerCount = ((u32)LATTICE_SEG + 1u) * ((u32)LATTICE_SEG + 1u);
     static std::vector<HeightmapCornerVertex> cornerScratch;
     cornerScratch.resize(cornerCount);
@@ -461,16 +454,35 @@ static bool heightmapPassUploadTile(HeightmapGpuTile* e, const HeightmapTileView
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     if (!vbo.buf) {
         utils::warn("heightmapTerrain: corner VBO creation failed tile(%d,%d)", v->tileX, v->tileZ);
+        vulkanDestroyImage(&heightImg, VK_NULL_HANDLE);
         return false;
     }
-    VulkanCommand* vboCmd = vulkanTransientBegin();
-    vulkanCopy(.cmd = vboCmd,
+
+    if (!e->heightDesc.set) {
+        e->heightDesc = vulkanCreateDesc(.name = "heightmap_height_set", .combinedImageSamplers = 1);
+    }
+
+    // Record both copies into the frame command buffer.  They execute in queue
+    // order before the terrain / depth prepass draws that bind them.
+    vulkanTransition(cmd, &heightImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 1);
+    vulkanCopy(.cmd = cmd,
+               .source.data = (void*)v->heights,
+               .target.img  = &heightImg,
+               .size        = (u32)(n * sizeof(float)));
+    vulkanTransition(cmd, &heightImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+    vulkanCopy(.cmd = cmd,
                .source.data = cornerScratch.data(),
                .target.buf  = &vbo,
                .size        = (u32)(cornerCount * sizeof(HeightmapCornerVertex)));
-    vulkanTransientEnd(vboCmd, 1);
-    e->cornerVbo = vbo;
+    vulkanUpdateDesc(&e->heightDesc, VULKAN_BINDING_COMBINED_IMAGE_SAMPLER, &heightImg, 0, 0);
 
+    if (hitchOn)
+        utils::info("HITCH: heightmap upload tile(%d,%d) record %.1f ms (frame cmd, no fence wait)",
+                    v->tileX,
+                    v->tileZ,
+                    (utils::nanos() - hitchT0) / 1e6);
+
+    e->cornerVbo    = vbo;
     e->heightTex    = heightImg;
     e->tileX        = v->tileX;
     e->tileZ        = v->tileZ;

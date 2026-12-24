@@ -15,4 +15,5 @@ extern CameraSystem cameraSystem;
 
 struct Camera;
 struct Entity* cameraGetEntity(void);
+bool cameraIsCurrent(void);
 }  // namespace engine

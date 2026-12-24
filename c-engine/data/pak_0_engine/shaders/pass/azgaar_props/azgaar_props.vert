@@ -32,7 +32,8 @@ layout(push_constant) uniform PropPush {
     vec4  boundsMin;  // xyz = local AABB min (metres)
     vec4  boundsMax;  // xyz = local AABB max (metres)
     float swayFactor; // 0..1, how much this species sways
-    float  lodRole;    // 0 = near LOD, 1 = far LOD, 2 = no LOD (always visible), 3 = far2 LOD
+    float  lodRole;    // 0 near, 1 far, 2 always, 3 far2, 4 far-only
+    float playerPush; // 0..1, reaction to the player brushing past (0 = trees)
 } pc;
 
 layout(location = 0) out vec3 outWorldPos;
@@ -56,7 +57,8 @@ void main() {
     else if (pc.lodRole < 1.5) visible = (dist >= sceneBuffer.props.lod.x &&
                                           dist <  sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far
     else if (pc.lodRole < 2.5) visible = 1.0;                                          // no LOD
-    else                       visible = (dist >= sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far2
+    else if (pc.lodRole < 3.5) visible = (dist >= sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far2
+    else                       visible = (dist >= sceneBuffer.props.lod.x) ? 1.0 : 0.0; // far-only
     float visScale = (visible < 0.5) ? 0.0 : 1.0;
 
     // Uniform scale (mesh local is already metre-scale; inScale ==
@@ -90,14 +92,17 @@ void main() {
     // Player reaction (v1, stateless): radial push away from the player's
     // ground position.  Amplitude = standing base + speed-scaled term, so the
     // grass parts around a standing player and swishes harder while running.
-    // Weighted by swayW (height² x species sway factor) so the base stays
-    // anchored and static species (rocks, buildings) are unaffected.  The
-    // falloff uses the 3D distance to the player, so grass on a hill below
-    // the player does not react; the push itself is horizontal (xz).
+    // Weighted by swayW (height² x species sway factor) and the species
+    // playerPush factor so the base stays anchored, static species (rocks,
+    // buildings) do not react, and trees sway in wind but are not pushed by a
+    // person brushing against them.  The falloff uses the 3D distance to the
+    // player, so grass on a hill below the player does not react; the push
+    // itself is horizontal (xz).
     vec4  player = sceneBuffer.props.playerPos;
     float pDist  = length(vec3(inPos) - player.xyz);
     float pFall  = 1.0 - smoothstep(0.0, PROPS_PLAYER_REACH, pDist);
-    float pAmp   = (PROPS_PLAYER_BASE + PROPS_PLAYER_SPEED_SCALE * player.w) * pFall * swayW;
+    float pAmp   = (PROPS_PLAYER_BASE + PROPS_PLAYER_SPEED_SCALE * player.w) * pFall * swayW *
+                   pc.playerPush;
     vec2  pDir   = (inPos.xz - player.xz) / max(pDist, 1e-3);
     worldPos.xz += pDir * pAmp;
 

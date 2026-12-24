@@ -53,6 +53,7 @@ namespace engine {
         bool enabled;
         float intensity;
         float specularIntensity;
+        float nightScale;
         bool ready;
     };
 
@@ -109,8 +110,8 @@ namespace engine {
         data.environmentMapMaxLod  = ibl.environmentMaxLod;
         data.prefilterMapMaxLod    = ibl.prefilterMaxLod;
         data.enabled               = ibl.enabled ? 1 : 0;
-        data.intensity             = ibl.intensity;
-        data.specularIntensity     = ibl.specularIntensity;
+        data.intensity             = ibl.intensity * ibl.nightScale;
+        data.specularIntensity     = ibl.specularIntensity * ibl.nightScale;
         data.sunThreshold          = SUN_THRESHOLD;
         data.hasSH                 = ibl.hasSH ? 1 : 0;
         data.tonemapMode           = 0;
@@ -222,6 +223,7 @@ namespace engine {
             ibl.enabled           = true;
             ibl.intensity         = IBL_INTENSITY;
             ibl.specularIntensity = IBL_SPEC_INTENSITY;
+            ibl.nightScale        = 1.0f;
         }
 
         pushIblState();
@@ -313,6 +315,13 @@ namespace engine {
 
     float vulkanIblGetIntensity(void) {
         return ibl.intensity;
+    }
+
+    void vulkanIblSetNightScale(float scale) {
+        if (scale < 0.0f) scale = 0.0f;
+        ibl.nightScale = scale;
+        if (!ibl.ready) return;
+        pushIblState();
     }
 
     /* Rotate the extracted sun (and the environment sampling) so the direct

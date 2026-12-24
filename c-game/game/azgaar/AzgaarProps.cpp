@@ -12,18 +12,33 @@
 #include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
 #include "renderer/vulkan/resources/VulkanResourceManager.h"
 #include "procedural/tree/TreeGen.h"
+#include "procedural/tree/ProcThreeTreeRuntime.h"
+#include "azgaar/AzgaarPropsGlb.h"
 #include "player/Player.h"
 #include "renderer/texture/TextureManager.h"
 #include "thread/Thread.h"
 #include "logger/Logger.h"
 #include "timer/Timer.h"
 #include <algorithm>
+#include <atomic>
 #include <math.h>
+#include <memory>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 
 namespace game {
-    static u32 g_variantCount[AZGAAR_PROP_COUNT];  // per-species variant count
+    static u32 g_variantCount[AZGAAR_PROP_COUNT];  // per-species variant slot count
+    static std::vector<engine::PropVariantRange> g_variantTable;  // live variant rows
+    static u32 g_meshVertCount = 0;  // merged mesh arena used vertices
+    static u32 g_meshIdxCount  = 0;  // merged mesh arena used indices
+    static PropGlbSet g_propGlb;                   // offline ProcThreeTree meshes
+    static u32 g_mapSeed;                          // random per game load, fixed within a load
+    static engine::ProcThreeTreeRuntime g_procTreeRuntime;
+    static u32 g_treeVariantLimit = 8;             // runtime pool size, capped by kTreeVariants
+    static u32 g_fallbackVariantLimit = 4;         // small initial pool while async generation runs
+    static bool g_runtimeTextured[AZGAAR_PROP_COUNT];
+    static bool g_propsDebug;
 
     // ── Grass card textures ─────────────────────────────────────────────────────
     // Grass is rendered as crossed alpha-tested cards ("planes with a transparent
@@ -233,9 +248,20 @@ namespace game {
     static void buildAllMeshes(std::vector<engine::PropVariantRange>& outVariants,
                                u32& outVariantCount,
                                u32& outVertCount,
+                               u32& outVertCap,
                                u32& outIdxCount,
+                               u32& outIdxCap,
                                std::vector<engine::PropsVertex>& outVerts,
                                std::vector<u32>& outIdx);
+
+    // Row index of a (species, variant) slot in the flat variant table
+    // (rows are ordered species-major; g_variantCount holds the fixed slot
+    // counts chosen at load).
+    static u32 propsVariantRow(u32 species, u32 variant) {
+        u32 row = 0;
+        for (u32 s = 0; s < species && s < AZGAAR_PROP_COUNT; s++) row += g_variantCount[s];
+        return row + variant;
+    }
 
     // ── Species metadata (const table; Phase 1 = vegetation 0..12) ───────────
     // Placeholders are authored at UNIT height (base y=0, top y=1) with
@@ -248,72 +274,90 @@ namespace game {
         float baseMax;   // target height metres (max)
         float slopeMax;  // reject above this slope (dy/dx)
         float sway;      // 0..1 wind sway
+        // 0..1 reaction to the player brushing past.  Trees and rigid props
+        // sway in the wind, but a person running against them does not move
+        // them, so only soft vegetation gets 1.
+        float playerPush;
         u32 farVariant;  // species id used at far range (self if none)
         u32 flags;       // bit 0 = alpha test
     };
 
     static const PropSpeciesDef kSpecies[AZGAAR_PROP_COUNT] = {
         [AZGAAR_PROP_GRASS_TUFT] =
-            {"grass_tuft", 0.3f, 1.0f, 0.40f, 0.45f, AZGAAR_PROP_GRASS_TUFT, 0},
-        [AZGAAR_PROP_CONIFER] = {"conifer", 4.0f, 9.0f, 0.55f, 0.5f, AZGAAR_PROP_CONIFER_FAR, 0},
+            {"grass_tuft", 0.3f, 1.0f, 0.40f, 0.45f, 1.0f, AZGAAR_PROP_GRASS_TUFT, 0},
+        [AZGAAR_PROP_CONIFER] =
+            {"conifer", 4.0f, 9.0f, 0.55f, 0.5f, 0.0f, AZGAAR_PROP_CONIFER_FAR, 0},
         [AZGAAR_PROP_CONIFER_FAR] =
-            {"conifer_far", 4.0f, 9.0f, 0.55f, 0.5f, AZGAAR_PROP_CONIFER_FAR2, 0},
+            {"conifer_far", 4.0f, 9.0f, 0.55f, 0.5f, 0.0f, AZGAAR_PROP_CONIFER_FAR2, 0},
         [AZGAAR_PROP_CONIFER_FAR2] =
-            {"conifer_far2", 4.0f, 9.0f, 0.55f, 0.5f, AZGAAR_PROP_CONIFER_FAR2, 0},
+            {"conifer_far2", 4.0f, 9.0f, 0.55f, 0.5f, 0.0f, AZGAAR_PROP_CONIFER_FAR2, 0},
         [AZGAAR_PROP_DECIDUOUS] =
-            {"deciduous", 5.0f, 12.0f, 0.45f, 0.4f, AZGAAR_PROP_DECIDUOUS_FAR, 0},
+            {"deciduous", 5.0f, 12.0f, 0.45f, 0.4f, 0.0f, AZGAAR_PROP_DECIDUOUS_FAR, 0},
         [AZGAAR_PROP_DECIDUOUS_FAR] =
-            {"deciduous_far", 5.0f, 12.0f, 0.45f, 0.4f, AZGAAR_PROP_DECIDUOUS_FAR2, 0},
+            {"deciduous_far", 5.0f, 12.0f, 0.45f, 0.4f, 0.0f, AZGAAR_PROP_DECIDUOUS_FAR2, 0},
         [AZGAAR_PROP_DECIDUOUS_FAR2] =
-            {"deciduous_far2", 5.0f, 12.0f, 0.45f, 0.4f, AZGAAR_PROP_DECIDUOUS_FAR2, 0},
-        [AZGAAR_PROP_ACACIA]    = {"acacia", 6.0f, 10.0f, 0.35f, 0.35f, AZGAAR_PROP_ACACIA, 0},
-        [AZGAAR_PROP_PALM]      = {"palm", 5.0f, 8.0f, 0.20f, 0.4f, AZGAAR_PROP_PALM, 0},
-        [AZGAAR_PROP_CACTUS]    = {"cactus", 1.0f, 2.5f, 0.35f, 0.15f, AZGAAR_PROP_CACTUS, 0},
-        [AZGAAR_PROP_DEAD_TREE] = {"dead_tree", 3.0f, 7.0f, 0.5f, 0.5f, AZGAAR_PROP_DEAD_TREE, 0},
-        [AZGAAR_PROP_REED]      = {"reed", 0.8f, 1.5f, 0.15f, 1.0f, AZGAAR_PROP_REED, 0},
+            {"deciduous_far2", 5.0f, 12.0f, 0.45f, 0.4f, 0.0f, AZGAAR_PROP_DECIDUOUS_FAR2, 0},
+        [AZGAAR_PROP_ACACIA] =
+            {"acacia", 6.0f, 10.0f, 0.35f, 0.35f, 0.0f, AZGAAR_PROP_ACACIA, 0},
+        [AZGAAR_PROP_PALM] =
+            {"palm", 5.0f, 8.0f, 0.20f, 0.4f, 0.0f, AZGAAR_PROP_PALM, 0},
+        [AZGAAR_PROP_CACTUS] =
+            {"cactus", 1.0f, 2.5f, 0.35f, 0.15f, 0.0f, AZGAAR_PROP_CACTUS, 0},
+        [AZGAAR_PROP_DEAD_TREE] =
+            {"dead_tree", 3.0f, 7.0f, 0.5f, 0.5f, 0.0f, AZGAAR_PROP_DEAD_TREE, 0},
+        [AZGAAR_PROP_REED] =
+            {"reed", 0.8f, 1.5f, 0.15f, 1.0f, 1.0f, AZGAAR_PROP_REED, 0},
         // Shrubs are the forest undergrowth: knee-to-head height so they read
         // as bushy understory rather than ground cover.
-        [AZGAAR_PROP_SHRUB]     = {"shrub", 0.7f, 1.8f, 0.6f, 0.2f, AZGAAR_PROP_SHRUB_FAR, 0},
-        [AZGAAR_PROP_SHRUB_FAR] = {"shrub_far", 0.7f, 1.8f, 0.6f, 0.2f, AZGAAR_PROP_SHRUB_FAR, 0},
-        [AZGAAR_PROP_ROCK]      = {"rock", 0.5f, 3.0f, 1.0f, 0.0f, AZGAAR_PROP_ROCK, 0},
-        [AZGAAR_PROP_FLOWER]    = {"flower", 0.2f, 0.5f, 0.4f, 0.8f, AZGAAR_PROP_FLOWER, 1},
+        [AZGAAR_PROP_SHRUB] =
+            {"shrub", 0.7f, 1.8f, 0.6f, 0.2f, 1.0f, AZGAAR_PROP_SHRUB_FAR, 0},
+        [AZGAAR_PROP_SHRUB_FAR] =
+            {"shrub_far", 0.7f, 1.8f, 0.6f, 0.2f, 1.0f, AZGAAR_PROP_SHRUB_FAR, 0},
+        [AZGAAR_PROP_ROCK] =
+            {"rock", 0.5f, 3.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_ROCK, 0},
+        [AZGAAR_PROP_FLOWER] =
+            {"flower", 0.2f, 0.5f, 0.4f, 0.8f, 1.0f, AZGAAR_PROP_FLOWER, 1},
         // Buildings (Phase 3, workstream D): placed by AzgaarSettlements on the
         // D8 plateau, never by the biome scatter.  High slopeMax (they sit on the
         // flattened centre), zero sway (static structures).
-        [AZGAAR_PROP_HUT]    = {"hut", 4.0f, 6.0f, 1.0f, 0.0f, AZGAAR_PROP_HUT, 0},
-        [AZGAAR_PROP_HOUSE]  = {"house", 5.0f, 8.0f, 1.0f, 0.0f, AZGAAR_PROP_HOUSE, 0},
-        [AZGAAR_PROP_TOWER]  = {"tower", 8.0f, 15.0f, 1.0f, 0.0f, AZGAAR_PROP_TOWER, 0},
-        [AZGAAR_PROP_WALL]   = {"wall", 4.0f, 6.0f, 1.0f, 0.0f, AZGAAR_PROP_WALL, 0},
-        [AZGAAR_PROP_TEMPLE] = {"temple", 6.0f, 10.0f, 1.0f, 0.0f, AZGAAR_PROP_TEMPLE, 0},
-        [AZGAAR_PROP_DOCK]   = {"dock", 2.0f, 4.0f, 1.0f, 0.0f, AZGAAR_PROP_DOCK, 0},
-        [AZGAAR_PROP_GATE]   = {"gate", 8.0f, 12.0f, 1.0f, 0.0f, AZGAAR_PROP_GATE, 0},
+        [AZGAAR_PROP_HUT]    = {"hut", 4.0f, 6.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_HUT, 0},
+        [AZGAAR_PROP_HOUSE]  = {"house", 5.0f, 8.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_HOUSE, 0},
+        [AZGAAR_PROP_TOWER]  = {"tower", 8.0f, 15.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_TOWER, 0},
+        [AZGAAR_PROP_WALL]   = {"wall", 4.0f, 6.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_WALL, 0},
+        [AZGAAR_PROP_TEMPLE] = {"temple", 6.0f, 10.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_TEMPLE, 0},
+        [AZGAAR_PROP_DOCK]   = {"dock", 2.0f, 4.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_DOCK, 0},
+        [AZGAAR_PROP_GATE]   = {"gate", 8.0f, 12.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_GATE, 0},
         // Landmarks (Phase 4, workstream E): placed by AzgaarLandmarks from
         // section-35 markers, never by the biome scatter.  Static (zero sway);
         // slopeMax 1.0 since they sit on authored marker positions.  The bridge's
         // "height" scale is its SPAN in metres (deck authored unit-length along Z).
-        [AZGAAR_PROP_VOLCANO] = {"volcano", 420.0f, 850.0f, 1.0f, 0.0f, AZGAAR_PROP_VOLCANO, 0},
+        [AZGAAR_PROP_VOLCANO] =
+            {"volcano", 420.0f, 850.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_VOLCANO, 0},
         [AZGAAR_PROP_LIGHTHOUSE] =
-            {"lighthouse", 22.0f, 30.0f, 1.0f, 0.0f, AZGAAR_PROP_LIGHTHOUSE, 0},
+            {"lighthouse", 22.0f, 30.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_LIGHTHOUSE, 0},
         [AZGAAR_PROP_LIGHTHOUSE_CAP] =
-            {"lighthouse_cap", 5.0f, 7.0f, 1.0f, 0.0f, AZGAAR_PROP_LIGHTHOUSE_CAP, 0},
+            {"lighthouse_cap", 5.0f, 7.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_LIGHTHOUSE_CAP, 0},
         [AZGAAR_PROP_RUIN_COLUMN] =
-            {"ruin_column", 2.5f, 4.5f, 1.0f, 0.0f, AZGAAR_PROP_RUIN_COLUMN, 0},
-        [AZGAAR_PROP_RUIN_ARCH] = {"ruin_arch", 3.0f, 5.0f, 1.0f, 0.0f, AZGAAR_PROP_RUIN_ARCH, 0},
+            {"ruin_column", 2.5f, 4.5f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_RUIN_COLUMN, 0},
+        [AZGAAR_PROP_RUIN_ARCH] =
+            {"ruin_arch", 3.0f, 5.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_RUIN_ARCH, 0},
         [AZGAAR_PROP_MINE_FRAME] =
-            {"mine_frame", 4.0f, 6.0f, 1.0f, 0.0f, AZGAAR_PROP_MINE_FRAME, 0},
-        [AZGAAR_PROP_BRIDGE] = {"bridge", 8.0f, 40.0f, 1.0f, 0.0f, AZGAAR_PROP_BRIDGE, 0},
+            {"mine_frame", 4.0f, 6.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_MINE_FRAME, 0},
+        [AZGAAR_PROP_BRIDGE] =
+            {"bridge", 8.0f, 40.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_BRIDGE, 0},
     };
 
     // GPU LOD role for a species: 0 = near, 1 = far, 2 = no LOD (always visible),
-    // 3 = far2 (second far tier).  A tree is instanced three times and
-    // azgaar_props.vert collapses the hidden sides to a point by live camera
-    // distance; the tiers differ in tessellation only, so the switches are
-    // invisible at their distances (see PROPS_LOD_FAR2_SWITCH).
+    // 3 = far2 (second far tier), 4 = far-only (single far tier).  A tree is
+    // instanced three times and azgaar_props.vert collapses the hidden sides to
+    // a point by live camera distance. Shrubs use roles 0/4 so their near and
+    // far meshes never overlap; trees use 0/1/3.
     static u32 propsLodRole(u32 species) {
-        if (species == AZGAAR_PROP_CONIFER || species == AZGAAR_PROP_DECIDUOUS) return 0;
-        if (species == AZGAAR_PROP_CONIFER_FAR || species == AZGAAR_PROP_DECIDUOUS_FAR ||
-            species == AZGAAR_PROP_SHRUB_FAR)
-            return 1;
+        if (species == AZGAAR_PROP_CONIFER || species == AZGAAR_PROP_DECIDUOUS ||
+            species == AZGAAR_PROP_SHRUB)
+            return 0;
+        if (species == AZGAAR_PROP_CONIFER_FAR || species == AZGAAR_PROP_DECIDUOUS_FAR) return 1;
+        if (species == AZGAAR_PROP_SHRUB_FAR) return 4;
         if (species == AZGAAR_PROP_CONIFER_FAR2 || species == AZGAAR_PROP_DECIDUOUS_FAR2) return 3;
         return 2;
     }
@@ -377,14 +421,8 @@ namespace game {
         p->normal[0]           = nx;
         p->normal[1]           = ny;
         p->normal[2]           = nz;
-        p->tangent[0]          = 0;
-        p->tangent[1]          = 0;
-        p->tangent[2]          = 0;
-        p->tangent[3]          = 0;
         p->uv[0]               = u;
         p->uv[1]               = v;
-        p->joints              = 0;
-        p->weights             = 0;
         p->texId               = NO_PROPS_TEX;  // procedural species: no texture
         p->color[0]            = 1.0f;          // white = tintable (receives the per-instance tint)
         p->color[1]            = 1.0f;
@@ -736,7 +774,7 @@ namespace game {
 
     // Variants per generated species.  Each variant is a different seed, so a
     // forest shows several silhouettes instead of one cloned tree.
-    static const u32 kTreeVariants = 4;
+    static const u32 kTreeVariants = 32;  // maximum runtime pool; ENGINE_PROCTREE_VARIANTS sets the active size
 
     // Detail levels are the generator's LOD knobs (section ring stride, radial
     // segment factor, leaf stride, leaf size compensation, billboard crossing).
@@ -906,7 +944,7 @@ namespace game {
     // Dial it live with ENGINE_TREE_LEAF_DENSITY (see propsLeafDensity) instead of
     // rebuilding per try; it divides these strides, so it is relative to whatever
     // ships here.
-    static const TreeSpeciesSpec kDeciduousSpecs[kTreeVariants] = {
+    static const TreeSpeciesSpec kDeciduousSpecs[4] = {
         // the ez-tree.dev reference architecture
         {engine::tree::Preset::AshMedium, {3, 0.5, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 32, 0.0f, -1, 0},
@@ -922,7 +960,7 @@ namespace game {
     };
     // Same four trees, bark tessellated down (sectionStride 5, segmentFactor 0.35)
     // and the leaf fields copied through untouched, so the switch cannot be seen.
-    static const TreeSpeciesSpec kDeciduousFarSpecs[kTreeVariants] = {
+    static const TreeSpeciesSpec kDeciduousFarSpecs[4] = {
         {engine::tree::Preset::AshMedium, {5, 0.35, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 32, 0.0f, -1, 0},
         {engine::tree::Preset::AshLarge, {5, 0.35, 5, 0.95, engine::tree::Billboard::Single},
@@ -935,7 +973,7 @@ namespace game {
     // Far2 tier (beyond PROPS_LOD_FAR2_SWITCH): coarser bark and a third of the
     // leaf cards (stride 5 -> 15) with a sqrt(3) larger card, so the crown
     // coverage stays the same while the triangle count drops.
-    static const TreeSpeciesSpec kDeciduousFar2Specs[kTreeVariants] = {
+    static const TreeSpeciesSpec kDeciduousFar2Specs[4] = {
         {engine::tree::Preset::AshMedium, {10, 0.2, 15, 1.6454, engine::tree::Billboard::Single},
          false, 0, 0, 32, 0.0f, -1, 0},
         {engine::tree::Preset::AshLarge, {10, 0.2, 15, 1.6454, engine::tree::Billboard::Single},
@@ -989,9 +1027,9 @@ namespace game {
             case AZGAAR_PROP_SHRUB: return (v < 2) ? &kShrubSpec : &kShrubSpec1;
             case AZGAAR_PROP_SHRUB_FAR: return (v < 2) ? &kShrubFarSpec : &kShrubFarSpec1;
             case AZGAAR_PROP_DEAD_TREE: return &kDeadTreeSpec;
-            case AZGAAR_PROP_DECIDUOUS: return &kDeciduousSpecs[v];
-            case AZGAAR_PROP_DECIDUOUS_FAR: return &kDeciduousFarSpecs[v];
-            case AZGAAR_PROP_DECIDUOUS_FAR2: return &kDeciduousFar2Specs[v];
+            case AZGAAR_PROP_DECIDUOUS: return &kDeciduousSpecs[v % 4];
+            case AZGAAR_PROP_DECIDUOUS_FAR: return &kDeciduousFarSpecs[v % 4];
+            case AZGAAR_PROP_DECIDUOUS_FAR2: return &kDeciduousFar2Specs[v % 4];
             default: return nullptr;
         }
     }
@@ -1003,6 +1041,11 @@ namespace game {
                               u32* outVertCap, u32* outIdxCap) {
         *outVertCap = defaultVertCap;
         *outIdxCap  = defaultIdxCap;
+        if (const PropGlbMesh* imported = azgaarPropsGlbMesh(g_propGlb, species, variant)) {
+            *outVertCap = static_cast<u32>(imported->vertices.size());
+            *outIdxCap  = static_cast<u32>(imported->indices.size());
+            return;
+        }
         const TreeSpeciesSpec* spec = propsTreeSpec(species, variant);
         if (!spec || variant >= kTreeVariants) return;
         engine::tree::Options options = engine::tree::presetOptions(spec->preset);
@@ -1020,7 +1063,7 @@ namespace game {
         if (spec.leafCount > 0) options.leafCount = spec.leafCount;
         if (spec.leafSize > 0.0f) options.leafSize = spec.leafSize;
         if (spec.stripLeaves) options.leafCount = 0;
-        options.seed += variant * 7919u;
+        options.seed += g_mapSeed + variant * 7919u;
 
         engine::tree::Skeleton skeleton;
         engine::tree::generateSkeleton(options, skeleton);
@@ -1402,6 +1445,270 @@ namespace game {
 
 #undef BRIDGE_SEG
 
+    // ── In-engine ProcThreeTree runtime generation ───────────────────────────
+    struct RuntimeSpeciesGroup {
+        u32 species[3];
+        u32 lodCount;
+        u32 nameCount;
+        const char* kind;
+        const char* names[8];
+    };
+
+    struct RuntimeVariantResult {
+        engine::ProcTreeVariant generated;
+        u32 seed = 0;
+        bool valid = false;
+    };
+
+    struct RuntimeBuildJob {
+        pthread_t worker = {};
+        bool workerStarted = false;
+        std::atomic<bool> ready{false};
+        std::atomic<bool> cancel{false};
+        u32 limit = 0;
+        std::vector<RuntimeVariantResult> results;
+        // Slot indices of finished variants, in completion order.  The worker
+        // pushes, the main thread pops one per frame and publishes it.
+        utils::Thread readyLock = {};
+        std::vector<u32> readySlots;
+    };
+
+    static RuntimeBuildJob* g_runtimeJob = nullptr;
+    static bool g_runtimeAsync = true;
+
+    // The first variants can be supplied by the baked GLB groups. Remaining
+    // variants are generated by QuickJS inside the engine at world load.
+    static const RuntimeSpeciesGroup kRuntimeSpecies[] = {
+        {{AZGAAR_PROP_CONIFER, AZGAAR_PROP_CONIFER_FAR, AZGAAR_PROP_CONIFER_FAR2},
+         3, 4, "tree",
+         {"Norway Spruce", "Douglas Fir", "Scots Pine", "Blue Spruce"}},
+        {{AZGAAR_PROP_DECIDUOUS, AZGAAR_PROP_DECIDUOUS_FAR, AZGAAR_PROP_DECIDUOUS_FAR2},
+         3, 4, "tree",
+         {"English Oak", "Sugar Maple", "European Beech", "American Tulip Tree"}},
+        {{AZGAAR_PROP_SHRUB, AZGAAR_PROP_SHRUB_FAR, AZGAAR_PROP_SHRUB},
+         2, 8, "shrub",
+         {"Common Box", "Bigleaf Hydrangea", "Common Hazel", "Mountain Laurel",
+          "Common Heather", "Rosemary", "Big Sagebrush", "Autumn Fern"}},
+        {{AZGAAR_PROP_ACACIA, AZGAAR_PROP_ACACIA, AZGAAR_PROP_ACACIA},
+         1, 4, "single",
+         {"Flat-top Acacia", "Golden Wattle", "Fever Tree", "Marula"}},
+        {{AZGAAR_PROP_PALM, AZGAAR_PROP_PALM, AZGAAR_PROP_PALM},
+         1, 4, "single",
+         {"Coconut Palm", "Date Palm", "California Fan Palm", "Bismarck Palm"}},
+        {{AZGAAR_PROP_CACTUS, AZGAAR_PROP_CACTUS, AZGAAR_PROP_CACTUS},
+         1, 4, "single",
+         {"Golden Barrel Cactus", "Prickly Pear", "Bunny Ears Cactus", "Blue Column Cactus"}},
+        {{AZGAAR_PROP_DEAD_TREE, AZGAAR_PROP_DEAD_TREE, AZGAAR_PROP_DEAD_TREE},
+         1, 4, "dead",
+         {"Great Basin Bristlecone Pine", "Rocky Mountain Bristlecone Pine",
+          "Monterey Cypress", "Quaking Aspen"}},
+        {{AZGAAR_PROP_FLOWER, AZGAAR_PROP_FLOWER, AZGAAR_PROP_FLOWER},
+         1, 4, "flower",
+         {"English Bluebell", "Wild Daffodil", "Crown Anemone", "Desert Five-spot"}},
+        {{AZGAAR_PROP_ROCK, AZGAAR_PROP_ROCK, AZGAAR_PROP_ROCK},
+         1, 4, "rock",
+         {"Granite Boulder", "Red Sandstone", "Volcanic Scoria", "River Basalt"}},
+    };
+
+    static void mbEnsureCapacity(MeshBuilder* mb, u32 extraVerts, u32 extraIndices) {
+        const u32 requiredVerts = mb->vertCount + extraVerts;
+        if (requiredVerts > mb->vertCap) {
+            const u32 newCap = requiredVerts > mb->vertCap * 2 ? requiredVerts : mb->vertCap * 2;
+            mb->verts.resize(newCap);
+            mb->vertCap = newCap;
+        }
+        const u32 requiredIndices = mb->idxCount + extraIndices;
+        if (requiredIndices > mb->idxCap) {
+            const u32 newCap = requiredIndices > mb->idxCap * 2 ? requiredIndices : mb->idxCap * 2;
+            mb->idx.resize(newCap);
+            mb->idxCap = newCap;
+        }
+    }
+
+    static void appendRuntimeMesh(MeshBuilder* mb,
+                                  const engine::ProcTreeMesh& mesh,
+                                  u32 texId,
+                                  bool leaf) {
+        if (mesh.positions.empty() || mesh.indices.empty()) return;
+        const u32 vertexCount = static_cast<u32>(mesh.positions.size() / 3);
+        const u32 indexCount = static_cast<u32>(mesh.indices.size());
+        mbEnsureCapacity(mb, vertexCount, indexCount);
+        const u32 base = mb->vertCount;
+        for (u32 i = 0; i < vertexCount; i++) {
+            const u32 vertex = mbAddVert(mb,
+                                         mesh.positions[i * 3],
+                                         mesh.positions[i * 3 + 1],
+                                         mesh.positions[i * 3 + 2],
+                                         mesh.normals[i * 3],
+                                         mesh.normals[i * 3 + 1],
+                                         mesh.normals[i * 3 + 2],
+                                         mesh.uvs[i * 2],
+                                         mesh.uvs[i * 2 + 1]);
+            if (vertex == (u32)-1) return;
+            mb->verts[vertex].texId = texId;
+            const float part = leaf ? 1.0f : 0.5f;
+            mb->verts[vertex].color[0] = part;
+            mb->verts[vertex].color[1] = part;
+            mb->verts[vertex].color[2] = part;
+        }
+        for (u32 i = 0; i < indexCount; i++) mb->idx[mb->idxCount++] = base + mesh.indices[i];
+    }
+
+    static u32 createRuntimeTexture(const char* species, u32 seed, const char* part,
+                                    const std::vector<u8>& png) {
+        if (png.empty()) return NO_PROPS_TEX;
+        utils::String name = {};
+        utils::stringPrintf(&name, "proctree/%s/%u/%s", species, seed, part);
+        engine::Texture* texture = engine::createTextureFromData(
+            name.data, png.data(), png.size(), "image/png", false);
+        utils::stringDestroy(&name);
+        return texture && texture->id >= 0 ? static_cast<u32>(texture->id) : NO_PROPS_TEX;
+    }
+
+    // Append one generated ProcThreeTree mesh to a publish batch.  Vertex
+    // indices are shifted by `vertexBase` + the batch-local vertex offset so
+    // the batch can be copied straight into the merged GPU arena.
+    static void appendPublishedMesh(std::vector<engine::PropsVertex>& verts,
+                                    std::vector<u32>& idx,
+                                    u32 vertexBase,
+                                    const engine::ProcTreeMesh& mesh,
+                                    u32 texId,
+                                    bool leaf,
+                                    float bmin[3],
+                                    float bmax[3]) {
+        if (mesh.positions.empty() || mesh.indices.empty()) return;
+        const u32 vertexCount = static_cast<u32>(mesh.positions.size() / 3);
+        const u32 indexCount  = static_cast<u32>(mesh.indices.size());
+        const u32 base        = static_cast<u32>(verts.size());
+        verts.resize(base + vertexCount);
+        const float part = leaf ? 1.0f : 0.5f;
+        for (u32 i = 0; i < vertexCount; i++) {
+            engine::PropsVertex& p = verts[base + i];
+            p.position[0]          = mesh.positions[i * 3];
+            p.position[1]          = mesh.positions[i * 3 + 1];
+            p.position[2]          = mesh.positions[i * 3 + 2];
+            p.normal[0]            = mesh.normals[i * 3];
+            p.normal[1]            = mesh.normals[i * 3 + 1];
+            p.normal[2]            = mesh.normals[i * 3 + 2];
+            p.uv[0]                = mesh.uvs[i * 2];
+            p.uv[1]                = mesh.uvs[i * 2 + 1];
+            p.texId                = texId;
+            p.color[0]             = part;
+            p.color[1]             = part;
+            p.color[2]             = part;
+            for (u32 c = 0; c < 3; c++) {
+                const float val = p.position[c];
+                if (val < bmin[c]) bmin[c] = val;
+                if (val > bmax[c]) bmax[c] = val;
+            }
+        }
+        const size_t idxBase = idx.size();
+        idx.resize(idxBase + indexCount);
+        for (u32 i = 0; i < indexCount; i++) {
+            idx[idxBase + i] = vertexBase + base + mesh.indices[i];
+        }
+    }
+
+    // Extra runtime variants only pay off for the multi-LOD tree/shrub groups:
+    // the 4 baked GLB variants of the single-LOD plants (acacia, palm, cactus,
+    // dead tree, flower, rock) are already distinct species, and generating
+    // more seeds of them in QuickJS cost more CPU than it returned.  Runtime
+    // generation therefore stops at the baked 4 for those groups.
+    static u32 runtimeVariantLimit(const RuntimeSpeciesGroup& group) {
+        return group.lodCount > 1 ? g_treeVariantLimit : 4u;
+    }
+
+    static void buildRuntimeVariants(MeshBuilder (*builders)[kTreeVariants]) {
+        if (!g_procTreeRuntime.initialized()) return;
+        for (u32 groupIndex = 0; groupIndex < sizeof(kRuntimeSpecies) / sizeof(kRuntimeSpecies[0]);
+             groupIndex++) {
+            const RuntimeSpeciesGroup& group = kRuntimeSpecies[groupIndex];
+            const u32 variantLimit = runtimeVariantLimit(group);
+            for (u32 variant = 0; variant < variantLimit; variant++) {
+                bool needed = false;
+                for (u32 lod = 0; lod < group.lodCount; lod++) {
+                    if (!azgaarPropsGlbHas(g_propGlb, group.species[lod], variant)) needed = true;
+                }
+                if (!needed) continue;
+                const char* species = group.names[variant % group.nameCount];
+                u32 seed = g_mapSeed ^ ((groupIndex + 1) * 0x9E3779B9u) ^
+                           ((variant + 1) * 0x85EBCA77u);
+                if (seed == 0) seed = 1;
+                engine::ProcTreeVariant generated;
+                if (!g_procTreeRuntime.generate(species, seed, group.kind, 128, generated)) {
+                    if (g_propsDebug)
+                        utils::warn("azgaarProps: runtime generation failed for %s variant %u", species, variant);
+                    continue;
+                }
+                const u32 barkTex = createRuntimeTexture(species, seed, "bark", generated.barkPng);
+                const u32 leafTex = createRuntimeTexture(species, seed, "leaf", generated.leafPng);
+                if (generated.lods.size() < group.lodCount) continue;
+                for (u32 lod = 0; lod < group.lodCount; lod++) {
+                    const u32 speciesId = group.species[lod];
+                    if (azgaarPropsGlbHas(g_propGlb, speciesId, variant)) continue;
+                    appendRuntimeMesh(&builders[speciesId][variant],
+                                      generated.lods[lod].bark,
+                                      barkTex,
+                                      false);
+                    appendRuntimeMesh(&builders[speciesId][variant],
+                                      generated.lods[lod].leaf,
+                                      leafTex,
+                                      true);
+                }
+                g_runtimeTextured[group.species[0]] |= leafTex != NO_PROPS_TEX;
+                if (g_propsDebug)
+                    utils::info("azgaarProps: runtime %s variant %u seed=0x%08x (%zu LODs)",
+                                species,
+                                variant,
+                                seed,
+                                generated.lods.size());
+            }
+        }
+    }
+
+    static void runtimeBuildWorker(RuntimeBuildJob* job);
+
+    static void* runtimeBuildWorkerEntry(void* userData) {
+        runtimeBuildWorker(static_cast<RuntimeBuildJob*>(userData));
+        return nullptr;
+    }
+
+    static void runtimeBuildWorker(RuntimeBuildJob* job) {
+        for (u32 groupIndex = 0; groupIndex < sizeof(kRuntimeSpecies) / sizeof(kRuntimeSpecies[0]);
+             groupIndex++) {
+            const RuntimeSpeciesGroup& group = kRuntimeSpecies[groupIndex];
+            const u32 variantLimit = job->limit < runtimeVariantLimit(group) ? job->limit
+                                                                            : runtimeVariantLimit(group);
+            for (u32 variant = 0; variant < variantLimit; variant++) {
+                if (job->cancel.load(std::memory_order_relaxed)) {
+                    job->ready.store(true, std::memory_order_release);
+                    return;
+                }
+                bool needed = false;
+                for (u32 lod = 0; lod < group.lodCount; lod++) {
+                    if (!azgaarPropsGlbHas(g_propGlb, group.species[lod], variant)) needed = true;
+                }
+                if (!needed) continue;
+                const char* species = group.names[variant % group.nameCount];
+                u32 seed = g_mapSeed ^ ((groupIndex + 1) * 0x9E3779B9u) ^
+                           ((variant + 1) * 0x85EBCA77u);
+                if (seed == 0) seed = 1;
+                const u32 slotIndex = groupIndex * kTreeVariants + variant;
+                RuntimeVariantResult& result = job->results[slotIndex];
+                engine::ProcTreeVariant generated;
+                if (g_procTreeRuntime.generate(species, seed, group.kind, 128, generated)) {
+                    result.seed = seed;
+                    result.generated = std::move(generated);
+                    result.valid = true;
+                    utils::threadLock(&job->readyLock);
+                    job->readySlots.push_back(slotIndex);
+                    utils::threadUnlock(&job->readyLock);
+                }
+            }
+        }
+        job->ready.store(true, std::memory_order_release);
+    }
+
     // ── Merged mesh buffer + variant metadata ─────────────────────────────────
 
     // Records the cull sphere (AABB circumsphere, unit space) for one variant row.
@@ -1418,20 +1725,27 @@ namespace game {
     static void buildAllMeshes(std::vector<engine::PropVariantRange>& outVariants,
                                u32& outVariantCount,
                                u32& outVertCount,
+                               u32& outVertCap,
                                u32& outIdxCount,
+                               u32& outIdxCap,
                                std::vector<engine::PropsVertex>& outVerts,
                                std::vector<u32>& outIdx) {
         // Build each species into a temp builder, track the total, then concatenate.
         // One builder per (species, variant): most species use variant 0 only,
         // grass has one card per texture, and the generated tree species grow one
         // mesh per seed, so a forest mixes silhouettes instead of cloning one.
-        static const u32 kMaxVariants = 8;  // >= kGrassTexCount and kTreeVariants
-        static_assert(kGrassTexCount <= 8, "grass textures exceed the variant builder slots");
+        static const u32 kMaxVariants = kTreeVariants;
+        static_assert(kGrassTexCount <= kTreeVariants,
+                      "grass textures exceed the variant builder slots");
         static const u32 kVertCap = 256;
         static const u32 kIdxCap  = 640;  // bridge deck + skirts + rails + posts
 
         grassLoadTextures();
         leafLoadTextures();
+        azgaarPropsGlbLoad(g_propGlb);
+        memset(g_runtimeTextured, 0, sizeof(g_runtimeTextured));
+        if (!g_procTreeRuntime.initialize())
+            utils::warn("azgaarProps: using baked/ez-tree fallback meshes");
 
         MeshBuilder builders[AZGAAR_PROP_COUNT][kMaxVariants];
         for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
@@ -1452,28 +1766,61 @@ namespace game {
                            g_grassBottomVs[i]);
             grassValid++;
         }
-        // Generated trees (engine::tree): one mesh per seed, so a forest mixes
-        // silhouettes.  A species' near and *_FAR builders use the same seed, so
-        // variant v is the same tree at two bark tessellations.
-        for (u32 v = 0; v < kTreeVariants; v++) {
-            buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER][v], kConiferSpec, v);
-            buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER_FAR][v], kConiferFarSpec, v);
-            buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER_FAR2][v], kConiferFar2Spec, v);
-            buildGeneratedTree(&builders[AZGAAR_PROP_SHRUB][v],
-                               (v < 2) ? kShrubSpec : kShrubSpec1, v);
-            buildGeneratedTree(&builders[AZGAAR_PROP_SHRUB_FAR][v],
-                               (v < 2) ? kShrubFarSpec : kShrubFarSpec1, v);
-            buildGeneratedTree(&builders[AZGAAR_PROP_DEAD_TREE][v], kDeadTreeSpec, v);
-            buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS][v], kDeciduousSpecs[v], v);
-            buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS_FAR][v], kDeciduousFarSpecs[v], v);
-            buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS_FAR2][v], kDeciduousFar2Specs[v], v);
+        // Generate the remaining variants with the actual ProcThreeTree
+        // JavaScript logic inside the engine. Existing GLB variants win.
+        if (!g_runtimeAsync && !getenv("ENGINE_PROCTREE_DISABLE_RUNTIME")) buildRuntimeVariants(builders);
+
+        // Generated trees (engine::tree): fallback when the runtime bundle or
+        // a particular species cannot be generated. A species' near and *_FAR
+        // builders use the same seed, so variant v is the same tree at two
+        // bark tessellations.
+        for (u32 v = 0; v < g_fallbackVariantLimit; v++) {
+            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_CONIFER, v) &&
+                builders[AZGAAR_PROP_CONIFER][v].idxCount == 0)
+                buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER][v], kConiferSpec, v);
+            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_CONIFER_FAR, v) &&
+                builders[AZGAAR_PROP_CONIFER_FAR][v].idxCount == 0)
+                buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER_FAR][v], kConiferFarSpec, v);
+            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_CONIFER_FAR2, v) &&
+                builders[AZGAAR_PROP_CONIFER_FAR2][v].idxCount == 0)
+                buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER_FAR2][v], kConiferFar2Spec, v);
+            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_SHRUB, v) &&
+                builders[AZGAAR_PROP_SHRUB][v].idxCount == 0)
+                buildGeneratedTree(&builders[AZGAAR_PROP_SHRUB][v],
+                                   (v < 2) ? kShrubSpec : kShrubSpec1, v);
+            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_SHRUB_FAR, v) &&
+                builders[AZGAAR_PROP_SHRUB_FAR][v].idxCount == 0)
+                buildGeneratedTree(&builders[AZGAAR_PROP_SHRUB_FAR][v],
+                                   (v < 2) ? kShrubFarSpec : kShrubFarSpec1, v);
+            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_DEAD_TREE, v) &&
+                builders[AZGAAR_PROP_DEAD_TREE][v].idxCount == 0)
+                buildGeneratedTree(&builders[AZGAAR_PROP_DEAD_TREE][v], kDeadTreeSpec, v);
+            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_DECIDUOUS, v) &&
+                builders[AZGAAR_PROP_DECIDUOUS][v].idxCount == 0)
+                buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS][v], kDeciduousSpecs[v % 4], v);
+            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_DECIDUOUS_FAR, v) &&
+                builders[AZGAAR_PROP_DECIDUOUS_FAR][v].idxCount == 0)
+                buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS_FAR][v], kDeciduousFarSpecs[v % 4], v);
+            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_DECIDUOUS_FAR2, v) &&
+                builders[AZGAAR_PROP_DECIDUOUS_FAR2][v].idxCount == 0)
+                buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS_FAR2][v], kDeciduousFar2Specs[v % 4], v);
         }
-        buildAcacia(&builders[AZGAAR_PROP_ACACIA][0]);
-        buildPalm(&builders[AZGAAR_PROP_PALM][0]);
-        buildCactus(&builders[AZGAAR_PROP_CACTUS][0]);
+        if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_ACACIA, 0) &&
+            builders[AZGAAR_PROP_ACACIA][0].idxCount == 0)
+            buildAcacia(&builders[AZGAAR_PROP_ACACIA][0]);
+        if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_PALM, 0) &&
+            builders[AZGAAR_PROP_PALM][0].idxCount == 0)
+            buildPalm(&builders[AZGAAR_PROP_PALM][0]);
+        if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_CACTUS, 0) &&
+            builders[AZGAAR_PROP_CACTUS][0].idxCount == 0)
+            buildCactus(&builders[AZGAAR_PROP_CACTUS][0]);
         buildReed(&builders[AZGAAR_PROP_REED][0]);
-        buildRock(&builders[AZGAAR_PROP_ROCK][0]);
-        buildFlower(&builders[AZGAAR_PROP_FLOWER][0]);
+        if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_ROCK, 0) &&
+            builders[AZGAAR_PROP_ROCK][0].idxCount == 0)
+            buildRock(&builders[AZGAAR_PROP_ROCK][0]);
+        if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_FLOWER, 0) &&
+            builders[AZGAAR_PROP_FLOWER][0].idxCount == 0)
+            buildFlower(&builders[AZGAAR_PROP_FLOWER][0]);
         buildHut(&builders[AZGAAR_PROP_HUT][0]);
         buildHouse(&builders[AZGAAR_PROP_HOUSE][0]);
         buildTower(&builders[AZGAAR_PROP_TOWER][0]);
@@ -1488,6 +1835,29 @@ namespace game {
         buildRuinArch(&builders[AZGAAR_PROP_RUIN_ARCH][0]);
         buildMineFrame(&builders[AZGAAR_PROP_MINE_FRAME][0]);
         buildBridge(&builders[AZGAAR_PROP_BRIDGE][0]);
+
+        // Append the imported meshes after their procedural fallbacks. Caps
+        // were sized from these exact buffers in propsMeshCaps().
+        for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
+            for (u32 v = 0; v < PROP_GLB_MAX_VARIANTS && v < g_treeVariantLimit; v++) {
+                const PropGlbMesh* imported = azgaarPropsGlbMesh(g_propGlb, s, v);
+                if (!imported) continue;
+                MeshBuilder* mb = &builders[s][v];
+                const u32 base = mb->vertCount;
+                const u32 vertexCount = static_cast<u32>(imported->vertices.size());
+                const u32 indexCount = static_cast<u32>(imported->indices.size());
+                if (mb->vertCount + vertexCount > mb->vertCap ||
+                    mb->idxCount + indexCount > mb->idxCap) {
+                    utils::warn("azgaarProps: imported mesh cap mismatch for species %u variant %u", s, v);
+                    continue;
+                }
+                memcpy(mb->verts.data() + base,
+                       imported->vertices.data(),
+                       vertexCount * sizeof(engine::PropsVertex));
+                mb->vertCount += vertexCount;
+                for (u32 k = 0; k < indexCount; k++) mb->idx[mb->idxCount++] = base + imported->indices[k];
+            }
+        }
 
         // [TEMP DEBUG]
         if (getenv("ENGINE_AZGAAR_PROPS_DUMP")) {
@@ -1504,21 +1874,57 @@ namespace game {
                              &builders[AZGAAR_PROP_DECIDUOUS_FAR][0]);
         }
 
-        // Per-species variant counts: 1 for the hand-written species, overridden
-        // below for grass and the generated tree species.
-        for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) g_variantCount[s] = 1;
-        g_variantCount[AZGAAR_PROP_GRASS_TUFT] = grassValid;
-        // Generated trees: one variant per seed (see kTreeVariants).
+        // Per-species variant slot counts: 1 for the hand-written species,
+        // overridden for grass and the generated tree species.  Count only
+        // contiguous, non-empty variants; a failed species leaves empty slots
+        // that are skipped instead of producing empty draws.
+        u32 realCount[AZGAAR_PROP_COUNT] = {};
         for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
-            if (propsTreeSpec(s, 0) != nullptr) g_variantCount[s] = kTreeVariants;
+            u32 count = 0;
+            while (count < kMaxVariants && builders[s][count].idxCount > 0) count++;
+            realCount[s] = count;
+            g_variantCount[s] = count;
+        }
+        g_variantCount[AZGAAR_PROP_GRASS_TUFT] = grassValid;
+        realCount[AZGAAR_PROP_GRASS_TUFT]     = grassValid;
+
+        // While the runtime generator runs in the background, reserve its slots
+        // up front: the scatter picks variant IDs from a fixed slot count, so
+        // tile data stays deterministic and never needs a re-scatter when a
+        // generated variant arrives.  Slots without a mesh yet alias the fallback
+        // mesh of `v % realCount`; publishing a variant repoints its row (see
+        // publishRuntimeVariant), which upgrades existing tiles live.
+        const bool runtimeStreaming = g_runtimeAsync &&
+                                      !getenv("ENGINE_PROCTREE_DISABLE_RUNTIME") &&
+                                      g_procTreeRuntime.initialized();
+        if (runtimeStreaming) {
+            for (u32 groupIndex = 0;
+                 groupIndex < sizeof(kRuntimeSpecies) / sizeof(kRuntimeSpecies[0]);
+                 groupIndex++) {
+                const RuntimeSpeciesGroup& group = kRuntimeSpecies[groupIndex];
+                const u32 limit = runtimeVariantLimit(group);
+                for (u32 lod = 0; lod < group.lodCount; lod++) {
+                    const u32 s = group.species[lod];
+                    if (s >= AZGAAR_PROP_COUNT) continue;
+                    if (limit > g_variantCount[s]) g_variantCount[s] = limit;
+                }
+            }
         }
 
         u32 totalVerts = 0, totalIdx = 0;
+        u32 runtimeExtraVerts = 0, runtimeExtraIdx = 0;
         for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
-            if (g_variantCount[s] == 0) continue;
-            for (u32 v = 0; v < g_variantCount[s]; v++) {
+            const u32 real  = realCount[s];
+            const u32 slots = g_variantCount[s];
+            if (slots == 0) continue;
+            for (u32 v = 0; v < real; v++) {
                 totalVerts += builders[s][v].vertCount;
                 totalIdx += builders[s][v].idxCount;
+            }
+            for (u32 v = real; v < slots; v++) {
+                const u32 src = real > 0 ? v % real : 0;
+                runtimeExtraVerts += builders[s][src].vertCount;
+                runtimeExtraIdx += builders[s][src].idxCount;
             }
         }
 
@@ -1529,8 +1935,9 @@ namespace game {
         u32 vOff = 0, iOff = 0;
         u32 spIdxOffset[AZGAAR_PROP_COUNT][kMaxVariants];
         for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
-            if (g_variantCount[s] == 0) continue;
-            for (u32 v = 0; v < g_variantCount[s]; v++) {
+            const u32 real = realCount[s];
+            if (real == 0) continue;
+            for (u32 v = 0; v < real; v++) {
                 spIdxOffset[s][v] = iOff;
                 const u32 vc      = builders[s][v].vertCount;
                 const u32 ic      = builders[s][v].idxCount;
@@ -1555,22 +1962,25 @@ namespace game {
         g_variantSphereRows = totalRows;
         u32 row             = 0;
         for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
-            u32 vc = g_variantCount[s];
-            if (vc == 0) continue;
-            // One row per variant builder (grass = one card per texture, generated
+            const u32 real  = realCount[s];
+            const u32 slots = g_variantCount[s];
+            if (slots == 0) continue;
+            // One row per variant slot (grass = one card per texture, generated
             // trees = one mesh per seed).  The scatter picks a variant
             // deterministically per instance, so a field mixes silhouettes.
-            for (u32 v = 0; v < vc; v++) {
+            for (u32 v = 0; v < slots; v++) {
+                const u32 meshVariant = (v < real) ? v : (real > 0 ? v % real : 0);
+                const MeshBuilder& mb = builders[s][meshVariant];
                 engine::PropVariantRange* vr = &variants[row];
                 vr->species                  = s;
                 vr->variant                  = v;
-                vr->indexOffset              = spIdxOffset[s][v];
-                vr->indexCount               = builders[s][v].idxCount;
+                vr->indexOffset              = spIdxOffset[s][meshVariant];
+                vr->indexCount               = mb.idxCount;
                 float bmin[3]                = {1e9f, 1e9f, 1e9f};
                 float bmax[3]                = {-1e9f, -1e9f, -1e9f};
-                for (u32 k = 0; k < builders[s][v].vertCount; k++) {
+                for (u32 k = 0; k < mb.vertCount; k++) {
                     for (u32 c = 0; c < 3; c++) {
-                        float val = builders[s][v].verts[k].position[c];
+                        float val = mb.verts[k].position[c];
                         if (val < bmin[c]) bmin[c] = val;
                         if (val > bmax[c]) bmax[c] = val;
                     }
@@ -1580,6 +1990,7 @@ namespace game {
                     vr->boundsMax[c] = bmax[c];
                 }
                 vr->swayFactor = kSpecies[s].sway;
+                vr->playerPush = kSpecies[s].playerPush;
                 vr->flags      = kSpecies[s].flags;
                 vr->lodRole    = propsLodRole(s);
                 propsStoreVariantSphere(row, bmin, bmax);
@@ -1589,6 +2000,8 @@ namespace game {
 
         outVertCount    = totalVerts;
         outIdxCount     = totalIdx;
+        outVertCap      = totalVerts + runtimeExtraVerts + runtimeExtraVerts / 2 + 64;
+        outIdxCap       = totalIdx + runtimeExtraIdx + runtimeExtraIdx / 2 + 64;
         outVariantCount = totalRows;
 
         // [TEMP DEBUG] merged mesh dump
@@ -2250,18 +2663,185 @@ namespace game {
     };
 
     static const AzgaarWorld* g_world = nullptr;
-    static u32 g_mapSeed;
     static utils::ThreadPool* g_pool;
     static RoadHash g_roadHash;
     static BiomeSpecies g_biomeSpecies[AZGAAR_PROPS_MAX_BIOMES];
     static std::vector<PropsTileState> g_tiles = {};
     static utils::Thread g_stateLock           = {};
     static bool g_initialized;
-    static bool g_propsDebug;
     static bool g_propsDisabled;
 
     static void propsTileDrop(PropsTileState* t) {
         *t = PropsTileState{};
+    }
+
+    static void startRuntimeBuild(void) {
+        if (!g_runtimeAsync || getenv("ENGINE_PROCTREE_DISABLE_RUNTIME") ||
+            !g_procTreeRuntime.initialized())
+            return;
+        RuntimeBuildJob* job = new RuntimeBuildJob{};
+        job->limit = g_treeVariantLimit;
+        job->results.resize((sizeof(kRuntimeSpecies) / sizeof(kRuntimeSpecies[0])) * kTreeVariants);
+        g_runtimeJob = job;
+        pthread_attr_t attr = {};
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 64 * 1024 * 1024);
+        const int threadResult = pthread_create(&job->worker, &attr, runtimeBuildWorkerEntry, job);
+        pthread_attr_destroy(&attr);
+        if (threadResult != 0) {
+            utils::warn("azgaarProps: could not start runtime generation thread: %d", threadResult);
+            delete job;
+            g_runtimeJob = nullptr;
+            return;
+        }
+        job->workerStarted = true;
+        utils::info("azgaarProps: runtime generation started in background (%u variants/species)",
+                    job->limit);
+    }
+
+    // Publish one generated variant: append its meshes at the end of the merged
+    // arena and repoint the variant rows that alias the fallback mesh.  Tile
+    // buffers reference variant slots, not mesh offsets, so existing tiles pick
+    // up the generated mesh live on the next frame — no re-scatter needed.
+    static void publishRuntimeVariant(RuntimeBuildJob* job, u32 slotIndex) {
+        const u32 groupIndex = slotIndex / kTreeVariants;
+        const u32 variant    = slotIndex % kTreeVariants;
+        const RuntimeSpeciesGroup& group = kRuntimeSpecies[groupIndex];
+        RuntimeVariantResult& result     = job->results[slotIndex];
+        if (!result.valid || result.generated.lods.size() < group.lodCount) {
+            result.generated = {};
+            result.valid     = false;
+            return;
+        }
+
+        const char* speciesName = group.names[variant % group.nameCount];
+        const u32 barkTex = createRuntimeTexture(speciesName, result.seed, "bark",
+                                                 result.generated.barkPng);
+        const u32 leafTex = createRuntimeTexture(speciesName, result.seed, "leaf",
+                                                 result.generated.leafPng);
+
+        const u32 vertBase = g_meshVertCount;
+        const u32 idxBase  = g_meshIdxCount;
+        std::vector<engine::PropsVertex> verts;
+        std::vector<u32> idx;
+        struct RowUpdate {
+            u32 species;
+            u32 row;
+            u32 idxOffset;
+            u32 idxCount;
+            float bmin[3];
+            float bmax[3];
+        };
+        RowUpdate updates[3] = {};
+        u32 updateCount      = 0;
+        for (u32 lod = 0; lod < group.lodCount; lod++) {
+            const u32 speciesId = group.species[lod];
+            if (speciesId >= AZGAAR_PROP_COUNT) continue;
+            if (variant >= g_variantCount[speciesId]) continue;
+            RowUpdate& u = updates[updateCount];
+            u.species    = speciesId;
+            u.row        = propsVariantRow(speciesId, variant);
+            u.idxOffset  = idxBase + static_cast<u32>(idx.size());
+            u.bmin[0] = u.bmin[1] = u.bmin[2] = 1e9f;
+            u.bmax[0] = u.bmax[1] = u.bmax[2] = -1e9f;
+            appendPublishedMesh(verts,
+                                idx,
+                                vertBase,
+                                result.generated.lods[lod].bark,
+                                barkTex,
+                                false,
+                                u.bmin,
+                                u.bmax);
+            appendPublishedMesh(verts,
+                                idx,
+                                vertBase,
+                                result.generated.lods[lod].leaf,
+                                leafTex,
+                                true,
+                                u.bmin,
+                                u.bmax);
+            u.idxCount = idxBase + static_cast<u32>(idx.size()) - u.idxOffset;
+            if (u.idxCount > 0) updateCount++;
+        }
+        result.generated = {};
+        result.valid     = false;
+        if (updateCount == 0 || verts.empty() || idx.empty()) return;
+
+        utils::threadLock(&g_stateLock);
+        for (u32 i = 0; i < updateCount; i++) {
+            const RowUpdate& u = updates[i];
+            if (u.row >= g_variantTable.size()) continue;
+            engine::PropVariantRange& vr = g_variantTable[u.row];
+            vr.species                   = u.species;
+            vr.variant                   = variant;
+            vr.indexOffset               = u.idxOffset;
+            vr.indexCount                = u.idxCount;
+            for (u32 c = 0; c < 3; c++) {
+                vr.boundsMin[c] = u.bmin[c];
+                vr.boundsMax[c] = u.bmax[c];
+            }
+            vr.swayFactor = kSpecies[u.species].sway;
+            vr.playerPush = kSpecies[u.species].playerPush;
+            vr.flags      = kSpecies[u.species].flags;
+            vr.lodRole    = propsLodRole(u.species);
+            propsStoreVariantSphere(u.row, u.bmin, u.bmax);
+        }
+        utils::threadUnlock(&g_stateLock);
+
+        engine::vulkanAzgaarPropsAppendMeshes(verts.data(),
+                                              vertBase,
+                                              static_cast<u32>(verts.size()),
+                                              idx.data(),
+                                              idxBase,
+                                              static_cast<u32>(idx.size()));
+        engine::vulkanAzgaarPropsSetVariants(g_variantTable.data(),
+                                             static_cast<u32>(g_variantTable.size()));
+        g_meshVertCount += static_cast<u32>(verts.size());
+        g_meshIdxCount += static_cast<u32>(idx.size());
+        if (g_propsDebug) {
+            utils::info("azgaarProps: runtime %s variant %u published seed=0x%08x (%zu LODs)",
+                        speciesName,
+                        variant,
+                        result.seed,
+                        static_cast<size_t>(group.lodCount));
+        }
+    }
+
+    static void pollRuntimeBuild(void) {
+        RuntimeBuildJob* job = g_runtimeJob;
+        if (!job) return;
+        if (job->cancel.load(std::memory_order_relaxed)) {
+            if (job->workerStarted) {
+                pthread_join(job->worker, nullptr);
+                job->workerStarted = false;
+            }
+            delete job;
+            g_runtimeJob = nullptr;
+            return;
+        }
+        u32 slotIndex = 0;
+        bool haveSlot = false;
+        utils::threadLock(&job->readyLock);
+        if (!job->readySlots.empty()) {
+            slotIndex = job->readySlots.front();
+            job->readySlots.erase(job->readySlots.begin());
+            haveSlot = true;
+        }
+        utils::threadUnlock(&job->readyLock);
+        if (haveSlot) {
+            publishRuntimeVariant(job, slotIndex);
+            return;  // one variant per frame bounds the publish cost
+        }
+        if (job->ready.load(std::memory_order_acquire)) {
+            if (job->workerStarted) {
+                pthread_join(job->worker, nullptr);
+                job->workerStarted = false;
+            }
+            utils::info("azgaarProps: runtime pool streamed (%u variant/LOD rows)",
+                        static_cast<u32>(g_variantTable.size()));
+            delete job;
+            g_runtimeJob = nullptr;
+        }
     }
 
     // ── Per-instance culling (v2) ─────────────────────────────────────────────
@@ -2315,11 +2895,26 @@ namespace game {
 
 #define PROPS_CULL_MARGIN 40.0f  // conservative margin on frustum + caps
 #define PROPS_CULL_MOVE 8.0f     // re-cull when the camera moves more than this
-#define PROPS_CULL_ROT (5.0f * static_cast<float>(M_PI) / 180.0f)  // ... or rotates more than this
+// Whole-map global sets (settlements / landmarks) are expensive to compact
+// (~50 ms for the full map) and only their 2000 m distance caps depend on the
+// camera position.  Re-compacting every PROPS_CULL_MOVE of travel saturates a
+// pool worker and starves the frame while flying fast, so they use a much
+// larger threshold; the 2000 m cap + PROPS_CULL_MARGIN absorb the error.
+#define PROPS_CULL_GLOBAL_MOVE 64.0f
+// Re-culling every tile on every ~5 deg turn meant a tile compaction + GPU
+// upload every few frames while mouse-turning.  A wider rotation budget keeps
+// the number of re-culls low; the sweep margin below grows with it so trees
+// entering the frustum between re-culls are already in the uploaded set.
+#define PROPS_CULL_ROT (15.0f * static_cast<float>(M_PI) / 180.0f)  // ... or rotates more than this
 // Frustum sweep between re-culls: a point at distance d moves ~d*sin(ROT) under
 // a ROT rotation (plus MOVE of translation).  Inflates the per-instance frustum
-// test so distant trees stay "warm" and don't pop as the frustum sweeps.
-#define PROPS_CULL_ROT_SWEEP sinf(PROPS_CULL_ROT)
+// test so distant trees stay "warm" and don't pop as the frustum sweeps.  The
+// 1.2 factor covers one frame of rotation quantization past PROPS_CULL_ROT.
+#define PROPS_CULL_ROT_SWEEP sinf(PROPS_CULL_ROT * 1.2f)
+// A tile's compacted upload stays valid while the camera is within this
+// rotation of the camera that produced it.  Kept below PROPS_CULL_ROT so a new
+// dirty frame re-culls once instead of skipping and overshooting the sweep.
+#define PROPS_CULL_TILE_ROT (PROPS_CULL_ROT * 0.85f)
 // Upper bound on how many frames a pending cull may wait for the frustum planes
 // to stop moving (see propsCullUpdate).  Normally 1-2; the cap is the safety
 // valve so a camera that never converges bit-exactly cannot starve props.
@@ -2397,13 +2992,22 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         bool needsCull;
         u32 cullHold;  // frames a pending cull has waited for the planes to settle
         bool culling;
+        // Camera that produced the current compacted set.  Whole-map sets keep
+        // all instances within the distance caps and rely on their bucketed
+        // range AABBs for frustum culling, so rotation alone never invalidates
+        // them; only camera translation (distance caps) does.
+        float cullCamPos[3];
+        bool cullCamValid;
     };
 
     static PropsGlobalSet g_globalSet   = {};  // settlement buildings
     static PropsGlobalSet g_landmarkSet = {};  // landmarks
 
-    // One cull job (runs on the pool thread; the whole body is under g_stateLock,
-    // same lock order as the scatter job: g_stateLock → uploadLock).
+    // One cull job (runs on the pool thread).  The instance data is SNAPSHOTTED
+    // under g_stateLock and the compaction itself runs AFTER releasing it:
+    // a whole-map global compaction takes ~50 ms, and holding the lock for that
+    // long stalls the main thread inside azgaarPropsUpdate().  Lock order when
+    // both are needed: g_stateLock → uploadLock.
     struct CullJob {
         bool isGlobal;
         bool landmarks;
@@ -2471,7 +3075,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
     // start a new range) with spatially bucketed ranges so the GPU pass can
     // cull tightly per range (shadow cascades, colour/prepass frustum).
     // Returns the survivor counts via outCount / outRangeCount.
-    static const float PROPS_RANGE_CELL = 48.0f; // metres, spatial bucket side
+    static const float PROPS_RANGE_CELL = 128.0f; // metres, spatial bucket side
     struct PropsSurvivor {
         engine::PropInstance inst;
         float sx, sy, sz, sr;
@@ -2484,6 +3088,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                                  engine::PropTileRange* outRanges,
                                  const float camPos[3],
                                  const float planes[6][4],
+                                 bool clipFrustum,
                                  u32* outCount,
                                  u32* outRangeCount) {
         u32 base[AZGAAR_PROP_COUNT];
@@ -2520,6 +3125,9 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             } else if (role == 3) {
                 float m  = PROPS_LOD_FAR2_SWITCH - PROPS_LOD_CULL_MARGIN;
                 lodMinSq = m * m;
+            } else if (role == 4) {
+                float m  = PROPS_LOD_SWITCH - PROPS_LOD_CULL_MARGIN;
+                lodMinSq = m * m;
             }
             surv.clear();
             for (u32 i = c0; i < c1; i++) {
@@ -2542,7 +3150,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                     sz += inst->scale * g_variantSphereC[row * 3 + 2];
                     sr  = inst->scale * g_variantSphereR[row];
                 }
-                if (row < g_variantSphereRows) {
+                if (clipFrustum && row < g_variantSphereRows) {
                     // Distance-scaled frustum margin: covers the frustum sweep
                     // between re-culls (rotation ~d*sin(ROT), translation ~MOVE).
                     float cdx   = sx - camPos[0];
@@ -2611,11 +3219,12 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         *outRangeCount = rc;
     }
 
-    // One cull job.  The compact runs under g_stateLock (it reads the tile's
-    // instance source), the GPU upload runs WITHOUT the lock on this worker
-    // thread (non-blocking submit; the pass adopts it once its fence signals),
-    // and the compacted buffers are job-owned until the hand-over (the tile
-    // could be evicted mid-upload).
+    // One cull job.  The instance data is snapshotted under g_stateLock, the
+    // compaction runs AFTER releasing it (a whole-map global compaction takes
+    // ~50 ms and must never block the main thread), the GPU upload runs
+    // WITHOUT the lock on this worker thread (non-blocking submit; the pass
+    // adopts it once its fence signals), and the compacted buffers are
+    // job-owned until the hand-over (the tile could be evicted mid-upload).
     static void propsCullJob(void* userData) {
         CullJob* job        = (CullJob*)userData;
         double cT0          = utils::nanos();
@@ -2628,35 +3237,40 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             u32 w = 0, rc = 0;
             float aabbMin[3], aabbMax[3];
             bool valid = false;
+            std::vector<engine::PropInstance> src;
+            std::vector<engine::PropTileRange> srcRanges;
             utils::threadLock(&g_stateLock);
             if (gs->inUse && gs->culling) {
                 gs->culling = false;
                 if (gs->instanceCount > 0) {
-                    cullOut.resize(gs->instanceCount);
-                    cullRO.resize(gs->instanceCount);
-                    propsCullCompact(gs->instances.data(),
-                                     gs->ranges.data(),
-                                     gs->rangeCount,
-                                     cullOut.data(),
-                                     cullRO.data(),
-                                     job->camPos,
-                                     job->planes,
-                                     &w,
-                                     &rc);
+                    src       = gs->instances;  // snapshot; compaction runs unlocked
+                    srcRanges = gs->ranges;
                     memcpy(aabbMin, gs->aabbMin, sizeof(aabbMin));
                     memcpy(aabbMax, gs->aabbMax, sizeof(aabbMax));
                     valid = true;
-                    if (g_propsDebug) {
-                        utils::info("azgaarProps: cull %s: %u -> %u instances",
-                                    job->landmarks ? "landmarks" : "settlements",
-                                    gs->instanceCount,
-                                    w);
-                    }
                 }
             }
             utils::threadUnlock(&g_stateLock);
 
             if (valid) {
+                cullOut.resize(src.size());
+                cullRO.resize(src.size());
+                propsCullCompact(src.data(),
+                                 srcRanges.data(),
+                                 static_cast<u32>(srcRanges.size()),
+                                 cullOut.data(),
+                                 cullRO.data(),
+                                 job->camPos,
+                                 job->planes,
+                                 false,
+                                 &w,
+                                 &rc);
+                if (g_propsDebug) {
+                    utils::info("azgaarProps: cull %s: %u -> %u instances",
+                                job->landmarks ? "landmarks" : "settlements",
+                                static_cast<unsigned>(src.size()),
+                                w);
+                }
                 if (job->landmarks) {
                     engine::vulkanAzgaarPropsSetLandmarks(cullOut.data(),
                                                           w,
@@ -2678,6 +3292,8 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                     gs->cullRanges     = std::move(cullRO);
                     gs->cullCount      = w;
                     gs->cullRangeCount = rc;
+                    memcpy(gs->cullCamPos, job->camPos, sizeof(gs->cullCamPos));
+                    gs->cullCamValid = true;
                 }
                 utils::threadUnlock(&g_stateLock);
             }
@@ -2686,6 +3302,8 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             std::vector<engine::PropTileRange> cullRO;
             u32 w = 0, rc = 0;
             bool valid = false;
+            std::vector<engine::PropInstance> src;
+            std::vector<engine::PropTileRange> srcRanges;
             utils::threadLock(&g_stateLock);
             PropsTileState* tile = nullptr;
             for (u32 i = 0; i < g_tiles.size(); i++) {
@@ -2698,31 +3316,34 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             if (tile && tile->inUse && !tile->building && tile->readyStamp == job->readyStamp &&
                 tile->instanceCount > 0) {
                 tile->culling = false;
-                cullOut.resize(tile->instanceCount);
-                cullRO.resize(tile->instanceCount);
-                propsCullCompact(tile->instances.data(),
-                                 tile->ranges.data(),
-                                 tile->rangeCount,
-                                 cullOut.data(),
-                                 cullRO.data(),
-                                 job->camPos,
-                                 job->planes,
-                                 &w,
-                                 &rc);
-                valid = true;
-                if (g_propsDebug) {
-                    utils::info("azgaarProps: cull tile(%d,%d): %u -> %u instances",
-                                job->tileX,
-                                job->tileZ,
-                                tile->instanceCount,
-                                w);
-                }
+                src       = tile->instances;  // snapshot; compaction runs unlocked
+                srcRanges = tile->ranges;
+                valid     = true;
             } else if (tile) {
                 tile->culling = false;
             }
             utils::threadUnlock(&g_stateLock);
 
             if (valid) {
+                cullOut.resize(src.size());
+                cullRO.resize(src.size());
+                propsCullCompact(src.data(),
+                                 srcRanges.data(),
+                                 static_cast<u32>(srcRanges.size()),
+                                 cullOut.data(),
+                                 cullRO.data(),
+                                 job->camPos,
+                                 job->planes,
+                                 true,
+                                 &w,
+                                 &rc);
+                if (g_propsDebug) {
+                    utils::info("azgaarProps: cull tile(%d,%d): %u -> %u instances",
+                                job->tileX,
+                                job->tileZ,
+                                static_cast<unsigned>(src.size()),
+                                w);
+                }
                 engine::vulkanAzgaarPropsSetTile(job->tileX,
                                                  job->tileZ,
                                                  job->readyStamp,
@@ -2776,6 +3397,8 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         if (!t) return;
         float camPos[3] = {t->pos[0], t->pos[1], t->pos[2]};
 
+        const bool cameraCurrent = engine::cameraIsCurrent();
+
         // Dirty check: re-cull only when the camera moved / rotated enough.
         bool dirty = !g_cullCam.valid;
         if (!dirty) {
@@ -2802,9 +3425,9 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         // at load and only came back once the player rotated past the re-cull
         // threshold.
         //
-        // Track the planes frame to frame and refuse to bake a cull while they
-        // are still moving: a cull taken against a transient frustum is wrong
-        // and, for a parked camera, nothing would ever correct it again.
+        // Track the planes frame to frame: a pending corrective cull waits
+        // while the UBO planes are still settling (see the hold below), so a
+        // cull never bakes a transient frustum.
         static float s_prevPlanes[6][4];
         static bool s_prevPlanesValid = false;
         bool planesStable = true;
@@ -2823,6 +3446,14 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             for (int c = 0; c < 4; c++) s_prevPlanes[i][c] = planes[i][c];
         }
         s_prevPlanesValid = true;
+        // A stale camera (UBO planes not matching the transform, e.g. the
+        // first gameplay frame or a teleport) invalidates the cull.  Normal
+        // camera motion is handled by the dirty thresholds above: treating
+        // every moving frame as "planes changed" forced a re-cull of every
+        // tile and both global sets on every mouse-look frame.
+        if (!cameraCurrent) planesStable = false;
+        const bool planesChanged = !cameraCurrent;
+        if (planesChanged) dirty = true;
         float tileSize = ht->tileSizeMeters;
         float yMax = (g_world && g_world->maxLandHeightM > 0.0f) ? g_world->maxLandHeightM + 64.0f
                                                                  : 64.0f;
@@ -2833,6 +3464,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             PropsTileState* tile = &g_tiles[k];
             if (!tile->inUse || tile->building || tile->instanceCount == 0 || tile->culling)
                 continue;
+            if (planesChanged) tile->needsCull = true;
             if (!dirty && !tile->needsCull) continue;
             bool resident = false;
             for (u32 v = 0; v < n; v++) {
@@ -2899,7 +3531,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                 float dyaw = cam->yaw - tile->cullYaw;
                 float dpit = cam->pitch - tile->cullPitch;
                 if (fx * fx + fy * fy + fz * fz <= PROPS_CULL_MOVE * PROPS_CULL_MOVE &&
-                    dyaw * dyaw + dpit * dpit <= PROPS_CULL_ROT * PROPS_CULL_ROT) {
+                    dyaw * dyaw + dpit * dpit <= PROPS_CULL_TILE_ROT * PROPS_CULL_TILE_ROT) {
                     tile->needsCull = false;
                     continue;
                 }
@@ -2933,7 +3565,21 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         for (u32 s = 0; s < 2; s++) {
             PropsGlobalSet* gs = sets[s];
             if (!gs->inUse || gs->instanceCount == 0 || gs->culling) continue;
+            if (planesChanged) gs->needsCull = true;
             if (!dirty && !gs->needsCull) continue;
+            // Rotation does not change the distance caps, and the compacted
+            // set's bucketed range AABBs handle frustum culling on the GPU, so
+            // a whole-map set only needs a new compact when the camera moved.
+            // The threshold is much larger than the per-tile one: compacting a
+            // whole-map set costs ~50 ms, and re-doing it every few metres of
+            // camera travel (fast flight) keeps a worker saturated.
+            if (!gs->needsCull && gs->cullCamValid) {
+                float dx = camPos[0] - gs->cullCamPos[0];
+                float dy = camPos[1] - gs->cullCamPos[1];
+                float dz = camPos[2] - gs->cullCamPos[2];
+                if (dx * dx + dy * dy + dz * dz <= PROPS_CULL_GLOBAL_MOVE * PROPS_CULL_GLOBAL_MOVE)
+                    continue;
+            }
             float bmin[3] = {gs->aabbMin[0] - PROPS_CULL_MARGIN,
                              gs->aabbMin[1] - PROPS_CULL_MARGIN,
                              gs->aabbMin[2] - PROPS_CULL_MARGIN};
@@ -2971,6 +3617,8 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                     }
                 }
                 gs->needsCull = false;
+                memcpy(gs->cullCamPos, camPos, sizeof(gs->cullCamPos));
+                gs->cullCamValid = true;
                 continue;
             }
             if (propsAabbInsideFrustum(bmin, bmax, planes) &&
@@ -3033,6 +3681,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         gs->cullRanges.clear();
         gs->cullCount      = instanceCount;
         gs->cullRangeCount = rangeCount;
+        gs->cullCamValid   = false;
         gs->inUse          = true;
         gs->needsCull      = true;
         gs->culling        = false;
@@ -3080,6 +3729,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         float planes[6][4];  // build-time frustum planes (cull capture)
         float yaw, pitch;    // build-time camera rotation (cull capture)
         bool havePlanes;     // false when no camera was available at enqueue
+        bool planesCurrent;  // captured planes match the camera transform
     };
 
     static void propsScatterJob(void* userData) {
@@ -3437,7 +4087,9 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                         // Flat-card species (conifer) have no texture and take the
                         // tint as albedo directly, so they must keep it raw.
                         const TreeSpeciesSpec* ts = propsTreeSpec(sp, 0);
-                        if (ts && ts->leafTex >= 0) propsCanopyTintToTexture(inst.color);
+                        if ((ts && ts->leafTex >= 0) || azgaarPropsGlbHas(g_propGlb, sp, 0) ||
+                            g_runtimeTextured[sp])
+                            propsCanopyTintToTexture(inst.color);
                     }
                     inst.phase =
                         propsRand(tileSeed, tx, tz, 0xE4) * 2.0f * static_cast<float>(M_PI);
@@ -3625,37 +4277,49 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             }
         }
 
-        std::vector<engine::PropInstance> cullOut;
-        std::vector<engine::PropTileRange> cullRO;
-        u32 cullW = 0, cullRC = 0;
-        if (job->havePlanes && n > 0) {
-            cullOut.resize(n);
-            cullRO.resize(n);
+        // Scatter-time cull: when the captured camera frustum is current, compact
+        // the tile before uploading instead of uploading the full set and drawing
+        // it unculled until the corrective cull lands (a full tile of instances
+        // costs tens of ms per frame in depth/props/shadow while flying fast).
+        // The sweep margins inside propsCullCompact cover camera motion up to the
+        // next re-cull, and the cull camera stored below lets propsCullUpdate keep
+        // the compacted set until the camera moves past PROPS_CULL_MOVE.  With a
+        // stale UBO (load, teleport) the full set is uploaded and needsCull is
+        // left set so the per-frame cull replaces it once the planes settle.
+        std::vector<engine::PropInstance> uploadInsts;
+        std::vector<engine::PropTileRange> uploadRanges;
+        u32 uploadCount       = n;
+        u32 uploadRangeCount  = pairCount;
+        bool scatterCullValid = false;
+        if (job->planesCurrent && n > 0) {
+            uploadInsts.resize(static_cast<size_t>(n));
+            // Bucketing emits one range per spatial cell, so the range capacity
+            // must cover the survivor count (not the scatter range count).
+            uploadRanges.resize(static_cast<size_t>(n));
+            u32 w = 0, rc = 0;
             propsCullCompact(grouped.data(),
                              rangesArr.data(),
                              pairCount,
-                             cullOut.data(),
-                             cullRO.data(),
+                             uploadInsts.data(),
+                             uploadRanges.data(),
                              job->camPos,
                              job->planes,
-                             &cullW,
-                             &cullRC);
-            engine::vulkanAzgaarPropsSetTile(job->tileX,
-                                             job->tileZ,
-                                             job->readyStamp,
-                                             cullOut.data(),
-                                             cullW,
-                                             cullRO.data(),
-                                             cullRC);
-        } else {
-            engine::vulkanAzgaarPropsSetTile(job->tileX,
-                                             job->tileZ,
-                                             job->readyStamp,
-                                             grouped.data(),
-                                             n,
-                                             rangesArr.data(),
-                                             pairCount);
+                             true,
+                             &w,
+                             &rc);
+            uploadInsts.resize(w);
+            uploadRanges.resize(rc);
+            uploadCount      = w;
+            uploadRangeCount = rc;
+            scatterCullValid = true;
         }
+        engine::vulkanAzgaarPropsSetTile(job->tileX,
+                                         job->tileZ,
+                                         job->readyStamp,
+                                         scatterCullValid ? uploadInsts.data() : grouped.data(),
+                                         uploadCount,
+                                         scatterCullValid ? uploadRanges.data() : rangesArr.data(),
+                                         uploadRangeCount);
 
         utils::threadLock(&g_stateLock);
         PropsTileState* tile = nullptr;
@@ -3675,31 +4339,20 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
                 tile->perSpecies[s] = perSpecies[s];
             }
-            if (job->havePlanes && !cullOut.empty()) {
-                tile->cullInstances  = std::move(cullOut);
-                tile->cullRanges     = std::move(cullRO);
-                tile->cullCount      = cullW;
-                tile->cullRangeCount = cullRC;
-                memcpy(tile->cullCamPos, job->camPos, sizeof(tile->cullCamPos));
+            tile->cullInstances.clear();
+            tile->cullRanges.clear();
+            tile->cullCount      = uploadCount;
+            tile->cullRangeCount = uploadRangeCount;
+            tile->needsCull      = !scatterCullValid;
+            tile->cullHold       = 0;
+            tile->cullCamValid   = false;
+            if (scatterCullValid) {
+                tile->cullInstances = std::move(uploadInsts);
+                tile->cullRanges    = std::move(uploadRanges);
+                memcpy(tile->cullCamPos, job->camPos, sizeof(job->camPos));
                 tile->cullYaw      = job->yaw;
                 tile->cullPitch    = job->pitch;
                 tile->cullCamValid = true;
-                // Keep the cull pending on purpose.  The planes captured at
-                // scatter-enqueue time can be a frame stale (see propsCullUpdate),
-                // and a tile scattered during load would otherwise keep a wrong
-                // visible set forever while the camera is parked.  This upload is
-                // provisional; propsCullUpdate replaces it with a per-frame cull
-                // once the planes settle.
-                tile->needsCull    = true;
-                tile->cullHold     = 0;
-            } else {
-                tile->cullInstances.clear();
-                tile->cullRanges.clear();
-                tile->cullCount      = tile->instanceCount;
-                tile->cullRangeCount = tile->rangeCount;
-                tile->needsCull      = true;
-                tile->cullHold       = 0;
-                tile->cullCamValid   = false;
             }
             tile->building = false;
             if (g_propsDebug) {
@@ -3713,13 +4366,6 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                     tile->perSpecies[AZGAAR_PROP_GRASS_TUFT],
                     tile->perSpecies[AZGAAR_PROP_CONIFER],
                     tile->perSpecies[AZGAAR_PROP_DECIDUOUS]);
-                if (job->havePlanes && cullW != total) {
-                    utils::info("azgaarProps: tile(%d,%d) scatter-cull %u -> %u instances",
-                                job->tileX,
-                                job->tileZ,
-                                total,
-                                cullW);
-                }
             }
         }
         utils::threadUnlock(&g_stateLock);
@@ -3817,6 +4463,9 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         g_world         = world;
         g_propsDebug    = getenv("ENGINE_AZGAAR_PROPS_DEBUG") != nullptr;
         g_propsDisabled = getenv("ENGINE_AZGAAR_PROPS_DISABLED") != nullptr;
+        g_runtimeAsync  = true;
+        if (const char* async = getenv("ENGINE_PROCTREE_ASYNC"); async && *async)
+            g_runtimeAsync = atoi(async) != 0;
 
         // Map seed for deterministic scatter (FNV-1a of the map name, same as the
         // heightmap detail seed).
@@ -3825,19 +4474,43 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             h ^= static_cast<u32>(static_cast<unsigned char>(*p));
             h *= 16777619u;
         }
-        g_mapSeed = h ? h : 1u;
+        // A new seed on every game load changes both the generated tree shapes
+        // and the variant chosen at each world position. The seed remains fixed
+        // for the whole load, so tile eviction/regeneration is still deterministic.
+        u32 loadSeed = utils::randomU32() ^ static_cast<u32>(utils::nanos());
+        if (const char* fixed = getenv("ENGINE_PROCTREE_SEED"); fixed && *fixed)
+            loadSeed = static_cast<u32>(strtoul(fixed, nullptr, 0));
+        g_mapSeed = h ^ loadSeed;
+        if (g_mapSeed == 0) g_mapSeed = 1;
+
+        g_treeVariantLimit = 8;
+        if (const char* count = getenv("ENGINE_PROCTREE_VARIANTS"); count && *count) {
+            const u32 requested = static_cast<u32>(strtoul(count, nullptr, 0));
+            if (requested > 0) g_treeVariantLimit = requested < kTreeVariants ? requested : kTreeVariants;
+        }
+        g_fallbackVariantLimit = g_treeVariantLimit;
+        if (g_runtimeAsync && !getenv("ENGINE_PROCTREE_DISABLE_RUNTIME") &&
+            g_fallbackVariantLimit > 4)
+            g_fallbackVariantLimit = 4;
+        utils::info("azgaarProps: load seed=0x%08x, runtime variants=%u",
+                    g_mapSeed,
+                    g_treeVariantLimit);
 
         precomputeBiomeSpecies(world, g_biomeSpecies, AZGAAR_PROPS_MAX_BIOMES);
         roadHashBuild(&g_roadHash, world, 20.0f);
 
         // Build the merged species-mesh buffer + variant table, push to the engine pass.
+        // `vCap`/`iCap` reserve arena headroom for the runtime variants that
+        // stream in from the background worker via AppendMeshes.
         std::vector<engine::PropsVertex> verts;
         std::vector<u32> idx;
-        std::vector<engine::PropVariantRange> variants;
-        u32 vCount = 0, iCount = 0, variantCount = 0;
-        buildAllMeshes(variants, variantCount, vCount, iCount, verts, idx);
-        engine::vulkanAzgaarPropsSetMeshes(verts.data(), vCount, idx.data(), iCount);
-        engine::vulkanAzgaarPropsSetVariants(variants.data(), variantCount);
+        u32 vCount = 0, vCap = 0, iCount = 0, iCap = 0, variantCount = 0;
+        g_variantTable.clear();
+        buildAllMeshes(g_variantTable, variantCount, vCount, vCap, iCount, iCap, verts, idx);
+        engine::vulkanAzgaarPropsSetMeshes(verts.data(), vCount, vCap, idx.data(), iCount, iCap);
+        engine::vulkanAzgaarPropsSetVariants(g_variantTable.data(), variantCount);
+        g_meshVertCount = vCount;
+        g_meshIdxCount  = iCount;
 
         // Give the pass' per-tile frustum cull a Y range that covers this world's
         // terrain (its default [-20, 40] m wrongly culls whole tiles whenever the
@@ -3851,6 +4524,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         // pool kills the workers of every pool, see azgaarPropsDestroy).
         if (!g_pool) g_pool = utils::threadPoolInit(3);
         g_initialized = true;
+        startRuntimeBuild();
         utils::info("azgaarProps: variant table built: %u rows", variantCount);
         if (g_propsDebug) {
             utils::info(
@@ -3866,6 +4540,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
 
     void azgaarPropsUpdate(void) {
         if (!g_initialized || !g_world) return;
+        pollRuntimeBuild();
         static int hitchOn = -1;
         if (hitchOn < 0) hitchOn = getenv("ENGINE_HITCH_DEBUG") != nullptr;
         u32 enqNew = 0, enqStale = 0;
@@ -3980,6 +4655,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                         job->yaw        = camYaw;
                         job->pitch      = camPitch;
                         job->havePlanes = havePlanes;
+                        job->planesCurrent = havePlanes && engine::cameraIsCurrent();
                         utils::threadPoolAddWork(g_pool, propsScatterJob, job);
                         if (reason == 1)
                             enqNew++;
@@ -4030,6 +4706,19 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
     }
 
     void azgaarPropsDestroy(void) {
+        if (g_runtimeJob) {
+            g_runtimeJob->cancel.store(true, std::memory_order_relaxed);
+            if (g_runtimeJob->workerStarted) {
+                pthread_join(g_runtimeJob->worker, nullptr);
+                g_runtimeJob->workerStarted = false;
+            }
+            delete g_runtimeJob;
+            g_runtimeJob = nullptr;
+        }
+        g_runtimeAsync = true;
+        g_variantTable.clear();
+        g_meshVertCount = 0;
+        g_meshIdxCount  = 0;
         if (g_pool) {
             utils::threadPoolWait(g_pool);
         }
@@ -4050,7 +4739,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         g_roadHash = RoadHash{};
 
         engine::vulkanAzgaarPropsClearAll();
-        engine::vulkanAzgaarPropsSetMeshes(nullptr, 0, nullptr, 0);
+        engine::vulkanAzgaarPropsSetMeshes(nullptr, 0, 0, nullptr, 0, 0);
         engine::vulkanAzgaarPropsSetVariants(nullptr, 0);
         engine::VulkanAzgaarPropsData off = {
             .wind    = {0, 0, 0, 0},
@@ -4062,6 +4751,9 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         g_variantSphereC.clear();
         g_variantSphereR.clear();
         g_variantSphereRows = 0;
+        azgaarPropsGlbClear(g_propGlb);
+        g_procTreeRuntime.shutdown();
+        memset(g_runtimeTextured, 0, sizeof(g_runtimeTextured));
 
         g_world       = nullptr;
         g_initialized = false;

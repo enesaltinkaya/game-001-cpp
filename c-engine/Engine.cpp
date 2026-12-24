@@ -95,6 +95,26 @@ void engineStart(void) {
         utils::timerEnd();
         frameLogEndFrame();
 
+        // Optional periodic performance log: ENGINE_LOG_FPS=1 writes to the
+        // regular game.log through utils::info, at most 10 times per second.
+        {
+            static int logFpsGpu = -1;
+            static double lastLog = 0;
+            if (logFpsGpu < 0) {
+                const char* env = getenv("ENGINE_LOG_FPS");
+                logFpsGpu = env && *env && atoi(env) != 0;
+                lastLog = utils::nanos();
+            }
+            if (logFpsGpu) {
+                double now = utils::nanos();
+                if (now - lastLog >= BILLION / 10.0) {
+                    lastLog = now;
+                    utils::info("PERF: fps=%.2f gpu_frame_time=%.3f ms",
+                                utils::timer.fps, renderer.rendererElapsedGpu / MILLION);
+                }
+            }
+        }
+
         if (frameTimesLogging)
             frameTimeSamples.push_back({utils::timer.timeSinceStart / BILLION, utils::timer.frameTime, utils::timer.elapsed, renderer.rendererElapsedGpu});
 

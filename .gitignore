@@ -56,6 +56,15 @@ out
 !screenshot.md
 
 models/
+
+# Offline ProcThreeTree vegetation assets (other generated models stay ignored).
+!c-game/data/pak_1/models/
+c-game/data/pak_1/models/*
+!c-game/data/pak_1/models/props/
+c-game/data/pak_1/models/props/*
+!c-game/data/pak_1/models/props/treegen/
+!c-game/data/pak_1/models/props/treegen/*.glb
+
 *.dat
 *.spv.debug
 *.spv.release

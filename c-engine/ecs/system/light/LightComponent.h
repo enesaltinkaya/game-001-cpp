@@ -28,7 +28,7 @@ typedef struct DirectionalLightUbo {
     vec4 direction; /* xyz: direction, w: intensity */
     vec4 color;     /* rgb: color, w: unused */
     vec4 ambient;   /* rgb: ambient color, w: unused */
-    vec4 padding;   /* std430 alignment */
+    vec4 skyParams; /* x: night factor (0 = day, 1 = night) */
 } DirectionalLightUbo;
 
 #define SHADOW_CASCADE_COUNT 4

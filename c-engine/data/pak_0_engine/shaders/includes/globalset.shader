@@ -60,7 +60,7 @@ struct DirectionalLight {
     vec4 direction;   // xyz: direction, w: intensity
     vec4 color;       // rgb: color, w: unused
     vec4 ambient;     // rgb: ambient color, w: unused
-    vec4 padding;     // for std430 alignment
+    vec4 skyParams;   // x: night factor (0 = day, 1 = night), yzw: unused
 };
 
 #define MAX_GPU_LIGHTS 1024
@@ -156,6 +156,8 @@ struct TerrainData {
 };
 
 #define MAX_CAMERA_OCCLUDERS 16
+// Must match MAX_SILHOUETTE_ENTITIES in renderer/vulkan/scene/VulkanScene.h.
+#define MAX_SILHOUETTE_ENTITIES 8
 #define CAMERA_OCCLUDER_ACTIVE_ALPHA 0.9999
 #define CAMERA_OCCLUDER_OPAQUE_UNDERLAY_ALPHA 0.75
 

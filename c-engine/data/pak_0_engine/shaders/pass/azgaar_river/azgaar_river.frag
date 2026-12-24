@@ -21,6 +21,7 @@ layout(location = 0) out vec4 outColor;  // sceneColor (HDR, R16G16B16A16)
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
+#include "../../includes/sky.shader"
 #include "../../includes/forwardplus.shader"
 
 // ── Push constants (must match RiverPushConstants in VulkanAzgaarRiverPass.c) ─
@@ -34,29 +35,7 @@ layout(push_constant) uniform RiverPushConstants {
     float projM11;
 } pc;
 
-// Procedural sky (identical to skybox.frag / water.frag)
-vec3 sampleAnalyticSky(vec3 worldDir) {
-    vec3 zenithColor  = vec3(0.15, 0.35, 0.75);
-    vec3 horizonColor = vec3(0.55, 0.75, 0.95);
-    vec3 groundColor  = vec3(0.25, 0.28, 0.32);
-
-    float t = clamp(worldDir.y, 0.0, 1.0);
-    float skyMix = pow(t, 0.5);
-    vec3 skyColor = mix(horizonColor, zenithColor, skyMix);
-    float groundFade = smoothstep(0.0, -0.15, worldDir.y);
-    skyColor = mix(skyColor, groundColor, groundFade);
-
-    vec3 sunDir = normalize(-sceneBuffer.directionalLight.direction.xyz);
-    float sunDot = max(dot(worldDir, sunDir), 0.0);
-    // Same small, crisp disc as sky.shader (shared look).
-    float sunDisc = smoothstep(0.99985, 0.99995, sunDot);
-    float sunGlow = pow(sunDot, 256.0) * 0.2;
-    vec3 sunColor = sceneBuffer.directionalLight.color.rgb
-                  * sceneBuffer.directionalLight.direction.w;
-    skyColor += sunDisc * sunColor * 8.0;
-    skyColor += sunGlow * sunColor;
-    return skyColor;
-}
+// Procedural sky (shared with skybox.frag / water.frag — includes/sky.shader)
 
 void main() {
     float time = float(sceneBuffer.time) / 1000.0;
@@ -90,7 +69,7 @@ void main() {
 
     // ── Sky reflection + sun specular ─────────────────────────────────────
     vec3 reflectDir = reflect(-V, N);
-    vec3 skyRefl = sampleAnalyticSky(reflectDir);
+    vec3 skyRefl = skyEvaluate(reflectDir);
     vec3 sunDir = normalize(-sceneBuffer.directionalLight.direction.xyz);
     vec3 sunColor = sceneBuffer.directionalLight.color.rgb
                   * sceneBuffer.directionalLight.direction.w;
@@ -104,6 +83,9 @@ void main() {
     // opaque scene is handled by the depth-test-only render attachment in the
     // pass (see VulkanAzgaarRiverPass.c), which fixes the "always on top" bug.
     vec3 waterColor = vec3(0.16, 0.24, 0.22);
+    // Dim the unlit bed tint at night so the river does not glow in the dark.
+    float night = clamp(sceneBuffer.directionalLight.skyParams.x, 0.0, 1.0);
+    waterColor *= mix(1.0, 0.08, night);
 
     // Compose
     vec3 color = mix(waterColor, skyRefl, fresnel) + sunSpecular;

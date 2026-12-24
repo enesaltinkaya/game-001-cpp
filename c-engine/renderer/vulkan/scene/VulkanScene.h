@@ -46,6 +46,11 @@ struct SceneDrawIndexedCommand {
 #define DRAW_FLAG_TRANSPARENT  2u
 #define DRAW_FLAG_SKINNED      4u
 
+// Entities that stay visible when geometry hides them from the camera
+// (WoW-style player silhouette).  Entity ids are scene-local, so the list is
+// stored per VulkanScene and mirrored in the culling / silhouette shaders.
+#define MAX_SILHOUETTE_ENTITIES 8
+
 struct VulkanScene {
     // Geometry buffers
     VulkanBuffer vertexBuffer;   // SceneVertex[]
@@ -100,6 +105,11 @@ struct VulkanScene {
     u32 totalVertices;
     u32 totalIndices;
     u32 totalDraws;
+
+    // Scene-local mesh entities drawn as a black silhouette where geometry
+    // occludes them (see vulkanSceneSetSilhouetteEntity).
+    u32 silhouetteEntities[MAX_SILHOUETTE_ENTITIES];
+    u32 silhouetteEntityCount;
 };
 
 void vulkanSceneCreate(struct Scene* scene);
@@ -110,4 +120,7 @@ void vulkanSceneUploadTransform(struct Scene* scene,
 void vulkanSceneFlushTransforms(struct VulkanScene* vs);
 void vulkanSceneInitSkinning(struct Scene* scene);
 void vulkanSceneFlushJoints(struct Scene* scene);
+// Collect the mesh entities in the subtree rooted at entityId and mark them as
+// silhouette targets (occluded fragments draw black over the occluder).
+void vulkanSceneSetSilhouetteEntity(struct Scene* scene, u32 entityId);
 }  // namespace engine

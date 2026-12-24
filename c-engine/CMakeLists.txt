@@ -14,6 +14,9 @@ target_include_directories(c-engine PUBLIC ${thirdparty}/openexr/git/${platform_
 # zstd.h is included by pch.h; the bundled headers must be on the path
 # everywhere (Linux only worked via the system /usr/include copy).
 target_include_directories(c-engine PUBLIC ${thirdparty}/zstd/git/lib)
+target_include_directories(c-engine PUBLIC ${thirdparty}/quickjs)
+
+target_link_libraries(c-engine PUBLIC ${thirdparty}/quickjs/libquickjs.a)
 
 if (WIN32)
     target_include_directories(c-engine PUBLIC /home/enes/Sdks/VulkanSDK-win/1.4.313.0/Include/)

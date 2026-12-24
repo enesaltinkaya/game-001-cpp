@@ -36,6 +36,8 @@ typedef struct CullingPushConstants {
     u64 visibilityBufferAddress;
     u32 maxDrawInstances;
     u32 hizTextureIndex;
+    u32 silhouetteCount;
+    u32 silhouetteEntities[MAX_SILHOUETTE_ENTITIES];
 } CullingPushConstants;
 
 static void recreatePipeline(void) {
@@ -103,6 +105,12 @@ static void dispatchCulling(VulkanCommand* cmd, VulkanScene* vs, u32 fi) {
         .maxDrawInstances           = vs->totalDraws,
         .hizTextureIndex            = hizIdx,
     };
+    pc.silhouetteCount = vs->silhouetteEntityCount < MAX_SILHOUETTE_ENTITIES
+                             ? vs->silhouetteEntityCount
+                             : MAX_SILHOUETTE_ENTITIES;
+    for (u32 i = 0; i < pc.silhouetteCount; i++) {
+        pc.silhouetteEntities[i] = vs->silhouetteEntities[i];
+    }
     vulkanPush(cmd, &cullingPipe, sizeof(pc), &pc);
 
     int groupCount = (vs->totalDraws + 63) / 64;

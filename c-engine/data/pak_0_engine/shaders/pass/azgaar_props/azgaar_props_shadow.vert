@@ -32,8 +32,9 @@ layout(push_constant) uniform PropShadowPush {
     vec4  boundsMin;    // xyz = local AABB min (metres), w unused
     vec4  boundsMax;    // xyz = local AABB max (metres), w unused
     float swayFactor;   // 0..1, how much this species sways
-    float lodRole;      // 0 = near LOD, 1 = far LOD, 2 = no LOD (always visible), 3 = far2 LOD
+    float lodRole;      // 0 near, 1 far, 2 always, 3 far2, 4 far-only
     uint  cascadeIndex; // selects sceneBuffer.shadow.shadowViewProjection[i]
+    float playerPush;   // 0..1, reaction to the player brushing past (0 = trees)
 } pc;
 
 void main() {
@@ -45,7 +46,8 @@ void main() {
     else if (pc.lodRole < 1.5) visible = (dist >= sceneBuffer.props.lod.x &&
                                           dist <  sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far
     else if (pc.lodRole < 2.5) visible = 1.0;                                          // no LOD
-    else                       visible = (dist >= sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far2
+    else if (pc.lodRole < 3.5) visible = (dist >= sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far2
+    else                       visible = (dist >= sceneBuffer.props.lod.x) ? 1.0 : 0.0; // far-only
     float visScale = (visible < 0.5) ? 0.0 : 1.0;
 
     vec3 local = inPosition * (inScale * visScale);
@@ -75,7 +77,8 @@ void main() {
     vec4  player = sceneBuffer.props.playerPos;
     float pDist  = length(vec3(inPos) - player.xyz);
     float pFall  = 1.0 - smoothstep(0.0, PROPS_PLAYER_REACH, pDist);
-    float pAmp   = (PROPS_PLAYER_BASE + PROPS_PLAYER_SPEED_SCALE * player.w) * pFall * swayW;
+    float pAmp   = (PROPS_PLAYER_BASE + PROPS_PLAYER_SPEED_SCALE * player.w) * pFall * swayW *
+                   pc.playerPush;
     vec2  pDir   = (inPos.xz - player.xz) / max(pDist, 1e-3);
     worldPos.xz += pDir * pAmp;
 

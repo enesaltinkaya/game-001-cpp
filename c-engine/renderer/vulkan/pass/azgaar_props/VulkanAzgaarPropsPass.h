@@ -7,11 +7,16 @@
 // textures[id] in the global set 0 (see globalset.shader).
 #define NO_PROPS_TEX 0xFFFFFFFFu
 
-// Props vertex = SceneVertex (56 B) + a per-vertex texture-array index (4 B)
+// Props vertex = position/normal/uv + a per-vertex texture-array index (4 B)
 // + a per-vertex part color (12 B).  The index selects the base-color
 // texture in the global descriptor set 0, which the props pipeline already
 // binds (vulkanCreatePipe auto-includes globalSet0.layout).  Procedural
 // species use NO_PROPS_TEX.
+//
+// The tangent/joints/weights slots SceneVertex carries are not read by any
+// props shader (the pass is instanced vegetation, no skinning, no normal
+// maps), so they are omitted: the compact 48 B stride cuts vertex fetch
+// bandwidth by a third on a pass that draws millions of instanced triangles.
 //
 // `color` is a per-part albedo multiplier: white (1,1,1) marks a part as
 // "tintable" (receives the per-instance biome tint, e.g. leaves); a baked
@@ -20,14 +25,11 @@ namespace engine {
 typedef struct PropsVertex {
     float position[3];   // 12 bytes
     float normal[3];     // 12 bytes
-    float tangent[4];    // 16 bytes
     float uv[2];         // 8 bytes
-    uint32_t joints;     // 4 bytes
-    uint32_t weights;    // 4 bytes
     uint32_t texId;      // 4 bytes — texture-array index (NO_PROPS_TEX = none)
     float color[3];      // 12 bytes — per-part colour (white = tintable)
-} PropsVertex;          // 72 bytes
-static_assert(sizeof(PropsVertex) == 72, "PropsVertex must be 72 bytes");
+} PropsVertex;           // 48 bytes
+static_assert(sizeof(PropsVertex) == 48, "PropsVertex must be 48 bytes");
 
 /*
  * VulkanAzgaarPropsPass
@@ -83,7 +85,11 @@ typedef struct PropVariantRange {
     float boundsMax[3];
     float swayFactor;
     u32   flags;   // bit 0 = alpha-test (flowers)
-    u32   lodRole; // 0 = near LOD, 1 = far LOD, 2 = no LOD (always visible)
+    u32   lodRole; // 0 near, 1 far, 2 always, 3 far2, 4 far-only
+    // 0..1 reaction to the player brushing past (0 = trees / rigid props).
+    // Independent of swayFactor: trees sway in the wind but are not pushed by
+    // a person running against them.
+    float playerPush;
 } PropVariantRange;
 
 // Within a tile's instance array, instances are grouped by (species, variant).
@@ -114,13 +120,23 @@ extern VulkanAzgaarPropsPass vulkanAzgaarPropsPass;
 
 // ── Mesh + variant table (uploaded once per world load, or never for non-Azgaar
 //    scenes) ─────────────────────────────────────────────────────────
-// `verts` / `idx` are the merged species-mesh buffers (SceneVertex[] / u32[]).
-// `variants` / `variantCount` is the flat per-(species, variant) metadata table
-// (bounds, sway, mesh sub-ranges).  Re-uploading replaces the previous mesh +
-// table.
-void vulkanAzgaarPropsSetMeshes(const void* verts, u32 vertCount,
-                                const void* idx, u32 idxCount);
+// `verts` / `idx` are the merged species-mesh buffers (PropsVertex[] / u32[]).
+// `vertCapacity` / `idxCapacity` reserve room for variants appended later via
+// vulkanAzgaarPropsAppendMeshes (runtime ProcThreeTree variants stream in while
+// the world is already running).  `variants` / `variantCount` is the flat
+// per-(species, variant) metadata table (bounds, sway, mesh sub-ranges).
+void vulkanAzgaarPropsSetMeshes(const void* verts, u32 vertCount, u32 vertCapacity,
+                                const void* idx, u32 idxCount, u32 idxCapacity);
 void vulkanAzgaarPropsSetVariants(const PropVariantRange* variants, u32 variantCount);
+
+// Append one variant's geometry at the end of the merged mesh arena.  The
+// offsets must equal the arena's current used vertex/index counts and the
+// indices must already be absolute vertex indices into the arena.  The copy is
+// submitted on the graphics queue without waiting: submission order guarantees
+// it lands before this frame's draws.  The arena grows on demand (old buffers
+// are retired for FRAMES_IN_FLIGHT frames).
+void vulkanAzgaarPropsAppendMeshes(const void* verts, u32 vertOffset, u32 vertCount,
+                                   const void* idx, u32 idxOffset, u32 idxCount);
 
 // ── Per-tile instance buffers (uploaded by the game after a scatter job) ──
 // Enqueues a thread-safe upload consumed on the render thread.  `instances` /

@@ -5,6 +5,9 @@
 
 layout(local_size_x = 64) in;
 
+#include "../../includes/utils.shader"
+#include "../../includes/globalset.shader"
+
 layout(push_constant) uniform PushConstants {
     uint64_t drawInstanceBufferAddress;
     uint64_t transformBufferAddress;
@@ -20,10 +23,9 @@ layout(push_constant) uniform PushConstants {
     uint64_t visibilityBufferAddress;
     uint maxDrawInstances;
     uint hizTextureIndex;
+    uint silhouetteCount;
+    uint silhouetteEntities[MAX_SILHOUETTE_ENTITIES];
 };
-
-#include "../../includes/utils.shader"
-#include "../../includes/globalset.shader"
 
 TransformBufferRef transformBuffer = TransformBufferRef(transformBufferAddress);
 
@@ -204,11 +206,24 @@ void main() {
     bool isDoubleSided       = (inst.flags & DRAW_FLAG_DOUBLE_SIDED) != 0u;
     bool rendersTransparent  = isTransparent || isCameraOccluder;
 
+    // Silhouette targets (e.g. the player) must stay in the draw list even
+    // when something occludes them: the silhouette pass draws the occluded
+    // fragments over the occluder.  Never reject them with Hi-Z.
+    bool isSilhouette = false;
+    uint silhouetteEntityCount = min(silhouetteCount, uint(MAX_SILHOUETTE_ENTITIES));
+    for (uint i = 0u; i < silhouetteEntityCount; i++) {
+        if (silhouetteEntities[i] == inst.entity) {
+            isSilhouette = true;
+            break;
+        }
+    }
+
     // Skip HiZ occlusion culling for shadow casters and transparent camera
     // occluders.  Camera occluders must always reach OIT so they can fade
     // instead of disappearing behind the previous frame's depth pyramid.
     bool needsShadow = isInAnyShadowCascade(worldCenter, worldRadius);
-    if (!needsShadow && !rendersTransparent && hizOcclusionCull(worldCenter, worldRadius)) {
+    if (!needsShadow && !rendersTransparent && !isSilhouette &&
+        hizOcclusionCull(worldCenter, worldRadius)) {
         visBuf.flags[instanceIndex] = 2u;  // occlusion-rejected, retry in phase 2
         return;
     }

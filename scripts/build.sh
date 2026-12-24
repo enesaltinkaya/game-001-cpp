@@ -17,6 +17,7 @@ if [ ! -d "$BUILD_DIR" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null)" != "$ASAN_FLAG"
     cmake -GNinja -DCMAKE_BUILD_TYPE=Debug -DENGINE_ASAN=$ASAN_FLAG -S "$ROOT" -B "$BUILD_DIR"
     echo "$ASAN_FLAG" > "$STAMP_FILE"
 fi
+"$SCRIPTS/build-quickjs.sh"
 cmake --build "$BUILD_DIR"
 
 # ── Pak + shader pipeline ───────────────────────────────────────────────────

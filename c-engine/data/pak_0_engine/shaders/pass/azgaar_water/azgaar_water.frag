@@ -26,6 +26,7 @@ layout(location = 0) out vec4 outColor;  // sceneColor (HDR, R16G16B16A16)
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
+#include "../../includes/sky.shader"
 #include "../../includes/forwardplus.shader"
 
 // ── Push constants (must match WaterPushConstants in VulkanAzgaarWaterPass.c) ─
@@ -67,31 +68,9 @@ vec3 terrainPosAtPixel() {
     return (sceneBuffer.cameras[0].invView * vec4(viewPos, 1.0)).xyz;
 }
 
-// ── Procedural sky gradient + sun disc (mirrors skybox.frag) ────────────
-// Extracted so water and skybox sample identical sky.
-vec3 sampleAnalyticSky(vec3 worldDir) {
-    vec3 zenithColor  = vec3(0.15, 0.35, 0.75);
-    vec3 horizonColor = vec3(0.55, 0.75, 0.95);
-    vec3 groundColor  = vec3(0.25, 0.28, 0.32);
-
-    float t = clamp(worldDir.y, 0.0, 1.0);
-    float skyMix = pow(t, 0.5);
-    vec3 skyColor = mix(horizonColor, zenithColor, skyMix);
-    float groundFade = smoothstep(0.0, -0.15, worldDir.y);
-    skyColor = mix(skyColor, groundColor, groundFade);
-
-    // Sun disc + glow
-    vec3 sunDir = normalize(-sceneBuffer.directionalLight.direction.xyz);
-    float sunDot = max(dot(worldDir, sunDir), 0.0);
-    // Same small, crisp disc as sky.shader (shared look).
-    float sunDisc = smoothstep(0.99985, 0.99995, sunDot);
-    float sunGlow = pow(sunDot, 256.0) * 0.2;
-    vec3 sunColor = sceneBuffer.directionalLight.color.rgb
-                  * sceneBuffer.directionalLight.direction.w;
-    skyColor += sunDisc * sunColor * 8.0;
-    skyColor += sunGlow * sunColor;
-    return skyColor;
-}
+// ── Procedural sky gradient + sun disc (shared with skybox.frag) ────────
+// skyEvaluate() lives in includes/sky.shader so water and skybox sample
+// identical sky (including the night sky and stars).
 
 void main() {
     if (sceneBuffer.water.enabled < 0.5) discard;
@@ -185,7 +164,11 @@ void main() {
 
     // ── 3. Sky reflection ───────────────────────────────────────────────
     vec3 reflectDir = reflect(-V, N);
-    vec3 skyRefl = sampleAnalyticSky(reflectDir);
+    vec3 skyRefl = skyEvaluate(reflectDir);
+    // Night factor (0 = day, 1 = night): dim the unlit water body tints so
+    // shallow/deep colours and foam do not glow in the dark.
+    float night = clamp(sceneBuffer.directionalLight.skyParams.x, 0.0, 1.0);
+    float bodyScale = mix(1.0, 0.08, night);
 
     // ── 4. Sun specular (Blinn-Phong) ───────────────────────────────────
     vec3 sunDir = normalize(-sceneBuffer.directionalLight.direction.xyz);
@@ -206,7 +189,7 @@ void main() {
     float absorptionT = clamp(waterDepth / sceneBuffer.water.deepColor.a, 0.0, 1.0);
     vec3 shallowTint = sceneBuffer.water.shallowColor.rgb;
     vec3 deepTint   = sceneBuffer.water.deepColor.rgb;
-    vec3 waterColor = mix(shallowTint, deepTint, absorptionT);
+    vec3 waterColor = mix(shallowTint, deepTint, absorptionT) * bodyScale;
 
     // ── 6. Foam (crest + shore) ─────────────────────────────────────────
     // Crest foam: only at genuine wave peaks.  inWaveHeightFactor is a
@@ -248,7 +231,7 @@ void main() {
     color += evaluateForwardPlusLightsSpecular(
                  inWorldPos, N, V, sceneBuffer.water.sunSpecularPower)
            * (1.0 - foamA);
-    vec3 foamColor = sceneBuffer.water.foamColor.rgb;
+    vec3 foamColor = sceneBuffer.water.foamColor.rgb * bodyScale;
     color = mix(color, foamColor, foamA);
 
     // Alpha: more solid at grazing angles, less at normal incidence.
