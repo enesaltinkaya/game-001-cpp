@@ -42,6 +42,15 @@ bool stochasticAlphaDiscard(float alpha, float cutoff, vec2 fragCoord, uint fram
     float threshold = 0.5 + (noise - 0.5) * 0.15;
     return sharpened < threshold;
 }
+
+// Dithered props LOD visibility: discard the fragment when the screen-anchored
+// noise falls outside the tier's survival interval [lo, hi).  frameIndex 0
+// keeps the pattern fixed to the screen, so the fade dissolves monotonically
+// as the interval shrinks instead of flickering every frame.
+bool lodDitherDiscard(vec2 fragCoord, vec2 range) {
+    float noise = interleavedGradientNoise(fragCoord, 0u);
+    return noise < range.x || noise >= range.y;
+}
 #endif
 
 

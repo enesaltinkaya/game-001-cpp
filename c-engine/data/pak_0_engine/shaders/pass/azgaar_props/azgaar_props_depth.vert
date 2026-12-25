@@ -37,20 +37,15 @@ layout(location = 2) out vec4 outClipPrev;
 layout(location = 3) out vec2 outUV;
 layout(location = 4) flat out uint outTexId;
 layout(location = 5) flat out uint outSpecies;
+layout(location = 6) flat out vec2 outLodRange; // dithered LOD survival interval
 
 void main() {
-    // Match azgaar_props.vert: hard LOD switches, collapse the hidden tiers to
-    // a point so they write no depth / velocity (the pre-pass is depth-only, no
-    // alpha blend).
-    float dist = length(inPos.xz - sceneBuffer.cameras[0].position.xz);
-    float visible;
-    if (pc.lodRole < 0.5)      visible = (dist <  sceneBuffer.props.lod.x) ? 1.0 : 0.0;
-    else if (pc.lodRole < 1.5) visible = (dist >= sceneBuffer.props.lod.x &&
-                                          dist <  sceneBuffer.props.lod.y) ? 1.0 : 0.0;
-    else if (pc.lodRole < 2.5) visible = 1.0;
-    else if (pc.lodRole < 3.5) visible = (dist >= sceneBuffer.props.lod.y) ? 1.0 : 0.0;
-    else                       visible = (dist >= sceneBuffer.props.lod.x) ? 1.0 : 0.0;
-    float visScale = (visible < 0.5) ? 0.0 : 1.0;
+    // Match azgaar_props.vert: dithered LOD cross-fade, collapse a fully hidden
+    // tier to a point so it writes no depth / velocity (the pre-pass is
+    // depth-only, no alpha blend).
+    float dist    = length(inPos.xz - sceneBuffer.cameras[0].position.xz);
+    vec2 lodRange = propsLodRange(dist, pc.lodRole);
+    float visScale = (lodRange.y > lodRange.x) ? 1.0 : 0.0;
 
     vec3 local = inPosition * (inScale * visScale);
 
@@ -111,4 +106,5 @@ void main() {
     outUV      = inUV;
     outTexId   = inTexId;
     outSpecies = inSpecies;
+    outLodRange = lodRange;
 }

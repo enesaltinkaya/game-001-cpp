@@ -188,9 +188,12 @@ struct WaterData {
 // Azgaar props (instanced vegetation / landmarks, workstream B).
 //   wind:    xy = wind direction (unit), z = speed (rad/s), w = strength (m)
 //   density: xyz = global multipliers (grass / tree / rock), w = enabled (0/1)
-//   lod:     x = hard LOD switch distance (m): near LOD inside, far LOD
-//            outside.  The vertex shader does a hard distance switch (no
-//            cross-fade blend); the hidden side collapses to a point.
+//   lod:     x = near/far switch distance (m), y = far/far2 switch distance
+//            (m), z = dithered cross-fade half-width (m).  The vertex shader
+//            hands each tier a visibility interval in noise space; the
+//            fragment shaders discard outside it, so the switch dissolves
+//            over the fade band instead of popping, and an empty interval
+//            collapses to a point.
 //   playerPos: xyz = player ground position (world metres), w = horizontal
 //            speed (m/s).  Drives the vertex-shader reaction that pushes the
 //            vegetation radially away from the player (amplitude = standing
@@ -393,6 +396,25 @@ SceneBuffer sceneBuffer = SceneBuffer(addressBuffer.sceneBufferAddress);
 MaterialBufferRef materialBuffer = MaterialBufferRef(addressBuffer.materialBufferAddress);
 LightGridBuffer  lightGridBuffer  = LightGridBuffer(addressBuffer.lightGridAddress);
 LightIndexBuffer lightIndexBuffer = LightIndexBuffer(addressBuffer.lightIndexAddress);
+
+// Dithered props LOD visibility interval [lo, hi) in noise space for one tier.
+// A fragment survives when lo <= noise < hi (lodDitherDiscard in utils.shader).
+// The intervals partition [0,1) across near / far / far2, so exactly one tier
+// draws each pixel and the switch dissolves instead of popping.  lo >= hi
+// means the tier is fully hidden (the vertex shader collapses it to a point).
+// Fade half-width comes from props.lod.z; 0 falls back to a hard switch.
+vec2 propsLodRange(float dist, float lodRole) {
+    float s1 = sceneBuffer.props.lod.x;
+    float s2 = sceneBuffer.props.lod.y;
+    float f  = max(sceneBuffer.props.lod.z, 1e-3);
+    float t1 = clamp((dist - (s1 - f)) / (2.0 * f), 0.0, 1.0);  // 0 inner, 1 outer
+    float t2 = clamp((dist - (s2 - f)) / (2.0 * f), 0.0, 1.0);
+    if (lodRole < 0.5)      return vec2(t1, 1.0);  // near
+    else if (lodRole < 1.5) return vec2(t2, t1);   // far
+    else if (lodRole < 2.5) return vec2(0.0, 1.0); // no LOD
+    else if (lodRole < 3.5) return vec2(0.0, t2);  // far2
+    else                    return vec2(0.0, t1);  // far-only
+}
 
 float cameraOccluderAlpha(uint entity) {
     uint count = min(sceneBuffer.cameraOccluders.count, uint(MAX_CAMERA_OCCLUDERS));

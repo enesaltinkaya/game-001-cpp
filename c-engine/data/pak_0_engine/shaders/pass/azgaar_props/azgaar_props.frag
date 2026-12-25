@@ -21,6 +21,7 @@ layout(location = 3) in vec2 inUV;
 layout(location = 4) flat in uint inSpecies;
 layout(location = 5) flat in uint inTexId;   // texture-array index (0xFFFFFFFF = none)
 layout(location = 6) in vec3 inVertColor;    // per-part colour (white = tintable)
+layout(location = 7) flat in vec2 inLodRange; // dithered LOD survival interval
 
 layout(location = 0) out vec4 outColor;
 layout(location = 1) out vec2 outNormal;   // oct-encoded world normal (R16G16)
@@ -70,6 +71,11 @@ vec3 evaluateSHIrradiance(vec3 N) {
 }
 
 void main() {
+    // Dithered LOD cross-fade (must match azgaar_props_depth.frag: same
+    // screen-anchored noise and gl_FragCoord, so colour and motion vectors
+    // discard the same pixels).
+    if (lodDitherDiscard(gl_FragCoord.xy, inLodRange)) discard;
+
     /* Jitter compensation for alpha-cutout: undo the UV shift caused by
      * the jittered projection so the discard boundary is pinned to the
      * same WORLD point every frame, regardless of jitter phase.  Without
@@ -246,7 +252,7 @@ void main() {
     color += evaluateForwardPlusLightsDiffuse(inWorldPos, Nlight, albedo);
 
     if (any(isnan(color)) || any(isinf(color))) color = vec3(0.0);
-    outColor    = vec4(color, 1.0); // opaque: the LOD hard switch is resolved in the vertex shader
+    outColor    = vec4(color, 1.0); // opaque: the LOD fade is a dithered discard, not blending
     outNormal   = OctEncode(N);
     // Vegetation is matte: high roughness, no metal.  alphaMask = 1 because
     // leaf/flower textures are alpha-masked (FSR reactive mask uses this).

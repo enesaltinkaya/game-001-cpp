@@ -23,7 +23,8 @@
  *   azgaarPropsDestroy()     — free everything, clear the pass
  *
  * Deterministic: a tile's instances are a pure function of (mapSeed, tileX,
- * tileZ, build-time camera) so eviction + regeneration is bit-identical.
+ * tileZ) so eviction + regeneration is bit-identical and tiles never need to
+ * be re-scattered when the camera moves.
  */
 
 // Species ids (match the plan's table; the merged mesh carries one sub-range

@@ -41,6 +41,9 @@ void platformInit(void) {
     printf("data directory: %s\n", platform.dataDirectory);
     createDirectory(platform.dataDirectory);
 
+    snprintf(platform.cacheDirectory, 1023, "%s%s%s", platform.cwd, "cache", platform.seperator);
+    createDirectory(platform.cacheDirectory);
+
     HANDLE hCurrentProcess = GetCurrentProcess();
     SetPriorityClass(hCurrentProcess, ABOVE_NORMAL_PRIORITY_CLASS);
 }

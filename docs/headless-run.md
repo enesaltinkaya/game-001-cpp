@@ -30,6 +30,21 @@ ENGINE_HIDDEN_WINDOW=1 ENGINE_SOUND_DISABLED=1 ./scripts/run.sh play   # by hand
 `ENGINE_HIDE_GUI=1` (drop HUD, compass, zone and debug GUIs) is independent and
 composes with `hidden`.
 
+## Scripted flight
+
+`ENGINE_FLY_TEST_MS=<ms>` drives the flying camera without window input: while
+flying is active it holds `W` + `Shift` for that many ms after gameplay load,
+then releases both keys. It logs `flyTest: holding W+Shift for <ms> ms` and
+`flyTest: released W+Shift after <ms> ms, travelled <m> m to (<x>, <y>, <z>)`, so
+a run can fly, stop and keep logging:
+
+```bash
+TERM=xterm ENGINE_FLY_TEST_MS=3500 ENGINE_AZGAAR_PROPS_DEBUG=1 \
+  ./scripts/run.sh play hidden log 14000
+```
+
+It does nothing when unset; real input still wins over it.
+
 ## What still works while hidden
 
 - The full Vulkan chain: swapchain, every pass, TAA/FSR, and

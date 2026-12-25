@@ -7,6 +7,8 @@ struct Platform {
     char cwd[1024];
     char executablePath[1024];
     char dataDirectory[1024];
+    // Generated cache files live in `cache/` next to the executable.
+    char cacheDirectory[1024];
 };
 
 extern Platform platform;

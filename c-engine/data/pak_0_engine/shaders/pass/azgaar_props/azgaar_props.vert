@@ -43,23 +43,18 @@ layout(location = 3) out vec2 outUV;
 layout(location = 4) flat out uint outSpecies;
 layout(location = 5) flat out uint outTexId;
 layout(location = 6) out vec3 outVertColor;
+layout(location = 7) flat out vec2 outLodRange;  // dithered LOD survival interval
 
 void main() {
-    // Hard distance LOD switch: the near/far/far2 tiers are instances of the
-    // same tree; exactly one is visible based on the live camera distance (no
-    // cross-fade blend).  The hidden sides collapse to a point (visScale 0) so
-    // they produce no fragments.  The cull stage keeps only the tiers within
-    // the hysteresis ring around each switch, so this is the final arbiter
-    // there.
-    float dist = length(inPos.xz - sceneBuffer.cameras[0].position.xz);
-    float visible;
-    if (pc.lodRole < 0.5)      visible = (dist <  sceneBuffer.props.lod.x) ? 1.0 : 0.0; // near
-    else if (pc.lodRole < 1.5) visible = (dist >= sceneBuffer.props.lod.x &&
-                                          dist <  sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far
-    else if (pc.lodRole < 2.5) visible = 1.0;                                          // no LOD
-    else if (pc.lodRole < 3.5) visible = (dist >= sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far2
-    else                       visible = (dist >= sceneBuffer.props.lod.x) ? 1.0 : 0.0; // far-only
-    float visScale = (visible < 0.5) ? 0.0 : 1.0;
+    // Dithered distance LOD cross-fade: propsLodRange returns the noise
+    // interval [lo, hi) this tier survives in; the fragment shaders discard
+    // outside it.  The intervals partition [0,1) across near/far/far2, so the
+    // switch dissolves over the fade band instead of popping.  A tier whose
+    // interval is empty collapses to a point (visScale 0) and produces no
+    // fragments.  The cull stage keeps the tiers alive across the fade band.
+    float dist    = length(inPos.xz - sceneBuffer.cameras[0].position.xz);
+    vec2 lodRange = propsLodRange(dist, pc.lodRole);
+    float visScale = (lodRange.y > lodRange.x) ? 1.0 : 0.0;
 
     // Uniform scale (mesh local is already metre-scale; inScale ==
     // targetMeters / unitHeight, identical for placeholders and .glb models).
@@ -115,4 +110,5 @@ void main() {
     outSpecies  = inSpecies;
     outTexId    = inTexId;
     outVertColor = inVertColor;
+    outLodRange = lodRange;
 }

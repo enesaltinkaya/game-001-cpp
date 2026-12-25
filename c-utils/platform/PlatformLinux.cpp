@@ -45,6 +45,9 @@ void platformInit(void) {
     snprintf(platform.dataDirectory, 1023, "%s%s%s", platform.cwd, "data", platform.seperator);
     printf("data directory: %s\n", platform.dataDirectory);
     createDirectory(platform.dataDirectory);
+
+    snprintf(platform.cacheDirectory, 1023, "%s%s%s", platform.cwd, "cache", platform.seperator);
+    createDirectory(platform.cacheDirectory);
 }
 
 void platformDestroy(void) {

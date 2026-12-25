@@ -89,7 +89,10 @@ static AzgaarWeatherCondition sampleCondition(float camX, float camZ) {
     if (s.temperature < -1.0f) return AZGAAR_WEATHER_SNOW;
     if (s.temperature < 3.0f && s.precipitation > 60.0f) return AZGAAR_WEATHER_RAIN;
     if (s.biome == 1u && s.temperature > 25.0f) return AZGAAR_WEATHER_DUST;
-    if (s.biome == 6u) return AZGAAR_WEATHER_LEAVES;
+    // Forest biome leaves are disabled for now: the leaf billboards read as
+    // flat squares and clutter the sky.  Re-enable this rule once the leaf
+    // particles are reworked (ENGINE_AZGAAR_WEATHER=4 still forces them).
+    // if (s.biome == 6u) return AZGAAR_WEATHER_LEAVES;
     return AZGAAR_WEATHER_NONE;
 }
 

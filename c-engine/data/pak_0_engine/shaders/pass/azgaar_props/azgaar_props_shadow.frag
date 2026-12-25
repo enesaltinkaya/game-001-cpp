@@ -20,8 +20,12 @@
 
 layout(location = 0) in vec2 inUV;
 layout(location = 1) flat in uint inTexId;
+layout(location = 2) flat in vec2 inLodRange; // dithered LOD survival interval
 
 void main() {
+    // Dithered LOD cross-fade: the caster dissolves over the fade band so the
+    // shadow follows the visible geometry instead of popping with it.
+    if (lodDitherDiscard(gl_FragCoord.xy, inLodRange)) discard;
     if (inTexId != 0xFFFFFFFFu) {
         float a = textureLod(
             sampler2D(textures[nonuniformEXT(inTexId)], samplers[SAMPLER_LINEAR]),

@@ -12,6 +12,7 @@ static vec3 Y_UP   = {0.0f, 1.0f, 0.0f};
 static vec3 X_AXIS = {1.0f, 0.0f, 0.0f};
 static void checkKeyboardMovement(u32 cameraEntity);
 static void checkMouseMovement(u32 cameraEntity);
+static void scriptedFlightUpdate(u32 cameraEntity);
 static void stutterTest(u32 cameraEntity);
 static void toggleStutterTest(u32 cameraEntity);
 static void shimmerTest(u32 cameraEntity);
@@ -50,6 +51,16 @@ static vec3 shimmerTestDirection;
 static vec3 shimmerTestOriginalPos;
 static float shimmerTestTimer;
 static float shimmerTestSpeed = 0.5f;
+
+// Scripted flight for headless runs: ENGINE_FLY_TEST_MS=<ms> holds W+Shift for
+// that many milliseconds after gameplay load, then releases both keys, so a run
+// can fly, stop and keep logging with no window input.
+static char flyTestInit;
+static char flyTestEnabled;
+static char flyTestFlying;
+static double flyTestStartNanos;
+static double flyTestDurationNanos;
+static float flyTestStartPos[3];
 
 static vec4 originalLocation;
 static vec4 originalRotation;
@@ -171,6 +182,7 @@ void flyingCameraUpdate(u32 cameraEntity) {
     if (flying) {
         vulkanResourceSetCameraOccluders(NULL, NULL, 0);
         transformSaveLast(scene, cameraEntity);
+        scriptedFlightUpdate(cameraEntity);
         checkKeyboardMovement(cameraEntity);
         checkMouseMovement(cameraEntity);
         checkScrollZoom(cameraEntity);
@@ -240,6 +252,47 @@ static void printSpeed(Transform* transform) {
         if (distance) utils::info("change in a second %.2lf", distance);
         lastPrinted = now;
         glm_vec3_copy(transform->pos, last);
+    }
+}
+
+static void scriptedFlightUpdate(u32 cameraEntity) {
+    if (!flyTestInit) {
+        flyTestInit = 1;
+        const char* env = getenv("ENGINE_FLY_TEST_MS");
+        if (env && *env) {
+            const float ms = (float)atof(env);
+            if (ms > 0.0f) {
+                flyTestEnabled        = 1;
+                flyTestDurationNanos  = ms * MILLION;
+                flyTestStartNanos     = utils::nanos();
+            }
+        }
+    }
+    if (!flyTestEnabled || !flying) return;
+
+    const char active = (utils::nanos() - flyTestStartNanos) < flyTestDurationNanos ? 1 : 0;
+    if (active != flyTestFlying) {
+        flyTestFlying  = active;
+        auto transform = getComponent(ecs.defaultScene, Transform, cameraEntity);
+        if (active) {
+            glm_vec3_copy(transform->pos, flyTestStartPos);
+            utils::info("flyTest: holding W+Shift for %.0f ms", flyTestDurationNanos / MILLION);
+        } else {
+            const float dist = glm_vec3_distance(transform->pos, flyTestStartPos);
+            utils::info("flyTest: released W+Shift after %.0f ms, travelled %.1f m to (%.1f, %.1f, %.1f)",
+                        flyTestDurationNanos / MILLION,
+                        dist,
+                        transform->pos[0],
+                        transform->pos[1],
+                        transform->pos[2]);
+        }
+    }
+    if (flyTestFlying) {
+        input.repeating[KEY_W] = 1;
+        input.shift             = 1;
+    } else {
+        input.repeating[KEY_W] = 0;
+        input.shift             = 0;
     }
 }
 

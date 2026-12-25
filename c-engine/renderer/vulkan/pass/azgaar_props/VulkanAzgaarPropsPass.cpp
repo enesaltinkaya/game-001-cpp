@@ -335,7 +335,7 @@ static void recreatePipelines(void) {
         .colorFormat4         = VK_FORMAT_R16G16B16A16_SFLOAT,
         .depthFormat          = VK_FORMAT_D32_SFLOAT,
         .noCull               = 1, // low-poly props: avoid back-face pops
-        .blend                = 0, // opaque: LOD is a hard distance switch, no cross-fade blend
+        .blend                = 0, // opaque: the LOD fade is a dithered discard, not blending
         .clearColor1          = {0, 0, 0, 0}, .clearColor1Enabled = 0,
         .clearColor2          = {0, 0, 0, 0}, .clearColor2Enabled = 0, // terrain pass clears; props load on top
         .clearColor3          = {0, 0, 0, 0}, .clearColor3Enabled = 0,
@@ -360,7 +360,7 @@ static void recreatePipelines(void) {
     // props look see-through (e.g. a character silhouette shows up on a
     // building wall behind the character).  Safe to write here: the
     // pre-pass rasterizes with the exact same jittered projection, wind
-    // sway and LOD switch as the colour pass, so the colour pass' depth
+    // sway and dithered LOD fade as the colour pass, so the colour pass' depth
     // test (GREATER_OR_EQUAL) passes on equal values.
     prepassPipe = vulkanCreatePipe(
         .name                 = "azgaar_props_depth_prepass",
@@ -1176,7 +1176,7 @@ void VulkanAzgaarPropsPass::update() {
 
 // ── Shadow (CSM) hook (called by VulkanShadowPass once per cascade) ───────
 // Draws every frustum-visible instance range into the sun shadow map with the
-// same transform logic as the colour pass (LOD hard switch + wind sway),
+// same transform logic as the colour pass (dithered LOD fade + wind sway),
 // projected by the cascade's light view-projection.  Runs INSIDE the shadow
 // pass' render pass, so this must not begin/end a render or change viewports.
 void vulkanAzgaarPropsDrawShadow(VulkanCommand* cmd, u32 cascadeIndex, const vec4* cascadePlanes) {

@@ -34,6 +34,7 @@ namespace game {
     static u32 g_meshIdxCount  = 0;  // merged mesh arena used indices
     static PropGlbSet g_propGlb;                   // offline ProcThreeTree meshes
     static u32 g_mapSeed;                          // random per game load, fixed within a load
+    static u32 g_treeSeedBase;                     // map hash only: runtime tree shapes are cached
     static engine::ProcThreeTreeRuntime g_procTreeRuntime;
     static u32 g_treeVariantLimit = 8;             // runtime pool size, capped by kTreeVariants
     static u32 g_fallbackVariantLimit = 4;         // small initial pool while async generation runs
@@ -791,10 +792,9 @@ namespace game {
     // close.  meshSkeleton draws no randomness (only generateSkeleton does), so
     // the two LODs are the same tree tessellated twice, not two trees.
     //
-    // A third *_FAR2 tier (beyond PROPS_LOD_FAR2_SWITCH) adds leaf thinning on
-    // top of the coarser bark.  At that distance the crown is small on screen,
-    // so fewer, proportionally larger cards keep the same coverage and
-    // silhouette while cutting the alpha-tested triangle count.
+    // A third *_FAR2 tier (beyond PROPS_LOD_FAR2_SWITCH) tessellates the bark
+    // down further and keeps the same leaf fields as the far tier, so the crown
+    // is identical across all three tiers and the switch cannot be seen.
     //
     // That is the whole point.  The old pair changed the leaves too (near: leaf
     // stride 5 + DOUBLE billboards, far: stride 10 + single), and that jump in the
@@ -823,11 +823,11 @@ namespace game {
     static const TreeSpeciesSpec kConiferFarSpec = {
         engine::tree::Preset::PineMedium, {5, 0.35, 2, 1.9, engine::tree::Billboard::Single}, false,
         -1, -1, 0, 0.0f, -1, 0};
-    // Far2 tier: coarser bark, a third of the leaf cards (stride 2 -> 6) with a
-    // sqrt(3) larger card so the crown keeps the same coverage
-    // (cards x leafScale^2) at PROPS_LOD_FAR2_SWITCH and beyond.
+    // Far2 tier: coarser bark only.  Leaf fields match kConiferFarSpec
+    // (stride 2 / scale 1.9), so the crown geometry is identical to the far
+    // tier and the switch stays invisible.
     static const TreeSpeciesSpec kConiferFar2Spec = {
-        engine::tree::Preset::PineMedium, {10, 0.2, 6, 3.291, engine::tree::Billboard::Single},
+        engine::tree::Preset::PineMedium, {10, 0.2, 2, 1.9, engine::tree::Billboard::Single},
         false, -1, -1, 0, 0.0f, -1, 0};
     // Shrubs are 0.7-1.8 m tall, so they get the cheapest preset (a low,
     // spreading 2-level bush) and heavy thinning: ~860 verts, not 3300.
@@ -970,17 +970,17 @@ namespace game {
         {engine::tree::Preset::AspenMedium, {5, 0.35, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 28, 0.0f, -1, 0},
     };
-    // Far2 tier (beyond PROPS_LOD_FAR2_SWITCH): coarser bark and a third of the
-    // leaf cards (stride 5 -> 15) with a sqrt(3) larger card, so the crown
-    // coverage stays the same while the triangle count drops.
+    // Far2 tier (beyond PROPS_LOD_FAR2_SWITCH): coarser bark only.  Leaf fields
+    // match kDeciduousFarSpecs (stride 5 / scale 0.95), so the crown geometry
+    // is identical to the far tier and the switch stays invisible.
     static const TreeSpeciesSpec kDeciduousFar2Specs[4] = {
-        {engine::tree::Preset::AshMedium, {10, 0.2, 15, 1.6454, engine::tree::Billboard::Single},
+        {engine::tree::Preset::AshMedium, {10, 0.2, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 32, 0.0f, -1, 0},
-        {engine::tree::Preset::AshLarge, {10, 0.2, 15, 1.6454, engine::tree::Billboard::Single},
+        {engine::tree::Preset::AshLarge, {10, 0.2, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 24, 0.0f, -1, 0},
-        {engine::tree::Preset::AshSmall, {10, 0.2, 15, 1.6454, engine::tree::Billboard::Single},
+        {engine::tree::Preset::AshSmall, {10, 0.2, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 56, 0.0f, -1, 0},
-        {engine::tree::Preset::AspenMedium, {10, 0.2, 15, 1.6454, engine::tree::Billboard::Single},
+        {engine::tree::Preset::AspenMedium, {10, 0.2, 5, 0.95, engine::tree::Billboard::Single},
          false, 0, 0, 28, 0.0f, -1, 0},
     };
 
@@ -1565,6 +1565,164 @@ namespace game {
         return texture && texture->id >= 0 ? static_cast<u32>(texture->id) : NO_PROPS_TEX;
     }
 
+    // ── Runtime variant disk cache ─────────────────────────────────────────────
+    // Generated ProcThreeTree variants cost about a second of QuickJS work each
+    // and are a pure function of (species, seed, runtime bundle), so they are
+    // cached in `cache/trees/` next to the executable (utils::platform.
+    // cacheDirectory).  The bundle CRC is part of the file name, so editing
+    // runtime.js invalidates the cache automatically.
+    static const u32 kTreeCacheMagic   = 0x31535450u;  // 'PTS1'
+    static const u32 kTreeCacheVersion = 1u;
+
+    static void treeCachePutU32(std::vector<u8>& buf, u32 value) {
+        const u8 bytes[4] = {static_cast<u8>(value & 0xFFu),
+                             static_cast<u8>((value >> 8) & 0xFFu),
+                             static_cast<u8>((value >> 16) & 0xFFu),
+                             static_cast<u8>((value >> 24) & 0xFFu)};
+        buf.insert(buf.end(), bytes, bytes + 4);
+    }
+
+    static void treeCachePutRaw(std::vector<u8>& buf, const void* data, size_t bytes) {
+        if (bytes == 0) return;
+        const u8* p = static_cast<const u8*>(data);
+        buf.insert(buf.end(), p, p + bytes);
+    }
+
+    static void treeCachePutMesh(std::vector<u8>& buf, const engine::ProcTreeMesh& mesh) {
+        treeCachePutU32(buf, static_cast<u32>(mesh.positions.size()));
+        treeCachePutU32(buf, static_cast<u32>(mesh.normals.size()));
+        treeCachePutU32(buf, static_cast<u32>(mesh.uvs.size()));
+        treeCachePutU32(buf, static_cast<u32>(mesh.indices.size()));
+        treeCachePutRaw(buf, mesh.positions.data(), mesh.positions.size() * sizeof(float));
+        treeCachePutRaw(buf, mesh.normals.data(), mesh.normals.size() * sizeof(float));
+        treeCachePutRaw(buf, mesh.uvs.data(), mesh.uvs.size() * sizeof(float));
+        treeCachePutRaw(buf, mesh.indices.data(), mesh.indices.size() * sizeof(u32));
+    }
+
+    static void treeCachePath(char* out,
+                              size_t outSize,
+                              const char* treesDir,
+                              const char* kind,
+                              u32 variant,
+                              u32 seed,
+                              u32 runtimeCrc) {
+        snprintf(out, outSize, "%s%s_v%u_%08x_%08x.bin", treesDir, kind, variant, seed, runtimeCrc);
+    }
+
+    static bool treeCacheSave(const char* path,
+                              u32 seed,
+                              u32 runtimeCrc,
+                              const engine::ProcTreeVariant& variant) {
+        std::vector<u8> buf;
+        buf.reserve(1024);
+        treeCachePutU32(buf, kTreeCacheMagic);
+        treeCachePutU32(buf, kTreeCacheVersion);
+        treeCachePutU32(buf, seed);
+        treeCachePutU32(buf, runtimeCrc);
+        treeCachePutU32(buf, static_cast<u32>(variant.lods.size()));
+        for (const engine::ProcTreeLod& lod : variant.lods) {
+            treeCachePutMesh(buf, lod.bark);
+            treeCachePutMesh(buf, lod.leaf);
+        }
+        treeCachePutU32(buf, static_cast<u32>(variant.barkPng.size()));
+        treeCachePutRaw(buf, variant.barkPng.data(), variant.barkPng.size());
+        treeCachePutU32(buf, static_cast<u32>(variant.leafPng.size()));
+        treeCachePutRaw(buf, variant.leafPng.data(), variant.leafPng.size());
+
+        FILE* file = fopen(path, "wb");
+        if (!file) return false;
+        const bool ok = fwrite(buf.data(), 1, buf.size(), file) == buf.size();
+        fclose(file);
+        return ok;
+    }
+
+    struct TreeCacheReader {
+        const u8* data;
+        size_t size;
+        size_t pos;
+
+        bool readU32(u32& out) {
+            if (pos + 4 > size) return false;
+            out = static_cast<u32>(data[pos]) | (static_cast<u32>(data[pos + 1]) << 8) |
+                  (static_cast<u32>(data[pos + 2]) << 16) | (static_cast<u32>(data[pos + 3]) << 24);
+            pos += 4;
+            return true;
+        }
+
+        bool readRaw(void* dst, size_t bytes) {
+            if (pos + bytes > size) return false;
+            if (bytes > 0) memcpy(dst, data + pos, bytes);
+            pos += bytes;
+            return true;
+        }
+    };
+
+    static bool treeCacheGetMesh(TreeCacheReader& r, engine::ProcTreeMesh& mesh) {
+        u32 posCount = 0, normCount = 0, uvCount = 0, idxCount = 0;
+        if (!r.readU32(posCount) || !r.readU32(normCount) || !r.readU32(uvCount) ||
+            !r.readU32(idxCount))
+            return false;
+        const u32 vertexCount = posCount / 3;
+        if (posCount % 3 != 0 || normCount != vertexCount * 3 || uvCount != vertexCount * 2 ||
+            idxCount % 3 != 0)
+            return false;
+        mesh.positions.resize(posCount);
+        mesh.normals.resize(normCount);
+        mesh.uvs.resize(uvCount);
+        mesh.indices.resize(idxCount);
+        if (!r.readRaw(mesh.positions.data(), posCount * sizeof(float)) ||
+            !r.readRaw(mesh.normals.data(), normCount * sizeof(float)) ||
+            !r.readRaw(mesh.uvs.data(), uvCount * sizeof(float)) ||
+            !r.readRaw(mesh.indices.data(), idxCount * sizeof(u32)))
+            return false;
+        for (u32 index : mesh.indices) {
+            if (index >= vertexCount) return false;
+        }
+        return true;
+    }
+
+    static bool treeCacheLoad(const char* path,
+                              u32 seed,
+                              u32 runtimeCrc,
+                              engine::ProcTreeVariant& out) {
+        FILE* file = fopen(path, "rb");
+        if (!file) return false;
+        fseek(file, 0, SEEK_END);
+        const long fileSize = ftell(file);
+        fseek(file, 0, SEEK_SET);
+        if (fileSize <= 0) {
+            fclose(file);
+            return false;
+        }
+        std::vector<u8> buf(static_cast<size_t>(fileSize));
+        const bool readOk = fread(buf.data(), 1, buf.size(), file) == buf.size();
+        fclose(file);
+        if (!readOk) return false;
+
+        TreeCacheReader r{buf.data(), buf.size(), 0};
+        u32 magic = 0, version = 0, cachedSeed = 0, cachedCrc = 0, lodCount = 0;
+        if (!r.readU32(magic) || magic != kTreeCacheMagic || !r.readU32(version) ||
+            version != kTreeCacheVersion || !r.readU32(cachedSeed) || cachedSeed != seed ||
+            !r.readU32(cachedCrc) || cachedCrc != runtimeCrc || !r.readU32(lodCount) ||
+            lodCount == 0 || lodCount > kTreeVariants)
+            return false;
+
+        engine::ProcTreeVariant variant;
+        variant.lods.resize(lodCount);
+        for (engine::ProcTreeLod& lod : variant.lods) {
+            if (!treeCacheGetMesh(r, lod.bark) || !treeCacheGetMesh(r, lod.leaf)) return false;
+        }
+        u32 pngSize = 0;
+        if (!r.readU32(pngSize)) return false;
+        variant.barkPng.resize(pngSize);
+        if (!r.readRaw(variant.barkPng.data(), pngSize)) return false;
+        if (!r.readU32(pngSize)) return false;
+        variant.leafPng.resize(pngSize);
+        if (!r.readRaw(variant.leafPng.data(), pngSize)) return false;
+        out = std::move(variant);
+        return true;
+    }
+
     // Append one generated ProcThreeTree mesh to a publish batch.  Vertex
     // indices are shifted by `vertexBase` + the batch-local vertex offset so
     // the batch can be copied straight into the merged GPU arena.
@@ -1618,8 +1776,66 @@ namespace game {
         return group.lodCount > 1 ? g_treeVariantLimit : 4u;
     }
 
+    struct RuntimeGenTask {
+        u32 groupIndex;
+        u32 variant;
+        const char* species;
+        const char* kind;
+        u32 seed;
+    };
+
+    struct RuntimeGenOutcome {
+        engine::ProcTreeVariant generated;
+        bool valid  = false;
+        bool cached = false;
+    };
+
+    // One worker: its own QuickJS context, pulling pending tasks from `cursor`.
+    struct RuntimeGenWorker {
+        pthread_t thread       = {};
+        bool threadStarted     = false;
+        const std::vector<RuntimeGenTask>* tasks    = nullptr;
+        const std::vector<u32>* pending             = nullptr;
+        std::vector<RuntimeGenOutcome>* outcomes    = nullptr;
+        std::atomic<u32>* cursor                    = nullptr;
+        u32 runtimeCrc                              = 0;
+        char treesDir[1024]                         = {};
+        engine::ProcThreeTreeRuntime runtime;
+    };
+
+    static void* runtimeGenWorkerEntry(void* userData) {
+        RuntimeGenWorker* w = static_cast<RuntimeGenWorker*>(userData);
+        while (true) {
+            const u32 slot = w->cursor->fetch_add(1, std::memory_order_relaxed);
+            if (slot >= w->pending->size()) break;
+            const u32 taskIndex     = (*w->pending)[slot];
+            const RuntimeGenTask& t = (*w->tasks)[taskIndex];
+            RuntimeGenOutcome& o    = (*w->outcomes)[taskIndex];
+            char path[2048]         = {};
+            treeCachePath(path, sizeof(path), w->treesDir, t.kind, t.variant, t.seed, w->runtimeCrc);
+            engine::ProcTreeVariant generated;
+            if (treeCacheLoad(path, t.seed, w->runtimeCrc, generated)) {
+                o.generated = std::move(generated);
+                o.valid     = true;
+                o.cached    = true;
+                continue;
+            }
+            if (w->runtime.generate(t.species, t.seed, t.kind, 128, generated)) {
+                treeCacheSave(path, t.seed, w->runtimeCrc, generated);
+                o.generated = std::move(generated);
+                o.valid     = true;
+            }
+        }
+        return nullptr;
+    }
+
+    // Generate every runtime variant the baked GLB groups do not cover.  Runs
+    // before the scatter (so variant rows never alias a fallback mesh and no
+    // tree changes shape mid-game): cache hits are read on the main thread, the
+    // misses are generated in parallel, one QuickJS context per worker.
     static void buildRuntimeVariants(MeshBuilder (*builders)[kTreeVariants]) {
         if (!g_procTreeRuntime.initialized()) return;
+        std::vector<RuntimeGenTask> tasks;
         for (u32 groupIndex = 0; groupIndex < sizeof(kRuntimeSpecies) / sizeof(kRuntimeSpecies[0]);
              groupIndex++) {
             const RuntimeSpeciesGroup& group = kRuntimeSpecies[groupIndex];
@@ -1630,40 +1846,121 @@ namespace game {
                     if (!azgaarPropsGlbHas(g_propGlb, group.species[lod], variant)) needed = true;
                 }
                 if (!needed) continue;
-                const char* species = group.names[variant % group.nameCount];
-                u32 seed = g_mapSeed ^ ((groupIndex + 1) * 0x9E3779B9u) ^
+                u32 seed = g_treeSeedBase ^ ((groupIndex + 1) * 0x9E3779B9u) ^
                            ((variant + 1) * 0x85EBCA77u);
                 if (seed == 0) seed = 1;
-                engine::ProcTreeVariant generated;
-                if (!g_procTreeRuntime.generate(species, seed, group.kind, 128, generated)) {
-                    if (g_propsDebug)
-                        utils::warn("azgaarProps: runtime generation failed for %s variant %u", species, variant);
-                    continue;
-                }
-                const u32 barkTex = createRuntimeTexture(species, seed, "bark", generated.barkPng);
-                const u32 leafTex = createRuntimeTexture(species, seed, "leaf", generated.leafPng);
-                if (generated.lods.size() < group.lodCount) continue;
-                for (u32 lod = 0; lod < group.lodCount; lod++) {
-                    const u32 speciesId = group.species[lod];
-                    if (azgaarPropsGlbHas(g_propGlb, speciesId, variant)) continue;
-                    appendRuntimeMesh(&builders[speciesId][variant],
-                                      generated.lods[lod].bark,
-                                      barkTex,
-                                      false);
-                    appendRuntimeMesh(&builders[speciesId][variant],
-                                      generated.lods[lod].leaf,
-                                      leafTex,
-                                      true);
-                }
-                g_runtimeTextured[group.species[0]] |= leafTex != NO_PROPS_TEX;
-                if (g_propsDebug)
-                    utils::info("azgaarProps: runtime %s variant %u seed=0x%08x (%zu LODs)",
-                                species,
-                                variant,
-                                seed,
-                                generated.lods.size());
+                tasks.push_back({groupIndex,
+                                 variant,
+                                 group.names[variant % group.nameCount],
+                                 group.kind,
+                                 seed});
             }
         }
+        if (tasks.empty()) return;
+
+        char treesDir[1024] = {};
+        snprintf(treesDir,
+                 sizeof(treesDir),
+                 "%strees%s",
+                 utils::platform.cacheDirectory,
+                 utils::platform.seperator);
+        utils::createDirectory(treesDir);
+        const u32 runtimeCrc = utils::dataManagerGetCRC("proctree/runtime.js");
+
+        std::vector<RuntimeGenOutcome> outcomes(tasks.size());
+        std::vector<u32> pending;
+        char path[2048] = {};
+        for (u32 i = 0; i < tasks.size(); i++) {
+            const RuntimeGenTask& t = tasks[i];
+            treeCachePath(path, sizeof(path), treesDir, t.kind, t.variant, t.seed, runtimeCrc);
+            if (treeCacheLoad(path, t.seed, runtimeCrc, outcomes[i].generated)) {
+                outcomes[i].valid  = true;
+                outcomes[i].cached = true;
+            } else {
+                pending.push_back(i);
+            }
+        }
+        const u32 cachedCount = static_cast<u32>(tasks.size() - pending.size());
+
+        double generateMs = 0.0;
+        if (!pending.empty()) {
+            u32 threadCount = static_cast<u32>(utils::numberOfCores());
+            if (threadCount > pending.size()) threadCount = static_cast<u32>(pending.size());
+            if (threadCount < 1) threadCount = 1;
+            if (threadCount > kTreeVariants) threadCount = kTreeVariants;
+
+            const double start = utils::nanos();
+            std::atomic<u32> cursor{0};
+            std::vector<std::unique_ptr<RuntimeGenWorker>> workers;
+            workers.reserve(threadCount);
+            pthread_attr_t attr = {};
+            pthread_attr_init(&attr);
+            pthread_attr_setstacksize(&attr, 64 * 1024 * 1024);
+            for (u32 i = 0; i < threadCount; i++) {
+                auto worker = std::make_unique<RuntimeGenWorker>();
+                worker->tasks      = &tasks;
+                worker->pending    = &pending;
+                worker->outcomes   = &outcomes;
+                worker->cursor     = &cursor;
+                worker->runtimeCrc = runtimeCrc;
+                snprintf(worker->treesDir, sizeof(worker->treesDir), "%s", treesDir);
+                if (!worker->runtime.initialize()) continue;
+                const int result =
+                    pthread_create(&worker->thread, &attr, runtimeGenWorkerEntry, worker.get());
+                if (result != 0) {
+                    utils::warn("azgaarProps: could not start runtime generation thread: %d", result);
+                    continue;
+                }
+                worker->threadStarted = true;
+                workers.push_back(std::move(worker));
+            }
+            pthread_attr_destroy(&attr);
+            for (auto& worker : workers) {
+                if (worker->threadStarted) pthread_join(worker->thread, nullptr);
+            }
+            generateMs = (utils::nanos() - start) / MILLION;
+        }
+
+        u32 generatedCount = 0;
+        u32 failedCount    = 0;
+        for (u32 i = 0; i < tasks.size(); i++) {
+            RuntimeGenOutcome& outcome = outcomes[i];
+            const RuntimeGenTask& t    = tasks[i];
+            if (!outcome.valid || outcome.generated.lods.size() < kRuntimeSpecies[t.groupIndex].lodCount) {
+                failedCount++;
+                if (g_propsDebug)
+                    utils::warn("azgaarProps: runtime generation failed for %s variant %u",
+                                t.species,
+                                t.variant);
+                continue;
+            }
+            const RuntimeSpeciesGroup& group = kRuntimeSpecies[t.groupIndex];
+            const u32 barkTex = createRuntimeTexture(t.species, t.seed, "bark", outcome.generated.barkPng);
+            const u32 leafTex = createRuntimeTexture(t.species, t.seed, "leaf", outcome.generated.leafPng);
+            for (u32 lod = 0; lod < group.lodCount; lod++) {
+                const u32 speciesId = group.species[lod];
+                if (azgaarPropsGlbHas(g_propGlb, speciesId, t.variant)) continue;
+                appendRuntimeMesh(
+                    &builders[speciesId][t.variant], outcome.generated.lods[lod].bark, barkTex, false);
+                appendRuntimeMesh(
+                    &builders[speciesId][t.variant], outcome.generated.lods[lod].leaf, leafTex, true);
+            }
+            g_runtimeTextured[group.species[0]] |= leafTex != NO_PROPS_TEX;
+            if (!outcome.cached) generatedCount++;
+            if (g_propsDebug) {
+                utils::info("azgaarProps: runtime %s variant %u seed=0x%08x (%zu LODs)%s",
+                            t.species,
+                            t.variant,
+                            t.seed,
+                            outcome.generated.lods.size(),
+                            outcome.cached ? " cached" : "");
+            }
+        }
+        utils::info("azgaarProps: runtime variants ready: %u cached, %u generated in %.1f ms%s",
+                    cachedCount,
+                    generatedCount,
+                    generateMs,
+                    failedCount > 0 ? " (failures fall back to ez-tree)" : "");
     }
 
     static void runtimeBuildWorker(RuntimeBuildJob* job);
@@ -1690,7 +1987,7 @@ namespace game {
                 }
                 if (!needed) continue;
                 const char* species = group.names[variant % group.nameCount];
-                u32 seed = g_mapSeed ^ ((groupIndex + 1) * 0x9E3779B9u) ^
+                u32 seed = g_treeSeedBase ^ ((groupIndex + 1) * 0x9E3779B9u) ^
                            ((variant + 1) * 0x85EBCA77u);
                 if (seed == 0) seed = 1;
                 const u32 slotIndex = groupIndex * kTreeVariants + variant;
@@ -2082,13 +2379,6 @@ namespace game {
     // vegetation clumping gate (plan workstream B step 5).  Fixed seed so the
     // patch pattern is map-stable.  Output in [0,1].
     static const u32 kFbmSeed = 0x9E3779B9u;
-
-    static float smoothstep01(float e0, float e1, float x) {
-        float t = (x - e0) / (e1 - e0);
-        if (t < 0.0f) t = 0.0f;
-        if (t > 1.0f) t = 1.0f;
-        return t * t * (3.0f - 2.0f * t);
-    }
 
     static float valueNoise10(float x, float z, u32 seed) {
         i32 xi   = static_cast<i32>(floorf(x));
@@ -2640,8 +2930,6 @@ namespace game {
     struct PropsTileState {
         i32 tileX = 0, tileZ = 0;
         u64 readyStamp = 0;  // readyStamp this tile was built for
-        float camX     = 0.0f,
-              camZ = 0.0f;  // build-time camera (near-player guarantee; re-scatter when it moves)
         bool inUse = false;
         bool building = false;  // a scatter job is in flight for this tile
         std::vector<engine::PropInstance> instances =
@@ -2920,51 +3208,45 @@ namespace game {
 // valve so a camera that never converges bit-exactly cannot starve props.
 #define PROPS_CULL_HOLD_MAX 10
 
-// Distance (m) at which trees switch to their far LOD, and the camera-movement
-// threshold that triggers a tile re-scatter so the scatter-time near-player
-// guarantee keeps tracking the player.  The LOD switch itself needs no
-// re-scatter — both instances are always scattered and the GPU picks between them
-// live — but the guarantee is baked against the build-time camera (see the scatter
-// job's camX/camZ).
-#define PROPS_LOD_DIST 100.0f
-
-// Hard LOD switch threshold (m): near LOD inside, far LOD outside.  Pushed to
-// the GPU each frame (azgaar_props.vert steps on this live camera distance).
-// Replaces the old near->far cross-fade band, which alpha-blended both LODs in a
-// 40 m ring and forced the whole props pass into blend state.
+// Near/far LOD switch threshold (m).  Pushed to the GPU each frame
+// (propsLodRange in globalset.shader steps on this live camera distance).
+// The switch dissolves over the dithered fade band (PROPS_LOD_FADE), so no
+// blend state is needed.
 #define PROPS_LOD_SWITCH 100.0f
 
-// Second far LOD switch (m): trees beyond this use the *_FAR2 meshes (coarser
-// bark, fewer leaf cards with coverage-compensated card size).  Far from the
-// camera the thinning is invisible; the hysteresis ring below keeps both tiers
-// alive around the switch so it cannot flicker.
+// Second far LOD switch (m): trees beyond this use the *_FAR2 meshes.  Far2
+// tessellates the bark down further and keeps the far tier's leaf fields, so
+// the crown geometry is identical and the switch cannot be seen.  The
+// hysteresis ring below keeps both tiers alive across the fade band.
 #define PROPS_LOD_FAR2_SWITCH 250.0f
 
+// Half-width (m) of the dithered cross-fade band around each LOD switch.  The
+// vertex shader hands the fragment shaders a visibility interval in noise
+// space; fragments outside it are dithered out, so the tier dissolves over the
+// band instead of popping.  Must fit inside the hysteresis ring so both sides
+// are uploaded for the whole fade, and the two bands must not overlap.
+#define PROPS_LOD_FADE 12.0f
+
 // Hysteresis margin (m) around the switch.  The cull stage keeps BOTH LOD
-// instances within [SWITCH-margin, SWITCH+margin] so a tree at the boundary
-// does not flicker as the camera moves between re-culls; the vertex shader
-// then shows only one (the hidden side collapses to a point).  Must cover the
-// max camera movement between re-culls (PROPS_CULL_MOVE).
-#define PROPS_LOD_CULL_MARGIN 16.0f
+// instances within [SWITCH-margin, SWITCH+margin] so both sides are uploaded
+// across the dithered fade band and a tree at the boundary does not flicker as
+// the camera moves between re-culls.  It must cover the fade half-width plus
+// the max camera movement between re-culls (PROPS_CULL_MOVE): a tier culled for
+// sitting outside SWITCH-margin can still become visible in the fade band
+// before the next re-cull, leaving dithered holes in the tree.
+#define PROPS_LOD_CULL_MARGIN 24.0f
 
 // The cull stage keeps the far side outside SWITCH-margin; if the switch ever
 // drops below the margin that ring inverts and trees near the camera vanish
 // entirely (both sides culled/hidden at once).
 static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
               "PROPS_LOD_SWITCH must stay outside PROPS_LOD_CULL_MARGIN");
-
-    // Distance from a camera (cx,cz) to a tile's world AABB (origin..origin+size on
-    // both axes); 0 when the camera is inside the tile.  Used to decide which tiles
-    // are close enough for their LOD to matter.
-    static float propsDistCamToTile(float cx, float cz, float originX, float originZ, float size) {
-        float dx = (cx < originX)          ? (originX - cx)
-                   : (cx > originX + size) ? (cx - (originX + size))
-                                           : 0.0f;
-        float dz = (cz < originZ)          ? (originZ - cz)
-                   : (cz > originZ + size) ? (cz - (originZ + size))
-                                           : 0.0f;
-        return sqrtf(dx * dx + dz * dz);
-    }
+static_assert(PROPS_LOD_FADE <= PROPS_LOD_CULL_MARGIN,
+              "PROPS_LOD_FADE must stay inside PROPS_LOD_CULL_MARGIN");
+static_assert(PROPS_LOD_CULL_MARGIN >= PROPS_LOD_FADE + PROPS_CULL_MOVE,
+              "PROPS_LOD_CULL_MARGIN must cover the fade band plus camera travel between re-culls");
+static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
+              "PROPS_LOD_FADE bands must not overlap");
 
     struct CullCam {
         float pos[3];
@@ -3107,11 +3389,12 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             u32 c0 = rng->start, c1 = rng->start + rng->count;
             float cap = kCullDist[sp] + PROPS_CULL_MARGIN;
             cap *= cap;
-            // LOD hard-switch gate (XZ distance, matching azgaar_props.vert): the
-            // hidden LOD side collapses to a point on the GPU, so it needs no
+            // LOD gate (XZ distance, matching propsLodRange in globalset.shader):
+            // the hidden LOD side collapses to a point on the GPU, so it needs no
             // upload outside the hysteresis ring — the GPU would only process its
             // geometry to collapse it.  Near is kept inside SWITCH+margin, far is
-            // kept outside SWITCH-margin; both are kept in between (the VS picks).
+            // kept outside SWITCH-margin; both are kept in between so the
+            // dithered fade band has both tiers.
             float lodMinSq = 0.0f, lodMaxSq = 0.0f;
             u32 role = propsLodRole(sp);
             if (role == 0) {
@@ -3724,8 +4007,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
     struct ScatterJob {
         i32 tileX, tileZ;
         u64 readyStamp;
-        float camX, camZ;    // build-time camera (near-player guarantee)
-        float camPos[3];     // full build-time camera position (cull capture)
+        float camPos[3];     // camera position at enqueue (cull capture)
         float planes[6][4];  // build-time frustum planes (cull capture)
         float yaw, pitch;    // build-time camera rotation (cull capture)
         bool havePlanes;     // false when no camera was available at enqueue
@@ -3854,16 +4136,12 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                     biome = static_cast<u32>(biomeGrid[static_cast<size_t>(gy) * bw + gx]);
                 }
 
-                // Distance from the build-time camera (near-player guarantee).
-                float dxc  = wx - job->camX;
-                float dzc  = wz - job->camZ;
-                float dist = sqrtf(dxc * dxc + dzc * dzc);
-
-                // Clumping gate (world-anchored fBm) + near-player guarantee.
-                float clump     = propsClumpNoise(wx, wz);
-                float clumpKeep = clump > 0.55f ? 1.0f : 0.0f;
-                float near      = 1.0f - smoothstep01(250.0f, 600.0f, dist);
-                float keep      = clumpKeep > near ? clumpKeep : near;
+                // Clumping gate (world-anchored fBm).  Purely a function of the
+                // world position: the scatter must not depend on the live camera,
+                // or moving/re-scattering a tile rearranges its trees and pops
+                // them in around the player.
+                float clump = propsClumpNoise(wx, wz);
+                float keep  = clump > 0.55f ? 1.0f : 0.0f;
 
                 // Sacred-forest landmark discs (workstream E): force keep + 3x
                 // density inside the 300 m radius.  Read-only query (the module
@@ -4184,8 +4462,6 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             tile->tileX      = job->tileX;
             tile->tileZ      = job->tileZ;
             tile->readyStamp = job->readyStamp;
-            tile->camX       = job->camX;
-            tile->camZ       = job->camZ;
             tile->inUse      = true;
             tile->building     = true;  // released in Phase D after the hand-over
         }
@@ -4417,7 +4693,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         engine::VulkanAzgaarPropsData data = {
             .wind    = {cosf(rad), sinf(rad), speed, strength},
             .density = {1.0f, 1.0f, 1.0f, enabled},
-            .lod     = {PROPS_LOD_SWITCH, PROPS_LOD_FAR2_SWITCH, 0.0f, 0.0f},
+            .lod     = {PROPS_LOD_SWITCH, PROPS_LOD_FAR2_SWITCH, PROPS_LOD_FADE, 0.0f},
         };
 
         // Player reaction: push the ground position + horizontal speed into the
@@ -4463,7 +4739,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         g_world         = world;
         g_propsDebug    = getenv("ENGINE_AZGAAR_PROPS_DEBUG") != nullptr;
         g_propsDisabled = getenv("ENGINE_AZGAAR_PROPS_DISABLED") != nullptr;
-        g_runtimeAsync  = true;
+        g_runtimeAsync  = false;
         if (const char* async = getenv("ENGINE_PROCTREE_ASYNC"); async && *async)
             g_runtimeAsync = atoi(async) != 0;
 
@@ -4474,14 +4750,19 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
             h ^= static_cast<u32>(static_cast<unsigned char>(*p));
             h *= 16777619u;
         }
-        // A new seed on every game load changes both the generated tree shapes
-        // and the variant chosen at each world position. The seed remains fixed
-        // for the whole load, so tile eviction/regeneration is still deterministic.
+        // A new seed on every game load changes the variant chosen at each world
+        // position.  The seed remains fixed for the whole load, so tile eviction/
+        // regeneration is still deterministic.
         u32 loadSeed = utils::randomU32() ^ static_cast<u32>(utils::nanos());
         if (const char* fixed = getenv("ENGINE_PROCTREE_SEED"); fixed && *fixed)
             loadSeed = static_cast<u32>(strtoul(fixed, nullptr, 0));
         g_mapSeed = h ^ loadSeed;
         if (g_mapSeed == 0) g_mapSeed = 1;
+        // Runtime tree variants are generated up front and cached in cache/trees/,
+        // so their seed must not depend on the per-load seed: the shapes stay the
+        // same on every load and the cache can be reused.
+        g_treeSeedBase = h;
+        if (g_treeSeedBase == 0) g_treeSeedBase = 1;
 
         g_treeVariantLimit = 8;
         if (const char* count = getenv("ENGINE_PROCTREE_VARIANTS"); count && *count) {
@@ -4543,7 +4824,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         pollRuntimeBuild();
         static int hitchOn = -1;
         if (hitchOn < 0) hitchOn = getenv("ENGINE_HITCH_DEBUG") != nullptr;
-        u32 enqNew = 0, enqStale = 0;
+        u32 enqNew = 0;
         propsPushWind(g_world);
 
         engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
@@ -4553,9 +4834,8 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         std::vector<engine::HeightmapTileView> views(cap);
         u32 n = heightmapTerrainSnapshotTiles(ht, views.data(), cap);
 
-        // Get the build-time camera position (for the near-player guarantee) plus the
-        // frustum / rotation captured for the scatter-time cull.
-        float camX = 0.0f, camZ = 0.0f;
+        // Get the camera position plus the frustum / rotation captured for the
+        // scatter-time cull.
         float camPos[3]    = {0.0f, 0.0f, 0.0f};
         float planes[6][4] = {};
         float camYaw = 0.0f, camPitch = 0.0f;
@@ -4564,8 +4844,6 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         if (camEntity) {
             engine::Transform* t = getComponent(camEntity->scene, engine::Transform, camEntity->id);
             if (t) {
-                camX = t->pos[0];
-                camZ = t->pos[2];
                 memcpy(camPos, t->pos, sizeof(camPos));
             }
             engine::Camera* cam = getComponent(camEntity->scene, engine::Camera, camEntity->id);
@@ -4592,31 +4870,9 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                         break;
                     }
                 }
-                // Re-scatter when the camera has moved far enough that this tile's
-                // scatter-time camera assumptions could have changed — the
-                // near-player guarantee.  Only tiles within range of either the
-                // current or the build-time camera are affected.
-                bool camStale = false;
-                if (tile && tile->inUse && !tile->building) {
-                    float dx = camX - tile->camX;
-                    float dz = camZ - tile->camZ;
-                    if (dx * dx + dz * dz > PROPS_LOD_DIST * PROPS_LOD_DIST) {
-                        float tsz     = ht->tileSizeMeters;
-                        float nearNow = propsDistCamToTile(camX, camZ, v->originX, v->originZ, tsz);
-                        float nearThen =
-                            propsDistCamToTile(tile->camX, tile->camZ, v->originX, v->originZ, tsz);
-                        camStale = (nearNow < PROPS_LOD_DIST) || (nearThen < PROPS_LOD_DIST);
-                    }
-                }
-                bool needsBuild =
-                    (!tile || tile->readyStamp != v->readyStamp || !tile->inUse || camStale);
-                u32 reason = 0;  // 1 = new stamp, 2 = stale build-time camera
-                if (needsBuild) {
-                    if (!tile || !tile->inUse || tile->readyStamp != v->readyStamp)
-                        reason = 1;
-                    else
-                        reason = 2;
-                }
+                // Tile scatter is deterministic, so it only rebuilds for a new
+                // terrain tile stamp, never because the camera moved.
+                bool needsBuild = (!tile || tile->readyStamp != v->readyStamp || !tile->inUse);
                 utils::threadUnlock(&g_stateLock);
                 if (needsBuild) {
                     utils::threadLock(&g_stateLock);
@@ -4635,8 +4891,6 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                         PropsTileState ns = {.tileX      = v->tileX,
                                              .tileZ      = v->tileZ,
                                              .readyStamp = v->readyStamp,
-                                             .camX       = 0.0f,
-                                             .camZ       = 0.0f,
                                              .inUse      = true,
                                              .building   = true};
                         g_tiles.push_back(ns);
@@ -4648,8 +4902,6 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                         job->tileX        = v->tileX;
                         job->tileZ        = v->tileZ;
                         job->readyStamp = v->readyStamp;
-                        job->camX       = camX;
-                        job->camZ       = camZ;
                         memcpy(job->camPos, camPos, sizeof(camPos));
                         memcpy(job->planes, planes, sizeof(planes));
                         job->yaw        = camYaw;
@@ -4657,20 +4909,14 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
                         job->havePlanes = havePlanes;
                         job->planesCurrent = havePlanes && engine::cameraIsCurrent();
                         utils::threadPoolAddWork(g_pool, propsScatterJob, job);
-                        if (reason == 1)
-                            enqNew++;
-                        else
-                            enqStale++;
+                        enqNew++;
                     }
                 }
             }
         }
 
-        if (hitchOn && (enqNew + enqStale) > 0) {
-            utils::info("HITCH: scatter enqueue %u jobs (new=%u stale=%u)",
-                        static_cast<unsigned>(enqNew + enqStale),
-                        static_cast<unsigned>(enqNew),
-                        static_cast<unsigned>(enqStale));
+        if (hitchOn && enqNew > 0) {
+            utils::info("HITCH: scatter enqueue %u jobs", static_cast<unsigned>(enqNew));
         }
 
         // Drop CPU state for tiles that left the window (their GPU buffer is
@@ -4744,7 +4990,7 @@ static_assert(PROPS_LOD_SWITCH > PROPS_LOD_CULL_MARGIN,
         engine::VulkanAzgaarPropsData off = {
             .wind    = {0, 0, 0, 0},
             .density = {0, 0, 0, 0},
-            .lod     = {PROPS_LOD_SWITCH, PROPS_LOD_FAR2_SWITCH, 0.0f, 0.0f},
+            .lod     = {PROPS_LOD_SWITCH, PROPS_LOD_FAR2_SWITCH, PROPS_LOD_FADE, 0.0f},
             .playerPos = {1.0e9f, 1.0e9f, 1.0e9f, 0.0f}};
         engine::vulkanResourceSetAzgaarPropsData(&off);
 

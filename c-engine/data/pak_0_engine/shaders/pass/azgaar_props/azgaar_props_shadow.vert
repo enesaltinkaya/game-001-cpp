@@ -5,9 +5,9 @@
 
 // ── Azgaar props CSM shadow vertex shader ─────────────────────────────────
 // Casts the vegetation / buildings / landmarks into the sun cascade shadow
-// maps.  Replicates azgaar_props.vert's transform exactly (hard LOD switch,
-// yaw, uniform scale, wind sway at the current frame time) so the cast
-// geometry matches what the colour pass draws this frame, then projects with
+// maps.  Replicates azgaar_props.vert's transform exactly (dithered LOD
+// cross-fade, yaw, uniform scale, wind sway at the current frame time) so the
+// cast geometry matches what the colour pass draws this frame, then projects with
 // the active cascade's light view-projection from the scene buffer.  The
 // hidden LOD side collapses to a point (visScale 0), so it writes nothing —
 // same as the colour / pre-pass shaders.
@@ -23,6 +23,7 @@ layout(location = 6) in float inPhase;   // 0..2pi wind de-sync
 
 layout(location = 0) out vec2 outUV;
 layout(location = 1) flat out uint outTexId;
+layout(location = 2) flat out vec2 outLodRange; // dithered LOD survival interval
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
@@ -38,17 +39,12 @@ layout(push_constant) uniform PropShadowPush {
 } pc;
 
 void main() {
-    // Hard distance LOD switch — identical to azgaar_props.vert, so the set
-    // of casters matches the visible set (exactly one LOD per tree).
-    float dist = length(inPos.xz - sceneBuffer.cameras[0].position.xz);
-    float visible;
-    if (pc.lodRole < 0.5)      visible = (dist <  sceneBuffer.props.lod.x) ? 1.0 : 0.0; // near
-    else if (pc.lodRole < 1.5) visible = (dist >= sceneBuffer.props.lod.x &&
-                                          dist <  sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far
-    else if (pc.lodRole < 2.5) visible = 1.0;                                          // no LOD
-    else if (pc.lodRole < 3.5) visible = (dist >= sceneBuffer.props.lod.y) ? 1.0 : 0.0; // far2
-    else                       visible = (dist >= sceneBuffer.props.lod.x) ? 1.0 : 0.0; // far-only
-    float visScale = (visible < 0.5) ? 0.0 : 1.0;
+    // Dithered LOD cross-fade — same intervals as azgaar_props.vert, so the
+    // set of casters dissolves with the visible geometry; a fully hidden tier
+    // collapses to a point and casts nothing.
+    float dist    = length(inPos.xz - sceneBuffer.cameras[0].position.xz);
+    vec2 lodRange = propsLodRange(dist, pc.lodRole);
+    float visScale = (lodRange.y > lodRange.x) ? 1.0 : 0.0;
 
     vec3 local = inPosition * (inScale * visScale);
 
@@ -86,4 +82,5 @@ void main() {
                   * vec4(worldPos, 1.0);
     outUV    = inUV;
     outTexId = inTexId;
+    outLodRange = lodRange;
 }

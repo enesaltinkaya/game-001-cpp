@@ -255,6 +255,14 @@ side is `c-game/game/azgaar/AzgaarProps.h` (deterministic per-tile scatter
 pushed to the domain-agnostic `azgaar_props` render pass); standalone helpers
 live in `tools/` (`build-vegetation-builder.sh`, `build-terrain-chunker.sh`).
 
+Runtime tree variants (ProcThreeTree/QuickJS) are generated up front during world
+load, in parallel, before the scatter runs, and cached in `cache/trees/` next to
+the executable (`utils::platform.cacheDirectory`, the general folder for generated
+cache files). Cache file names carry the runtime bundle CRC, so editing
+`proctree/runtime.js` invalidates them. `ENGINE_PROCTREE_ASYNC=1` restores the old
+background streaming/publish path (debug only; it makes trees change shape when a
+variant is published mid-run).
+
 ## Grass blades
 
 Read `docs/grass-blades.md` before touching ground cover. Ground cover is
