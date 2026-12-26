@@ -493,6 +493,14 @@ static void serviceRecreateRequest(void) {
     vulkanWaitIdle("swapchain recreate");
 
     createSwapchain();
+
+    /* Garbage entries registered from the per-frame command buffer (e.g. the
+     * debug navmesh/physics vertex uploads) reference its flight fence. The
+     * device is idle here, so drain them while the old flight fences still
+     * exist — createPerFlightItems() destroys those fences unconditionally,
+     * which would leave stale handles for vulkanCleanupGarbage() to poll. */
+    vulkanCleanupGarbage();
+
     createPerFlightItems();
 
     utils::debug("vulkanSwapchain: rebuilt %.1f ms after the request (forced: %d)",

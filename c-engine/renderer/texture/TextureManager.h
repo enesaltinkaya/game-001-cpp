@@ -17,6 +17,9 @@ Texture* getTextureById(u32 id);
 // For embedded glTF textures (data not in paks).
 Texture* createTextureFromData(const char* name, const u8* data, u64 size, const char* mime, bool nonColor);
 
+// For generated raw RGBA8 pixels (no PNG round trip).
+Texture* createTextureFromRgba(const char* name, const u8* rgba, u32 width, u32 height, bool nonColor);
+
 void textureManagerInit();
 void textureManagerDestroy();
 }  // namespace engine

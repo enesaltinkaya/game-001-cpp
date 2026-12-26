@@ -11,9 +11,7 @@
 #include "renderer/vulkan/pass/azgaar_props/VulkanAzgaarPropsPass.h"
 #include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
 #include "renderer/vulkan/resources/VulkanResourceManager.h"
-#include "procedural/tree/TreeGen.h"
-#include "procedural/tree/ProcThreeTreeRuntime.h"
-#include "azgaar/AzgaarPropsGlb.h"
+#include "procedural/tree/ProcThreeTree.h"
 #include "player/Player.h"
 #include "renderer/texture/TextureManager.h"
 #include "thread/Thread.h"
@@ -21,23 +19,20 @@
 #include "timer/Timer.h"
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
+#include <cmath>
 #include <math.h>
-#include <memory>
+#include <span>
+#include <thread>
 #include <stdlib.h>
 #include <string.h>
-#include <pthread.h>
 
 namespace game {
     static u32 g_variantCount[AZGAAR_PROP_COUNT];  // per-species variant slot count
     static std::vector<engine::PropVariantRange> g_variantTable;  // live variant rows
-    static u32 g_meshVertCount = 0;  // merged mesh arena used vertices
-    static u32 g_meshIdxCount  = 0;  // merged mesh arena used indices
-    static PropGlbSet g_propGlb;                   // offline ProcThreeTree meshes
-    static u32 g_mapSeed;                          // random per game load, fixed within a load
-    static u32 g_treeSeedBase;                     // map hash only: runtime tree shapes are cached
-    static engine::ProcThreeTreeRuntime g_procTreeRuntime;
-    static u32 g_treeVariantLimit = 8;             // runtime pool size, capped by kTreeVariants
-    static u32 g_fallbackVariantLimit = 4;         // small initial pool while async generation runs
+    static u32 g_mapSeed;                          // map hash only: scatter is stable across loads
+    static u32 g_treeSeedBase;                     // map hash only: tree variant seeds are cached
+    static u32 g_treeVariantLimit = 8;             // variant pool size, capped by kTreeVariants
     static bool g_runtimeTextured[AZGAAR_PROP_COUNT];
     static bool g_propsDebug;
 
@@ -151,78 +146,6 @@ namespace game {
         g_grassTexLoaded = true;
     }
 
-    // ── Tree leaf card textures ───────────────────────────────────────────────
-    // Generated canopies are flat tinted cards until they carry a leaf texture.
-    // These are alpha-masked leaf sprigs: the upstream ez-tree leaf textures (MIT,
-    // (c) 2024 Daniel Greenheck - see licenses/ez-tree.license.txt), used for
-    // the same reason the generator is: they are what the reference viewer is
-    // tuned against.  Critically they are SQUARE, which is what the generator's
-    // leaf card is (tree.js `W = L = leafSize`, TreeGen.cpp half-width size*0.5),
-    // so UV 0..1 maps with no distortion.  The earlier Gleditsia sprigs were
-    // 512x1024 and therefore rendered 2x too wide on the square card.
-    // The props colour, depth and shadow passes all alpha-test texId'd verts, so
-    // the cards get correct silhouettes and dappled shadows for free.
-    static const char* kLeafTexPaths[] = {
-        "images/tree-textures/leaf-ash.png",
-        "images/tree-textures/leaf-oak.png",
-    };
-    static const u32 kLeafTexCount = sizeof(kLeafTexPaths) / sizeof(kLeafTexPaths[0]);
-    static u32 g_leafTexIds[kLeafTexCount];
-    // Bark texture for the generated trunks (extracted from the old authored
-    // deciduous model).
-    // Bark verts carry a non-white vertex colour, so the shader treats them as
-    // non-tintable and shows the texture as-is.
-    static const char* kBarkTexPaths[] = {
-        "images/tree-textures/bark.jpg",
-    };
-    static const u32 kBarkTexCount = sizeof(kBarkTexPaths) / sizeof(kBarkTexPaths[0]);
-    static u32 g_barkTexIds[kBarkTexCount];
-    static bool g_leafTexLoaded = false;
-
-    // Seed pods, extracted from the old authored deciduous model.  That model
-    // carried a SECOND alpha card layer of these mixed in with the leaf sprigs,
-    // and that is what gave its canopy a green/rust variation.  The upstream
-    // viewer has no pod layer at all (its canopy is ~4% brown), so this is now a
-    // rare accent - see TreeSpeciesSpec::podEvery.  Padded to the card's square
-    // aspect like the leaf textures.
-    static const char* kPodTexPaths[] = {
-        "images/tree-textures/pod-a.png",
-    };
-    static const u32 kPodTexCount = sizeof(kPodTexPaths) / sizeof(kPodTexPaths[0]);
-    static u32 g_podTexIds[kPodTexCount];
-
-    static void leafLoadTextures(void) {
-        if (g_leafTexLoaded) return;
-        for (u32 i = 0; i < kLeafTexCount; i++) {
-            engine::Texture* t = engine::getTextureByName(kLeafTexPaths[i]);
-            if (t && t->id >= 0) {
-                g_leafTexIds[i] = static_cast<u32>(t->id);
-            } else {
-                utils::warn("azgaarProps: leaf texture not found: %s", kLeafTexPaths[i]);
-                g_leafTexIds[i] = NO_PROPS_TEX;
-            }
-        }
-        for (u32 i = 0; i < kBarkTexCount; i++) {
-            engine::Texture* t = engine::getTextureByName(kBarkTexPaths[i]);
-            if (t && t->id >= 0) {
-                g_barkTexIds[i] = static_cast<u32>(t->id);
-            } else {
-                utils::warn("azgaarProps: bark texture not found: %s", kBarkTexPaths[i]);
-                g_barkTexIds[i] = NO_PROPS_TEX;
-            }
-        }
-        for (u32 i = 0; i < kPodTexCount; i++) {
-            engine::Texture* t = engine::getTextureByName(kPodTexPaths[i]);
-            if (t && t->id >= 0) {
-                g_podTexIds[i] = static_cast<u32>(t->id);
-            } else {
-                utils::warn("azgaarProps: pod texture not found: %s", kPodTexPaths[i]);
-                g_podTexIds[i] = NO_PROPS_TEX;
-            }
-        }
-        g_leafTexLoaded = true;
-    }
-
     // ── Grass cards vs the procedural blade pass ─────────────────────────
     // The engine's grass pass (VulkanGrassPass) grows real blades out of the same
     // ground these crossed cards occupy, so by default the cards step aside while
@@ -254,15 +177,6 @@ namespace game {
                                u32& outIdxCap,
                                std::vector<engine::PropsVertex>& outVerts,
                                std::vector<u32>& outIdx);
-
-    // Row index of a (species, variant) slot in the flat variant table
-    // (rows are ordered species-major; g_variantCount holds the fixed slot
-    // counts chosen at load).
-    static u32 propsVariantRow(u32 species, u32 variant) {
-        u32 row = 0;
-        for (u32 s = 0; s < species && s < AZGAAR_PROP_COUNT; s++) row += g_variantCount[s];
-        return row + variant;
-    }
 
     // ── Species metadata (const table; Phase 1 = vegetation 0..12) ───────────
     // Placeholders are authored at UNIT height (base y=0, top y=1) with
@@ -430,16 +344,6 @@ namespace game {
         p->color[2]            = 1.0f;
         mb->vertCount++;
         return i;
-    }
-
-    // Override a vertex' part colour (e.g. mark trunk verts brown so they are
-    // NOT tinted by the per-instance biome colour).  `color` is a 3-float array.
-    static void mbVertColor(MeshBuilder* mb, u32 idx, const float color[3]) {
-        if (idx == (u32)-1 || idx >= mb->vertCount) return;
-        engine::PropsVertex* p = &mb->verts[idx];
-        p->color[0]            = color[0];
-        p->color[1]            = color[1];
-        p->color[2]            = color[2];
     }
 
     static void mbTri(MeshBuilder* mb, u32 a, u32 b, u32 c) {
@@ -635,21 +539,6 @@ namespace game {
         }
     }
 
-    // A single small quad (flowers): unit UV so the fragment shader's radial alpha
-    // test reads it as a flower dot.  A thin stem rises to the quad.
-    static void mbFlower(MeshBuilder* mb) {
-        // stem
-        mbCylinder(mb, 0.0f, 0.0f, 0.0f, 0.9f, 0.02f, 4);
-        // flower head: a diamond quad at y=1.0 with unit UV.
-        float h = 0.9f;
-        float s = 0.28f;
-        u32 n   = mbAddVert(mb, 0.0f, h + s, 0.0f, 0, 1, 0, 0.5f, 1.0f);
-        u32 e   = mbAddVert(mb, s, h, 0.0f, 0, 1, 0, 1.0f, 0.5f);
-        u32 w   = mbAddVert(mb, -s, h, 0.0f, 0, 1, 0, 0.0f, 0.5f);
-        u32 f   = mbAddVert(mb, 0.0f, h - s * 0.5f, 0.0f, 0, 1, 0, 0.5f, 0.0f);
-        mbQuad(mb, n, e, f, w);
-    }
-
     // A box from baseY..topY centred at (cx, cz) with half-widths hx/hz:
     // 24 verts (4 per face, flat per-face outward normals), 12 tris.
     //
@@ -725,431 +614,11 @@ namespace game {
         mbTri(mb, fr, rg, rr);  // right gable
     }
 
-    // Per-species geometry builders (unit height, base at y=0).
-    // Baked brown trunk colour: NOT tinted by the per-instance biome tint, so
-    // trunks stay brown like in Blender instead of going green in-game.
-    static const float kTrunkColor[3] = {0.36f, 0.25f, 0.16f};
-
-    // Colour the contiguous vertex block added by the most recent geometry call
-    // (a single mbCylinder / mbCone), starting at `start`.
-    static void mbColorSince(MeshBuilder* mb, u32 start, const float color[3]) {
-        for (u32 i = start; i < mb->vertCount; i++) mbVertColor(mb, i, color);
-    }
-
     // Set the per-vertex texture-array index on the contiguous vertex block added
     // since `start` (e.g. a grass card that samples a grass texture).  Vertices
     // default to NO_PROPS_TEX (procedural, plain tint).
     static void mbSetTexIdSince(MeshBuilder* mb, u32 start, u32 texId) {
         for (u32 i = start; i < mb->vertCount; i++) mb->verts[i].texId = texId;
-    }
-
-    // ── Generated trees (engine::tree, the ez-tree port) ───────────────────────
-    //
-    // The generator grows a tree in its own units (a preset trunk is ~40 units
-    // tall), so the mesh is normalised to unit height with its base at y=0 and
-    // its XZ centre on the origin — exactly like the hand-written builders, so
-    // the scatter's kSpecies minHeight/maxHeight scaling keeps working.
-    //
-    // Bark verts get the baked brown (NOT tinted by the biome colour), leaf
-    // cards stay white = tintable, so the biome paints the canopy only.
-
-    struct TreeSpeciesSpec {
-        engine::tree::Preset preset;
-        engine::tree::Detail detail;
-        bool stripLeaves;  // dead wood: the same skeleton, no leaf cards
-        int leafTex;       // base index into g_leafTexIds; -1 = flat tinted card
-        int barkTex;       // index into g_barkTexIds; -1 = flat trunk colour
-        // Canopy density overrides for the generator's leaf pass.  0 = keep the
-        // preset's own value.  The shipped presets were tuned against the
-        // upstream viewer's leaf textures; our sprig sprites want much smaller,
-        // much more numerous cards, and
-        // `detail.leafScale` is the wrong knob for that (it means "compensate
-        // for LOD thinning").  See kDeciduousSpecs.
-        int leafCount;   // cards per last-level branch
-        float leafSize;  // card side in generator units (the card is square)
-        // Seed-pod card layer (see kPodTexPaths).  podTex indexes g_podTexIds,
-        // -1 = no pods.  podEvery emits one pod card for every N leaf cards.
-        int podTex;
-        int podEvery;
-    };
-
-    // Variants per generated species.  Each variant is a different seed, so a
-    // forest shows several silhouettes instead of one cloned tree.
-    static const u32 kTreeVariants = 32;  // maximum runtime pool; ENGINE_PROCTREE_VARIANTS sets the active size
-
-    // Detail levels are the generator's LOD knobs (section ring stride, radial
-    // segment factor, leaf stride, leaf size compensation, billboard crossing).
-    // Trees are instanced thousands of times, so the leaf cards — not the bark —
-    // set the budget: keep them thinned and let leafScale hold the canopy
-    // coverage.
-    //
-    // ── BARK-ONLY LOD pair ───────────────────────────────────────────────────
-    // Each tree species ships a near mesh and a *_FAR mesh, and the pair differs
-    // in the BARK knobs alone (sectionStride, segmentFactor).  The leaf fields
-    // (leafStride, leafScale, billboard) are identical across the pair, so the
-    // crown is literally the same geometry on both sides of PROPS_LOD_SWITCH and
-    // the switch is invisible; only the trunk and branch tubes get rounder up
-    // close.  meshSkeleton draws no randomness (only generateSkeleton does), so
-    // the two LODs are the same tree tessellated twice, not two trees.
-    //
-    // A third *_FAR2 tier (beyond PROPS_LOD_FAR2_SWITCH) tessellates the bark
-    // down further and keeps the same leaf fields as the far tier, so the crown
-    // is identical across all three tiers and the switch cannot be seen.
-    //
-    // That is the whole point.  The old pair changed the leaves too (near: leaf
-    // stride 5 + DOUBLE billboards, far: stride 10 + single), and that jump in the
-    // crown silhouette was the tree pop-in.  It was also the worst value in the
-    // frame: the near LOD only rendered where crowns are LARGE on screen, and
-    // every leaf card is an alpha-tested discard in the colour, depth AND shadow
-    // passes.  Bark is the cheap half of the trade — opaque triangles, no
-    // overdraw, no discard — so it is the only thing allowed to change.  Exact
-    // per-tree counts (the same for all 4 seeds; they match the
-    // ENGINE_AZGAAR_PROPS_DUMP objs):
-    //
-    //   species        bark near        bark far       leaf cards (BOTH LODs)
-    //   ash medium     2684 v / 2778 t  2060 v / 1836 t  2112 v / 1056 t
-    //   ash large      3616 v / 3704 t  2800 v / 2478 t  2200 v / 1100 t
-    //   ash small      1135 v / 1368 t   684 v /  690 t  1004 v /  502 t
-    //   aspen medium   1003 v / 1170 t   684 v /  690 t   512 v /  256 t
-    //   pine (conifer) 1665 v / 2000 t  1000 v / 1002 t  2460 v / 1230 t
-    //
-    // So the near LOD adds ~50-100% to the bark (about +0.5-1k opaque triangles per
-    // tree inside PROPS_LOD_SWITCH) and exactly nothing to the cards, which are the
-    // part that costs.
-    // ─────────────────────────────────────────────────────────────────────────
-    static const TreeSpeciesSpec kConiferSpec = {
-        engine::tree::Preset::PineMedium, {3, 0.5, 2, 1.9, engine::tree::Billboard::Single}, false,
-        -1, -1, 0, 0.0f, -1, 0};
-    static const TreeSpeciesSpec kConiferFarSpec = {
-        engine::tree::Preset::PineMedium, {5, 0.35, 2, 1.9, engine::tree::Billboard::Single}, false,
-        -1, -1, 0, 0.0f, -1, 0};
-    // Far2 tier: coarser bark only.  Leaf fields match kConiferFarSpec
-    // (stride 2 / scale 1.9), so the crown geometry is identical to the far
-    // tier and the switch stays invisible.
-    static const TreeSpeciesSpec kConiferFar2Spec = {
-        engine::tree::Preset::PineMedium, {10, 0.2, 2, 1.9, engine::tree::Billboard::Single},
-        false, -1, -1, 0, 0.0f, -1, 0};
-    // Shrubs are 0.7-1.8 m tall, so they get the cheapest preset (a low,
-    // spreading 2-level bush) and heavy thinning: ~860 verts, not 3300.
-    static const TreeSpeciesSpec kShrubSpec = {
-        engine::tree::Preset::Bush2, {5, 0.35, 3, 2.0, engine::tree::Billboard::Single}, false, 0,
-        -1, 0, 0.0f, -1, 0};
-    // Second bush silhouette: the 3-level bush_1 preset.  Shrub variants 0-1
-    // are Bush2, 2-3 are Bush1, so an understory patch mixes low-spreadening
-    // and taller, finer-branched bushes instead of one cloned bush.
-    static const TreeSpeciesSpec kShrubSpec1 = {
-        engine::tree::Preset::Bush1, {5, 0.35, 3, 2.0, engine::tree::Billboard::Single}, false, 0,
-        -1, 0, 0.0f, -1, 0};
-    // Far shrub tier (beyond PROPS_LOD_SWITCH): same bush skeleton/seed as the
-    // near tier, coarser bark and half the leaf cards with a sqrt(2) larger card
-    // so the silhouette and coverage hold while the triangle count drops.
-    static const TreeSpeciesSpec kShrubFarSpec = {
-        engine::tree::Preset::Bush2, {10, 0.25, 6, 2.828, engine::tree::Billboard::Single}, false,
-        0, -1, 0, 0.0f, -1, 0};
-    static const TreeSpeciesSpec kShrubFarSpec1 = {
-        engine::tree::Preset::Bush1, {10, 0.25, 6, 2.828, engine::tree::Billboard::Single}, false,
-        0, -1, 0, 0.0f, -1, 0};
-    static const TreeSpeciesSpec kDeadTreeSpec = {
-        engine::tree::Preset::OakMedium, {5, 0.35, 1, 1.0, engine::tree::Billboard::Single}, true,
-        -1, 0, 0, 0.0f, -1, 0};
-    // Broadleaf counterpart of the conifer: same preset as the dead tree but
-    // fully leaved.  Leaf cards stay white and pick up the biome canopy tint,
-    // exactly like the conifer.
-    //
-    // The near/far pair below differs in bark tessellation only — see the
-    // BARK-ONLY LOD pair note above kConiferSpec.  Keep the leaf fields of a row
-    // and its *_FAR twin identical or the crown pops again at the switch.
-    //
-    // Presets are the ASH family, matching the ez-tree.dev screenshot, and
-    // leafSize is left at each preset's own value (0 = keep preset).  This is not
-    // a taste choice: the oak/aspen presets put bare twigs on display.  Their
-    // `leaves.start` is 0.12-0.16 and their last-level branches are long and thin
-    // (oak length[3] 7.16), so branch ends run past the leaf cards and read as
-    // sticks jutting out of the crown.  Ash sets `leaves.start` to 0 with shorter,
-    // thicker twigs, so leaves run the full branch length and nothing pokes out.
-    // Confirmed by deleting bark geometry: the sticks vanish with it, so they were
-    // branch tubes, not leaf cards.
-    //
-    // The ash sprig texture also matters: it covers 15.7% of its card with small
-    // roundish leaflets against the old Gleditsia sprig's 41.3% with ~20 large
-    // ones, so the canopy reads as a leafy mass instead of a stack of combs.
-    //
-    // Seed-pod layer is OFF (podTex -1): the upstream viewer has no pod layer at
-    // all - its canopy is ~4% brown against our old 20-50% - so the rust mottling
-    // the authored deciduous.dat had is deliberately not reproduced here.  Set
-    // podTex back to 0 and podEvery to N to re-point 1 leaf card in N at the pod
-    // sprite (see kPodTexPaths).
-    //
-    // One spec per variant, so a stand mixes genuinely different trees instead of
-    // four seeds of one architecture.  Four seeds of a single preset are almost
-    // the same tree: branch count is fixed by the preset (all four sat at exactly
-    // 183) and crown slenderness varied by only 8% (0.632-0.682).  The authored
-    // deciduous.dat had six models spanning crown/height 0.48-0.82, which is the
-    // diversity the old screenshots show.
-    //
-    // `leafCount` is raised above each preset's own value (ash medium 16 -> 32,
-    // ash large 10 -> 24, ash small 30 -> 56, aspen medium 11 -> 28): the upstream
-    // viewer is normally seen from inside the crown, where its default coverage
-    // reads as dense, but from a game camera the same crown is see-through.  The
-    // values are solved per preset so every variant lands at a similar card count,
-    // since leaves are placed per last-level branch and the presets differ hugely
-    // in branch count.  They feed the generator's RNG stream, so changing one
-    // changes the tree, not just its density (only `detail` thins without
-    // reshaping).
-    //
-    // leafStride 5, leafScale 0.95 (upstream default is stride 1 / scale 1.0):
-    // every leaf card is an alpha-tested discard in the colour, depth AND shadow
-    // passes, so leaf count is the frame budget, and at the upstream density the
-    // crown reads as a solid green mass with no sky through it.  Coverage is
-    // cards x leafScale^2, so stride is the only knob that buys frame time —
-    // leafScale moves coverage without buying anything.  The stride was thinned
-    // hard against upstream (~17% of its card count at stride 10) and screenshots
-    // at 1.0 / 0.6 / 0.5 / 0.35 of that value show the silhouette holding to 0.6
-    // and going wispy below it.  Halved to 5 (2x cards) together with the 3x
-    // tree-count increase (propsTreeDensity): crowns read as a leaf mass, not a
-    // skeleton, at the cost of the leaf passes.
-    //
-    // Measured on the parked camera (savanna: a couple of trees at ~25 m, several
-    // dozen at 60-200 m), avg of 600 frames, ENGINE_LOG_PASS_GPU=1.  The first
-    // table is the retired two-LOD pair (near stride / far stride):
-    //
-    //   stride 3 / 6   azgaar_props 1.67 ms   total 6.75 ms   147 fps
-    //   stride 4 / 8   azgaar_props 1.30 ms   total 6.26 ms   159 fps
-    //   stride 5 / 10  azgaar_props 1.13 ms   total 6.02 ms   165 fps   <- then
-    //   stride 6 / 12  azgaar_props 1.00 ms   total 5.85 ms   166 fps
-    //   stride 9 / 17  azgaar_props 0.81 ms   total 5.60 ms   178 fps
-    //
-    // and this the current scheme — leaves fixed at stride 5 on both LODs, bark
-    // the only LOD knob.  These two rows are back-to-back at ONE parked camera (a
-    // trunk ~5 m off the lens, a tree line at 40-70 m), so they are directly
-    // comparable:
-    //
-    //   leaf-changing pair (old)  azgaar_props 0.85 ms  depth 0.53  total 4.50 ms
-    //   bark-only pair (shipped)  azgaar_props 0.66 ms  depth 0.47  total 4.21 ms
-    //
-    // i.e. rounder trunks up close for ~nothing: the extra bark is opaque
-    // triangles inside PROPS_LOD_SWITCH, while every alpha-tested card in the
-    // frame is one you already paid for.  The saving scales with how many trees
-    // sit inside PROPS_LOD_SWITCH — from a vantage with two trees at ~25 m and a
-    // tree line at 60-200 m the old pair cost 1.28 ms there.
-    //
-    // If crowns ever read too bare up close, the knob is DOUBLE billboards, not a
-    // second leaf LOD — stride 5 + DOUBLE on both LODs costs about what the old
-    // pair did and fills the crown from every angle, but every tree out to 800 m
-    // pays for it.
-    //
-    // The saving scales with tree count, so a closed forest gains far more than
-    // this open scene shows.
-    //
-    // Dial it live with ENGINE_TREE_LEAF_DENSITY (see propsLeafDensity) instead of
-    // rebuilding per try; it divides these strides, so it is relative to whatever
-    // ships here.
-    static const TreeSpeciesSpec kDeciduousSpecs[4] = {
-        // the ez-tree.dev reference architecture
-        {engine::tree::Preset::AshMedium, {3, 0.5, 5, 0.95, engine::tree::Billboard::Single},
-         false, 0, 0, 32, 0.0f, -1, 0},
-        // tallest, widest crown
-        {engine::tree::Preset::AshLarge, {3, 0.5, 5, 0.95, engine::tree::Billboard::Single},
-         false, 0, 0, 24, 0.0f, -1, 0},
-        // small, narrow crown
-        {engine::tree::Preset::AshSmall, {3, 0.5, 5, 0.95, engine::tree::Billboard::Single},
-         false, 0, 0, 56, 0.0f, -1, 0},
-        // columnar, sparse branching: shape contrast to the ashes
-        {engine::tree::Preset::AspenMedium, {3, 0.5, 5, 0.95, engine::tree::Billboard::Single},
-         false, 0, 0, 28, 0.0f, -1, 0},
-    };
-    // Same four trees, bark tessellated down (sectionStride 5, segmentFactor 0.35)
-    // and the leaf fields copied through untouched, so the switch cannot be seen.
-    static const TreeSpeciesSpec kDeciduousFarSpecs[4] = {
-        {engine::tree::Preset::AshMedium, {5, 0.35, 5, 0.95, engine::tree::Billboard::Single},
-         false, 0, 0, 32, 0.0f, -1, 0},
-        {engine::tree::Preset::AshLarge, {5, 0.35, 5, 0.95, engine::tree::Billboard::Single},
-         false, 0, 0, 24, 0.0f, -1, 0},
-        {engine::tree::Preset::AshSmall, {5, 0.35, 5, 0.95, engine::tree::Billboard::Single},
-         false, 0, 0, 56, 0.0f, -1, 0},
-        {engine::tree::Preset::AspenMedium, {5, 0.35, 5, 0.95, engine::tree::Billboard::Single},
-         false, 0, 0, 28, 0.0f, -1, 0},
-    };
-    // Far2 tier (beyond PROPS_LOD_FAR2_SWITCH): coarser bark only.  Leaf fields
-    // match kDeciduousFarSpecs (stride 5 / scale 0.95), so the crown geometry
-    // is identical to the far tier and the switch stays invisible.
-    static const TreeSpeciesSpec kDeciduousFar2Specs[4] = {
-        {engine::tree::Preset::AshMedium, {10, 0.2, 5, 0.95, engine::tree::Billboard::Single},
-         false, 0, 0, 32, 0.0f, -1, 0},
-        {engine::tree::Preset::AshLarge, {10, 0.2, 5, 0.95, engine::tree::Billboard::Single},
-         false, 0, 0, 24, 0.0f, -1, 0},
-        {engine::tree::Preset::AshSmall, {10, 0.2, 5, 0.95, engine::tree::Billboard::Single},
-         false, 0, 0, 56, 0.0f, -1, 0},
-        {engine::tree::Preset::AspenMedium, {10, 0.2, 5, 0.95, engine::tree::Billboard::Single},
-         false, 0, 0, 28, 0.0f, -1, 0},
-    };
-
-    // Live leaf-density dial (ENGINE_TREE_LEAF_DENSITY, default 1.0).  It scales
-    // Detail::leafStride only, which the generator documents as consuming no
-    // randomness: thinning changes the card count but never the tree shape, so it
-    // is safe to dial without regrowing anything.  <1 thins, >1 thickens (stride
-    // floors at 1).
-    // Read once at boot, like the other ENGINE_* knobs.
-    static float propsLeafDensity(void) {
-        static const float density = [] {
-            const char* env = getenv("ENGINE_TREE_LEAF_DENSITY");
-            if (!env || !*env) return 1.0f;
-            const float v = static_cast<float>(atof(env));
-            return (v > 0.0f) ? v : 1.0f;
-        }();
-        return density;
-    }
-
-    // The Detail a generated species is meshed with, after the density dial.
-    // Used by BOTH the mesh-cap estimate and the actual meshing — if they ever
-    // disagree the builder cap is wrong and geometry gets dropped silently.
-    static engine::tree::Detail propsTreeDetail(const TreeSpeciesSpec& spec) {
-        engine::tree::Detail detail = spec.detail;
-        const float density         = propsLeafDensity();
-        if (density != 1.0f) {
-            const long stride = lroundf(static_cast<float>(detail.leafStride) / density);
-            detail.leafStride = (stride < 1) ? 1 : static_cast<int>(stride);
-        }
-        return detail;
-    }
-
-    // The generated species' spec for one variant, or nullptr for the hand-written
-    // species.  Non-deciduous generated species share one spec across variants.
-    // The *_FAR species are the far half of each bark-only LOD pair (see the note
-    // above kConiferSpec); a species with no spec has no mesh and is never
-    // instanced, which is how one leaves the game.
-    static const TreeSpeciesSpec* propsTreeSpec(u32 species, u32 variant) {
-        const u32 v = variant % kTreeVariants;
-        switch (species) {
-            case AZGAAR_PROP_CONIFER: return &kConiferSpec;
-            case AZGAAR_PROP_CONIFER_FAR: return &kConiferFarSpec;
-            case AZGAAR_PROP_CONIFER_FAR2: return &kConiferFar2Spec;
-            case AZGAAR_PROP_SHRUB: return (v < 2) ? &kShrubSpec : &kShrubSpec1;
-            case AZGAAR_PROP_SHRUB_FAR: return (v < 2) ? &kShrubFarSpec : &kShrubFarSpec1;
-            case AZGAAR_PROP_DEAD_TREE: return &kDeadTreeSpec;
-            case AZGAAR_PROP_DECIDUOUS: return &kDeciduousSpecs[v % 4];
-            case AZGAAR_PROP_DECIDUOUS_FAR: return &kDeciduousFarSpecs[v % 4];
-            case AZGAAR_PROP_DECIDUOUS_FAR2: return &kDeciduousFar2Specs[v % 4];
-            default: return nullptr;
-        }
-    }
-
-    // Vertex/index budget for one (species, variant) builder.  The generator can
-    // state its exact output size up front, so a generated species never
-    // overflows its builder (which would silently drop geometry).
-    static void propsMeshCaps(u32 species, u32 variant, u32 defaultVertCap, u32 defaultIdxCap,
-                              u32* outVertCap, u32* outIdxCap) {
-        *outVertCap = defaultVertCap;
-        *outIdxCap  = defaultIdxCap;
-        if (const PropGlbMesh* imported = azgaarPropsGlbMesh(g_propGlb, species, variant)) {
-            *outVertCap = static_cast<u32>(imported->vertices.size());
-            *outIdxCap  = static_cast<u32>(imported->indices.size());
-            return;
-        }
-        const TreeSpeciesSpec* spec = propsTreeSpec(species, variant);
-        if (!spec || variant >= kTreeVariants) return;
-        engine::tree::Options options = engine::tree::presetOptions(spec->preset);
-        if (spec->leafCount > 0) options.leafCount = spec->leafCount;
-        if (spec->leafSize > 0.0f) options.leafSize = spec->leafSize;
-        if (spec->stripLeaves) options.leafCount = 0;
-        const engine::tree::SizeEstimate e =
-            engine::tree::estimateSize(options, propsTreeDetail(*spec));
-        *outVertCap = e.branchVertices + e.leafVertices;
-        *outIdxCap  = e.branchIndices + e.leafIndices;
-    }
-
-    static void buildGeneratedTree(MeshBuilder* mb, const TreeSpeciesSpec& spec, u32 variant) {
-        engine::tree::Options options = engine::tree::presetOptions(spec.preset);
-        if (spec.leafCount > 0) options.leafCount = spec.leafCount;
-        if (spec.leafSize > 0.0f) options.leafSize = spec.leafSize;
-        if (spec.stripLeaves) options.leafCount = 0;
-        options.seed += g_mapSeed + variant * 7919u;
-
-        engine::tree::Skeleton skeleton;
-        engine::tree::generateSkeleton(options, skeleton);
-
-        engine::tree::Mesh bark, leaf;
-        engine::tree::meshSkeleton(options, skeleton, propsTreeDetail(spec), bark, leaf);
-
-        const engine::tree::Mesh* meshes[2] = {&bark, &leaf};
-        size_t vertTotal = bark.vertexCount() + leaf.vertexCount();
-        if (mb->vertCount + vertTotal > mb->vertCap ||
-            mb->idxCount + bark.indices.size() + leaf.indices.size() > mb->idxCap) {
-            utils::warn("azgaarProps: generated tree species does not fit its builder (%zu verts)",
-                        vertTotal);
-            return;
-        }
-
-        // Unit-height normalisation: uniform scale, base at y=0, XZ centre on the origin.
-        float bmin[3] = {1e30f, 1e30f, 1e30f};
-        float bmax[3] = {-1e30f, -1e30f, -1e30f};
-        for (const engine::tree::Mesh* m : meshes) {
-            for (size_t i = 0; i < m->positions.size(); i += 3) {
-                for (u32 c = 0; c < 3; c++) {
-                    const float val = m->positions[i + c];
-                    if (val < bmin[c]) bmin[c] = val;
-                    if (val > bmax[c]) bmax[c] = val;
-                }
-            }
-        }
-        const float height = bmax[1] - bmin[1];
-        const float scale  = (height > 1e-6f) ? (1.0f / height) : 1.0f;
-        const float cx     = (bmin[0] + bmax[0]) * 0.5f;
-        const float cz     = (bmin[2] + bmax[2]) * 0.5f;
-
-        auto emit = [&](const engine::tree::Mesh& m) {
-            for (size_t i = 0; i < m.positions.size(); i += 3) {
-                mbAddVert(mb,
-                          (m.positions[i + 0] - cx) * scale,
-                          (m.positions[i + 1] - bmin[1]) * scale,
-                          (m.positions[i + 2] - cz) * scale,
-                          m.normals[i + 0],
-                          m.normals[i + 1],
-                          m.normals[i + 2],
-                          m.uvs[(i / 3) * 2 + 0],
-                          m.uvs[(i / 3) * 2 + 1]);
-            }
-        };
-
-        const u32 barkStart = mb->vertCount;
-        emit(bark);
-        mbColorSince(mb, barkStart, kTrunkColor);
-        if (spec.barkTex >= 0 && g_leafTexLoaded && kBarkTexCount > 0) {
-            const u32 tex = g_barkTexIds[static_cast<u32>(spec.barkTex) % kBarkTexCount];
-            if (tex != NO_PROPS_TEX) mbSetTexIdSince(mb, barkStart, tex);
-        }
-        const u32 leafBase = mb->vertCount;
-        emit(leaf);  // white vertex colour = tintable canopy
-        // Alpha-masked leaf sprig, rotated through the variants so neighbouring
-        // trees do not repeat the same silhouette.
-        if (spec.leafTex >= 0 && g_leafTexLoaded && kLeafTexCount > 0) {
-            const u32 tex = g_leafTexIds[static_cast<u32>(
-                (spec.leafTex + static_cast<int>(variant)) % static_cast<int>(kLeafTexCount))];
-            if (tex != NO_PROPS_TEX) mbSetTexIdSince(mb, leafBase, tex);
-        }
-        // Seed-pod layer: re-point every Nth leaf card at the pod texture.  The
-        // leaf mesh is a flat run of quads (4 verts each, in emit order), so a
-        // stride over quads is deterministic and needs no extra geometry.
-        if (spec.podTex >= 0 && spec.podEvery > 0 && g_leafTexLoaded && kPodTexCount > 0) {
-            const u32 pod = g_podTexIds[static_cast<u32>(spec.podTex) % kPodTexCount];
-            if (pod != NO_PROPS_TEX) {
-                const u32 leafVerts = mb->vertCount - leafBase;
-                for (u32 q = 0; q * 4 < leafVerts; q++) {
-                    if (static_cast<int>(q % static_cast<u32>(spec.podEvery)) != 0) continue;
-                    for (u32 k = 0; k < 4; k++) mb->verts[leafBase + q * 4 + k].texId = pod;
-                }
-            }
-        }
-
-        for (size_t i = 0; i < bark.indices.size(); i += 3) {
-            mbTri(mb, bark.indices[i], bark.indices[i + 1], bark.indices[i + 2]);
-        }
-        for (size_t i = 0; i < leaf.indices.size(); i += 3) {
-            mbTri(mb,
-                  leafBase + static_cast<u32>(leaf.indices[i]),
-                  leafBase + static_cast<u32>(leaf.indices[i + 1]),
-                  leafBase + static_cast<u32>(leaf.indices[i + 2]));
-        }
     }
 
     // A crossed grass card: two perpendicular quads (a "+" viewed from above), each
@@ -1186,54 +655,8 @@ namespace game {
         mbSetTexIdSince(mb, start, texId);
     }
 
-    // Conifer / conifer_far / deciduous / deciduous_far / shrub / dead_tree are
-    // GENERATED (see buildGeneratedTree + kConiferSpec & friends above), so the
-    // old cylinder + cone / blob placeholders for them are gone.
-
-    static void buildAcacia(MeshBuilder* mb) {
-        // slightly bent trunk + a flat, wide canopy disc near the top.
-        u32 trunkStart = mb->vertCount;
-        mbCone(mb, 0.05f, 0.0f, 0.0f, 0.7f, 0.07f, 0.05f, 6);
-        mbColorSince(mb, trunkStart, kTrunkColor);
-        mbCone(mb, 0.1f, 0.0f, 0.68f, 0.82f, 0.55f, 0.5f, 10);  // disc canopy
-    }
-
-    static void buildPalm(MeshBuilder* mb) {
-        u32 trunkStart = mb->vertCount;
-        mbCone(mb, 0.0f, 0.0f, 0.0f, 0.85f, 0.08f, 0.05f, 6);  // trunk
-        mbColorSince(mb, trunkStart, kTrunkColor);
-        // fronds: flat quads radiating from the crown (12, up from 8, for a
-        // denser crown to match the generated trees' leafStride halving).
-        u32 crown = 12;
-        for (u32 k = 0; k < crown; k++) {
-            float a  = static_cast<float>(k) / static_cast<float>(crown) * 2.0f * M_PI;
-            float fx = cosf(a) * 0.4f;
-            float fz = sinf(a) * 0.4f;
-            u32 c0   = mbAddVert(mb, 0, 0.85f, 0, 0, 1, 0, 0.5f, 0.5f);
-            u32 c1   = mbAddVert(mb, fx * 0.5f, 0.82f, fz * 0.5f, 0, 0.5f, 0, 0.2f, 0.5f);
-            u32 tip  = mbAddVert(mb, fx, 0.95f + 0.05f * sinf(a), fz, 0, 0.3f, 0, 1.0f, 0.5f);
-            u32 c2   = mbAddVert(mb, fx * 0.5f, 0.78f, fz * 0.5f, 0, 0.5f, 0, 0.8f, 0.5f);
-            mbQuad(mb, c0, c1, tip, c2);
-        }
-    }
-
-    static void buildCactus(MeshBuilder* mb) {
-        mbCylinder(mb, 0, 0, 0.0f, 1.0f, 0.14f, 6);
-        mbCone(mb, 0.14f, 0.0f, 0.35f, 0.6f, 0.09f, 0.06f, 5);   // arm 1
-        mbCone(mb, -0.14f, 0.0f, 0.5f, 0.72f, 0.09f, 0.06f, 5);  // arm 2
-    }
-
     static void buildReed(MeshBuilder* mb) {
         mbBlades(mb, 3, 1.0f, 0.06f, 0.2f);
-    }
-
-    static void buildRock(MeshBuilder* mb) {
-        mbBlob(mb, 0.0f, 0.4f, 0.0f, 0.9f, 0.5f, 97);
-        mbBlob(mb, 0.5f, 0.25f, 0.3f, 0.5f, 0.5f, 131);
-    }
-
-    static void buildFlower(MeshBuilder* mb) {
-        mbFlower(mb);
     }
 
     // ── Building placeholders (Phase 3, workstream D) ─────────────────────────
@@ -1445,69 +868,77 @@ namespace game {
 
 #undef BRIDGE_SEG
 
-    // ── In-engine ProcThreeTree runtime generation ───────────────────────────
-    struct RuntimeSpeciesGroup {
+    // ── In-engine ProcThreeTree generation ───────────────────────────────────
+    // Every vegetation/rock variant is generated by the engine's C++ port of
+    // ProcThreeTree (c-engine/procedural/tree, pinned to upstream v2.24.0).
+    // The species table below is the variant table: `lodCount` drives the prop
+    // species triple (near / far / far2), `nameCount` gives the species name per
+    // variant index and `seeds` holds the manifest seeds of the authored
+    // variants (0 = derive an in-range seed for extra variants).
+    struct PropSpeciesGroup {
         u32 species[3];
         u32 lodCount;
         u32 nameCount;
         const char* kind;
         const char* names[8];
+        u32 seeds[8];
     };
 
-    struct RuntimeVariantResult {
-        engine::ProcTreeVariant generated;
-        u32 seed = 0;
-        bool valid = false;
-    };
+    // Variants per generated species.  Each variant is a different seed, so a
+    // forest shows several silhouettes instead of one cloned tree.  This is the
+    // maximum pool; ENGINE_PROCTREE_VARIANTS sets the active size.
+    static const u32 kTreeVariants = 32;
 
-    struct RuntimeBuildJob {
-        pthread_t worker = {};
-        bool workerStarted = false;
-        std::atomic<bool> ready{false};
-        std::atomic<bool> cancel{false};
-        u32 limit = 0;
-        std::vector<RuntimeVariantResult> results;
-        // Slot indices of finished variants, in completion order.  The worker
-        // pushes, the main thread pops one per frame and publishes it.
-        utils::Thread readyLock = {};
-        std::vector<u32> readySlots;
-    };
-
-    static RuntimeBuildJob* g_runtimeJob = nullptr;
-    static bool g_runtimeAsync = true;
-
-    // The first variants can be supplied by the baked GLB groups. Remaining
-    // variants are generated by QuickJS inside the engine at world load.
-    static const RuntimeSpeciesGroup kRuntimeSpecies[] = {
+    static const PropSpeciesGroup kSpeciesGroups[] = {
         {{AZGAAR_PROP_CONIFER, AZGAAR_PROP_CONIFER_FAR, AZGAAR_PROP_CONIFER_FAR2},
          3, 4, "tree",
-         {"Norway Spruce", "Douglas Fir", "Scots Pine", "Blue Spruce"}},
+         {"Norway Spruce", "Douglas Fir", "Scots Pine", "Blue Spruce"},
+         {101, 202, 303, 404}},
         {{AZGAAR_PROP_DECIDUOUS, AZGAAR_PROP_DECIDUOUS_FAR, AZGAAR_PROP_DECIDUOUS_FAR2},
          3, 4, "tree",
-         {"English Oak", "Sugar Maple", "European Beech", "American Tulip Tree"}},
+         {"English Oak", "Sugar Maple", "European Beech", "American Tulip Tree"},
+         {413, 731, 1907, 2903}},
         {{AZGAAR_PROP_SHRUB, AZGAAR_PROP_SHRUB_FAR, AZGAAR_PROP_SHRUB},
          2, 8, "shrub",
          {"Common Box", "Bigleaf Hydrangea", "Common Hazel", "Mountain Laurel",
-          "Common Heather", "Rosemary", "Big Sagebrush", "Autumn Fern"}},
+          "Common Heather", "Rosemary", "Big Sagebrush", "Autumn Fern"},
+         {511, 622, 733, 844, 855, 866, 877, 888}},
         {{AZGAAR_PROP_ACACIA, AZGAAR_PROP_ACACIA, AZGAAR_PROP_ACACIA},
          1, 4, "single",
-         {"Flat-top Acacia", "Golden Wattle", "Fever Tree", "Marula"}},
+         {"Flat-top Acacia", "Golden Wattle", "Fever Tree", "Marula"},
+         {915, 926, 937, 948}},
         {{AZGAAR_PROP_PALM, AZGAAR_PROP_PALM, AZGAAR_PROP_PALM},
          1, 4, "single",
-         {"Coconut Palm", "Date Palm", "California Fan Palm", "Bismarck Palm"}},
+         {"Coconut Palm", "Date Palm", "California Fan Palm", "Bismarck Palm"},
+         {1016, 1027, 1038, 1049}},
         {{AZGAAR_PROP_CACTUS, AZGAAR_PROP_CACTUS, AZGAAR_PROP_CACTUS},
          1, 4, "single",
-         {"Golden Barrel Cactus", "Prickly Pear", "Bunny Ears Cactus", "Blue Column Cactus"}},
+         {"Golden Barrel Cactus", "Prickly Pear", "Bunny Ears Cactus", "Blue Column Cactus"},
+         {1117, 1128, 1139, 1150}},
         {{AZGAAR_PROP_DEAD_TREE, AZGAAR_PROP_DEAD_TREE, AZGAAR_PROP_DEAD_TREE},
          1, 4, "dead",
          {"Great Basin Bristlecone Pine", "Rocky Mountain Bristlecone Pine",
-          "Monterey Cypress", "Quaking Aspen"}},
+          "Monterey Cypress", "Quaking Aspen"},
+         {1218, 1229, 1240, 1251}},
         {{AZGAAR_PROP_FLOWER, AZGAAR_PROP_FLOWER, AZGAAR_PROP_FLOWER},
          1, 4, "flower",
-         {"English Bluebell", "Wild Daffodil", "Crown Anemone", "Desert Five-spot"}},
+         {"English Bluebell", "Wild Daffodil", "Crown Anemone", "Desert Five-spot"},
+         {1319, 1330, 1341, 1352}},
         {{AZGAAR_PROP_ROCK, AZGAAR_PROP_ROCK, AZGAAR_PROP_ROCK},
          1, 4, "rock",
-         {"Granite Boulder", "Red Sandstone", "Volcanic Scoria", "River Basalt"}},
+         {"Granite Boulder", "Red Sandstone", "Volcanic Scoria", "River Basalt"},
+         {1420, 1431, 1442, 1453}},
+    };
+
+    static const u32 kSpeciesGroupCount = sizeof(kSpeciesGroups) / sizeof(kSpeciesGroups[0]);
+
+    // One generated variant: the library output normalised to unit height, plus
+    // the texture-array ids of its generated bark/leaf albedo maps.
+    struct PropGeneratedVariant {
+        engine::proctree::Variant data;
+        u32 barkTex = NO_PROPS_TEX;
+        u32 leafTex = NO_PROPS_TEX;
+        bool valid  = false;
     };
 
     static void mbEnsureCapacity(MeshBuilder* mb, u32 extraVerts, u32 extraIndices) {
@@ -1525,13 +956,13 @@ namespace game {
         }
     }
 
-    static void appendRuntimeMesh(MeshBuilder* mb,
-                                  const engine::ProcTreeMesh& mesh,
-                                  u32 texId,
-                                  bool leaf) {
+    static void appendGeneratedMesh(MeshBuilder* mb,
+                                    const engine::proctree::Mesh& mesh,
+                                    u32 texId,
+                                    bool leaf) {
         if (mesh.positions.empty() || mesh.indices.empty()) return;
         const u32 vertexCount = static_cast<u32>(mesh.positions.size() / 3);
-        const u32 indexCount = static_cast<u32>(mesh.indices.size());
+        const u32 indexCount  = static_cast<u32>(mesh.indices.size());
         mbEnsureCapacity(mb, vertexCount, indexCount);
         const u32 base = mb->vertCount;
         for (u32 i = 0; i < vertexCount; i++) {
@@ -1554,25 +985,32 @@ namespace game {
         for (u32 i = 0; i < indexCount; i++) mb->idx[mb->idxCount++] = base + mesh.indices[i];
     }
 
-    static u32 createRuntimeTexture(const char* species, u32 seed, const char* part,
-                                    const std::vector<u8>& png) {
-        if (png.empty()) return NO_PROPS_TEX;
+    static u32 createGeneratedTexture(const char* species,
+                                      u32 seed,
+                                      const char* part,
+                                      u32 width,
+                                      u32 height,
+                                      const std::vector<u8>& rgba) {
+        if (rgba.empty() || width == 0 || height == 0) return NO_PROPS_TEX;
+        if (rgba.size() != static_cast<size_t>(width) * static_cast<size_t>(height) * 4u)
+            return NO_PROPS_TEX;
         utils::String name = {};
         utils::stringPrintf(&name, "proctree/%s/%u/%s", species, seed, part);
-        engine::Texture* texture = engine::createTextureFromData(
-            name.data, png.data(), png.size(), "image/png", false);
+        engine::Texture* texture =
+            engine::createTextureFromRgba(name.data, rgba.data(), width, height, false);
         utils::stringDestroy(&name);
         return texture && texture->id >= 0 ? static_cast<u32>(texture->id) : NO_PROPS_TEX;
     }
 
-    // ── Runtime variant disk cache ─────────────────────────────────────────────
-    // Generated ProcThreeTree variants cost about a second of QuickJS work each
-    // and are a pure function of (species, seed, runtime bundle), so they are
-    // cached in `cache/trees/` next to the executable (utils::platform.
-    // cacheDirectory).  The bundle CRC is part of the file name, so editing
-    // runtime.js invalidates the cache automatically.
-    static const u32 kTreeCacheMagic   = 0x31535450u;  // 'PTS1'
-    static const u32 kTreeCacheVersion = 1u;
+    // ── Variant disk cache ─────────────────────────────────────────────────────
+    // Generated variants are a pure function of (generator version, recipe,
+    // seed, LOD plan), so they are cached in `cache/trees/` next to the
+    // executable (utils::platform.cacheDirectory).  The generator version is
+    // part of the file name, so bumping kTreeGeneratorVersion invalidates the
+    // cache automatically.
+    static const u32 kTreeCacheMagic       = 0x32535450u;  // 'PTS2'
+    static const u32 kTreeCacheVersion     = 2u;
+    static const u32 kTreeGeneratorVersion = 1u;
 
     static void treeCachePutU32(std::vector<u8>& buf, u32 value) {
         const u8 bytes[4] = {static_cast<u8>(value & 0xFFu),
@@ -1588,7 +1026,7 @@ namespace game {
         buf.insert(buf.end(), p, p + bytes);
     }
 
-    static void treeCachePutMesh(std::vector<u8>& buf, const engine::ProcTreeMesh& mesh) {
+    static void treeCachePutMesh(std::vector<u8>& buf, const engine::proctree::Mesh& mesh) {
         treeCachePutU32(buf, static_cast<u32>(mesh.positions.size()));
         treeCachePutU32(buf, static_cast<u32>(mesh.normals.size()));
         treeCachePutU32(buf, static_cast<u32>(mesh.uvs.size()));
@@ -1604,30 +1042,39 @@ namespace game {
                               const char* treesDir,
                               const char* kind,
                               u32 variant,
-                              u32 seed,
-                              u32 runtimeCrc) {
-        snprintf(out, outSize, "%s%s_v%u_%08x_%08x.bin", treesDir, kind, variant, seed, runtimeCrc);
+                              u32 seed) {
+        snprintf(out,
+                 outSize,
+                 "%s%s_v%u_%08x_g%u.bin",
+                 treesDir,
+                 kind,
+                 variant,
+                 seed,
+                 kTreeGeneratorVersion);
     }
 
     static bool treeCacheSave(const char* path,
                               u32 seed,
-                              u32 runtimeCrc,
-                              const engine::ProcTreeVariant& variant) {
+                              const engine::proctree::Variant& variant) {
         std::vector<u8> buf;
         buf.reserve(1024);
         treeCachePutU32(buf, kTreeCacheMagic);
         treeCachePutU32(buf, kTreeCacheVersion);
         treeCachePutU32(buf, seed);
-        treeCachePutU32(buf, runtimeCrc);
+        treeCachePutU32(buf, kTreeGeneratorVersion);
         treeCachePutU32(buf, static_cast<u32>(variant.lods.size()));
-        for (const engine::ProcTreeLod& lod : variant.lods) {
+        for (const engine::proctree::Lod& lod : variant.lods) {
             treeCachePutMesh(buf, lod.bark);
             treeCachePutMesh(buf, lod.leaf);
         }
-        treeCachePutU32(buf, static_cast<u32>(variant.barkPng.size()));
-        treeCachePutRaw(buf, variant.barkPng.data(), variant.barkPng.size());
-        treeCachePutU32(buf, static_cast<u32>(variant.leafPng.size()));
-        treeCachePutRaw(buf, variant.leafPng.data(), variant.leafPng.size());
+        treeCachePutU32(buf, variant.barkWidth);
+        treeCachePutU32(buf, variant.barkHeight);
+        treeCachePutU32(buf, static_cast<u32>(variant.barkRgba.size()));
+        treeCachePutRaw(buf, variant.barkRgba.data(), variant.barkRgba.size());
+        treeCachePutU32(buf, variant.leafWidth);
+        treeCachePutU32(buf, variant.leafHeight);
+        treeCachePutU32(buf, static_cast<u32>(variant.leafRgba.size()));
+        treeCachePutRaw(buf, variant.leafRgba.data(), variant.leafRgba.size());
 
         FILE* file = fopen(path, "wb");
         if (!file) return false;
@@ -1657,7 +1104,7 @@ namespace game {
         }
     };
 
-    static bool treeCacheGetMesh(TreeCacheReader& r, engine::ProcTreeMesh& mesh) {
+    static bool treeCacheGetMesh(TreeCacheReader& r, engine::proctree::Mesh& mesh) {
         u32 posCount = 0, normCount = 0, uvCount = 0, idxCount = 0;
         if (!r.readU32(posCount) || !r.readU32(normCount) || !r.readU32(uvCount) ||
             !r.readU32(idxCount))
@@ -1681,10 +1128,18 @@ namespace game {
         return true;
     }
 
-    static bool treeCacheLoad(const char* path,
-                              u32 seed,
-                              u32 runtimeCrc,
-                              engine::ProcTreeVariant& out) {
+    static bool treeCacheGetRgba(TreeCacheReader& r,
+                                 u32& width,
+                                 u32& height,
+                                 std::vector<u8>& rgba) {
+        u32 size = 0;
+        if (!r.readU32(width) || !r.readU32(height) || !r.readU32(size)) return false;
+        if (static_cast<u64>(width) * height * 4u != size) return false;
+        rgba.resize(size);
+        return r.readRaw(rgba.data(), size);
+    }
+
+    static bool treeCacheLoad(const char* path, u32 seed, engine::proctree::Variant& out) {
         FILE* file = fopen(path, "rb");
         if (!file) return false;
         fseek(file, 0, SEEK_END);
@@ -1700,163 +1155,159 @@ namespace game {
         if (!readOk) return false;
 
         TreeCacheReader r{buf.data(), buf.size(), 0};
-        u32 magic = 0, version = 0, cachedSeed = 0, cachedCrc = 0, lodCount = 0;
+        u32 magic = 0, version = 0, cachedSeed = 0, generator = 0, lodCount = 0;
         if (!r.readU32(magic) || magic != kTreeCacheMagic || !r.readU32(version) ||
             version != kTreeCacheVersion || !r.readU32(cachedSeed) || cachedSeed != seed ||
-            !r.readU32(cachedCrc) || cachedCrc != runtimeCrc || !r.readU32(lodCount) ||
-            lodCount == 0 || lodCount > kTreeVariants)
+            !r.readU32(generator) || generator != kTreeGeneratorVersion ||
+            !r.readU32(lodCount) || lodCount == 0 || lodCount > 8)
             return false;
 
-        engine::ProcTreeVariant variant;
+        engine::proctree::Variant variant;
         variant.lods.resize(lodCount);
-        for (engine::ProcTreeLod& lod : variant.lods) {
+        for (engine::proctree::Lod& lod : variant.lods) {
             if (!treeCacheGetMesh(r, lod.bark) || !treeCacheGetMesh(r, lod.leaf)) return false;
         }
-        u32 pngSize = 0;
-        if (!r.readU32(pngSize)) return false;
-        variant.barkPng.resize(pngSize);
-        if (!r.readRaw(variant.barkPng.data(), pngSize)) return false;
-        if (!r.readU32(pngSize)) return false;
-        variant.leafPng.resize(pngSize);
-        if (!r.readRaw(variant.leafPng.data(), pngSize)) return false;
+        if (!treeCacheGetRgba(r, variant.barkWidth, variant.barkHeight, variant.barkRgba) ||
+            !treeCacheGetRgba(r, variant.leafWidth, variant.leafHeight, variant.leafRgba))
+            return false;
         out = std::move(variant);
         return true;
     }
 
-    // Append one generated ProcThreeTree mesh to a publish batch.  Vertex
-    // indices are shifted by `vertexBase` + the batch-local vertex offset so
-    // the batch can be copied straight into the merged GPU arena.
-    static void appendPublishedMesh(std::vector<engine::PropsVertex>& verts,
-                                    std::vector<u32>& idx,
-                                    u32 vertexBase,
-                                    const engine::ProcTreeMesh& mesh,
-                                    u32 texId,
-                                    bool leaf,
-                                    float bmin[3],
-                                    float bmax[3]) {
-        if (mesh.positions.empty() || mesh.indices.empty()) return;
-        const u32 vertexCount = static_cast<u32>(mesh.positions.size() / 3);
-        const u32 indexCount  = static_cast<u32>(mesh.indices.size());
-        const u32 base        = static_cast<u32>(verts.size());
-        verts.resize(base + vertexCount);
-        const float part = leaf ? 1.0f : 0.5f;
-        for (u32 i = 0; i < vertexCount; i++) {
-            engine::PropsVertex& p = verts[base + i];
-            p.position[0]          = mesh.positions[i * 3];
-            p.position[1]          = mesh.positions[i * 3 + 1];
-            p.position[2]          = mesh.positions[i * 3 + 2];
-            p.normal[0]            = mesh.normals[i * 3];
-            p.normal[1]            = mesh.normals[i * 3 + 1];
-            p.normal[2]            = mesh.normals[i * 3 + 2];
-            p.uv[0]                = mesh.uvs[i * 2];
-            p.uv[1]                = mesh.uvs[i * 2 + 1];
-            p.texId                = texId;
-            p.color[0]             = part;
-            p.color[1]             = part;
-            p.color[2]             = part;
-            for (u32 c = 0; c < 3; c++) {
-                const float val = p.position[c];
-                if (val < bmin[c]) bmin[c] = val;
-                if (val > bmax[c]) bmax[c] = val;
-            }
-        }
-        const size_t idxBase = idx.size();
-        idx.resize(idxBase + indexCount);
-        for (u32 i = 0; i < indexCount; i++) {
-            idx[idxBase + i] = vertexBase + base + mesh.indices[i];
-        }
-    }
-
-    // Extra runtime variants only pay off for the multi-LOD tree/shrub groups:
-    // the 4 baked GLB variants of the single-LOD plants (acacia, palm, cactus,
-    // dead tree, flower, rock) are already distinct species, and generating
-    // more seeds of them in QuickJS cost more CPU than it returned.  Runtime
-    // generation therefore stops at the baked 4 for those groups.
-    static u32 runtimeVariantLimit(const RuntimeSpeciesGroup& group) {
+    // Extra variants only pay off for the multi-LOD tree/shrub groups: the 4
+    // authored variants of the single-LOD plants (acacia, palm, cactus, dead
+    // tree, flower, rock) are already distinct species, so their pool stays at 4.
+    static u32 propVariantLimit(const PropSpeciesGroup& group) {
         return group.lodCount > 1 ? g_treeVariantLimit : 4u;
     }
 
-    struct RuntimeGenTask {
+    static u32 propVariantSeed(u32 groupIndex, u32 variant) {
+        const PropSpeciesGroup& group = kSpeciesGroups[groupIndex];
+        if (variant < 8 && group.seeds[variant] != 0) return group.seeds[variant];
+        // Extra variants: derive a seed inside the generator's [0, 999999] range
+        // instead of the old hash, which clamped to 999999 for every variant.
+        const u32 h = g_treeSeedBase ^ ((groupIndex + 1) * 0x9E3779B9u) ^
+                      ((variant + 1) * 0x85EBCA77u);
+        return (h % 999998u) + 1u;
+    }
+
+    // The library grows in its own units (a tree is tens of units tall), so the
+    // mesh is normalised to unit height with its base at y=0 and its XZ centre
+    // on the origin — the contract every prop builder follows.
+    static void normalizeLod(engine::proctree::Mesh& mesh,
+                             float scale,
+                             float cx,
+                             float baseY,
+                             float cz) {
+        for (size_t i = 0; i < mesh.positions.size(); i += 3) {
+            mesh.positions[i]     = (mesh.positions[i] - cx) * scale;
+            mesh.positions[i + 1] = (mesh.positions[i + 1] - baseY) * scale;
+            mesh.positions[i + 2] = (mesh.positions[i + 2] - cz) * scale;
+        }
+    }
+
+    static bool normalizeVariant(engine::proctree::Variant& variant) {
+        engine::proctree::Mesh* reference = nullptr;
+        for (engine::proctree::Lod& lod : variant.lods) {
+            if (!lod.bark.positions.empty()) {
+                reference = &lod.bark;
+                break;
+            }
+            if (!lod.leaf.positions.empty()) {
+                reference = &lod.leaf;
+                break;
+            }
+        }
+        if (!reference || reference->positions.size() < 3) return false;
+        float bmin[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+        float bmax[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+        for (size_t i = 0; i < reference->positions.size(); i += 3) {
+            for (u32 c = 0; c < 3; c++) {
+                const float value = reference->positions[i + c];
+                if (!std::isfinite(value)) return false;
+                bmin[c] = fminf(bmin[c], value);
+                bmax[c] = fmaxf(bmax[c], value);
+            }
+        }
+        const float height = bmax[1] - bmin[1];
+        if (height <= 1e-6f) return false;
+        const float scale = 1.0f / height;
+        const float cx    = (bmin[0] + bmax[0]) * 0.5f;
+        const float cz    = (bmin[2] + bmax[2]) * 0.5f;
+        for (engine::proctree::Lod& lod : variant.lods) {
+            normalizeLod(lod.bark, scale, cx, bmin[1], cz);
+            normalizeLod(lod.leaf, scale, cx, bmin[1], cz);
+        }
+        return true;
+    }
+
+    static void recomputeVariantStats(engine::proctree::Variant& variant) {
+        engine::proctree::MeshStats stats{};
+        for (const engine::proctree::Lod& lod : variant.lods) {
+            stats.barkVertices += static_cast<u32>(lod.bark.positions.size() / 3);
+            stats.barkIndices += static_cast<u32>(lod.bark.indices.size());
+            stats.leafVertices += static_cast<u32>(lod.leaf.positions.size() / 3);
+            stats.leafIndices += static_cast<u32>(lod.leaf.indices.size());
+        }
+        variant.stats = stats;
+    }
+
+    struct PropVariantTask {
         u32 groupIndex;
         u32 variant;
+        u32 seed;
         const char* species;
         const char* kind;
-        u32 seed;
+        const engine::proctree::KindPlan* plan;
+        char path[2048];
     };
 
-    struct RuntimeGenOutcome {
-        engine::ProcTreeVariant generated;
+    struct PropVariantOutcome {
         bool valid  = false;
         bool cached = false;
     };
 
-    // One worker: its own QuickJS context, pulling pending tasks from `cursor`.
-    struct RuntimeGenWorker {
-        pthread_t thread       = {};
-        bool threadStarted     = false;
-        const std::vector<RuntimeGenTask>* tasks    = nullptr;
-        const std::vector<u32>* pending             = nullptr;
-        std::vector<RuntimeGenOutcome>* outcomes    = nullptr;
-        std::atomic<u32>* cursor                    = nullptr;
-        u32 runtimeCrc                              = 0;
-        char treesDir[1024]                         = {};
-        engine::ProcThreeTreeRuntime runtime;
-    };
-
-    static void* runtimeGenWorkerEntry(void* userData) {
-        RuntimeGenWorker* w = static_cast<RuntimeGenWorker*>(userData);
-        while (true) {
-            const u32 slot = w->cursor->fetch_add(1, std::memory_order_relaxed);
-            if (slot >= w->pending->size()) break;
-            const u32 taskIndex     = (*w->pending)[slot];
-            const RuntimeGenTask& t = (*w->tasks)[taskIndex];
-            RuntimeGenOutcome& o    = (*w->outcomes)[taskIndex];
-            char path[2048]         = {};
-            treeCachePath(path, sizeof(path), w->treesDir, t.kind, t.variant, t.seed, w->runtimeCrc);
-            engine::ProcTreeVariant generated;
-            if (treeCacheLoad(path, t.seed, w->runtimeCrc, generated)) {
-                o.generated = std::move(generated);
-                o.valid     = true;
-                o.cached    = true;
-                continue;
-            }
-            if (w->runtime.generate(t.species, t.seed, t.kind, 128, generated)) {
-                treeCacheSave(path, t.seed, w->runtimeCrc, generated);
-                o.generated = std::move(generated);
-                o.valid     = true;
-            }
+    // One variant's CPU-only work (cache read, or generate + normalise + cache
+    // write).  Pure: no GPU or shared state, so workers can run in parallel.
+    static void generateOnePropVariant(const PropVariantTask& t,
+                                       PropGeneratedVariant& slot,
+                                       PropVariantOutcome& outcome) {
+        outcome = {};
+        if (treeCacheLoad(t.path, t.seed, slot.data)) {
+            recomputeVariantStats(slot.data);
+            outcome.valid  = true;
+            outcome.cached = true;
+            return;
         }
-        return nullptr;
+        const engine::proctree::Recipe* recipe = engine::proctree::recipeFind(t.species);
+        if (!recipe ||
+            !engine::proctree::generate(*recipe,
+                                        t.seed,
+                                        std::span<const double>(t.plan->factors, t.plan->count),
+                                        slot.data))
+            return;
+        // The dead-tree prop group is bare wood: the generator still grows the
+        // (unused) leaf cards, so drop that mesh.
+        if (strcmp(t.kind, "dead") == 0) {
+            for (engine::proctree::Lod& lod : slot.data.lods)
+                lod.leaf = engine::proctree::Mesh{};
+            recomputeVariantStats(slot.data);
+        }
+        if (!normalizeVariant(slot.data)) {
+            slot.data = engine::proctree::Variant{};
+            return;
+        }
+        treeCacheSave(t.path, t.seed, slot.data);
+        outcome.valid = true;
     }
 
-    // Generate every runtime variant the baked GLB groups do not cover.  Runs
-    // before the scatter (so variant rows never alias a fallback mesh and no
-    // tree changes shape mid-game): cache hits are read on the main thread, the
-    // misses are generated in parallel, one QuickJS context per worker.
-    static void buildRuntimeVariants(MeshBuilder (*builders)[kTreeVariants]) {
-        if (!g_procTreeRuntime.initialized()) return;
-        std::vector<RuntimeGenTask> tasks;
-        for (u32 groupIndex = 0; groupIndex < sizeof(kRuntimeSpecies) / sizeof(kRuntimeSpecies[0]);
-             groupIndex++) {
-            const RuntimeSpeciesGroup& group = kRuntimeSpecies[groupIndex];
-            const u32 variantLimit = runtimeVariantLimit(group);
-            for (u32 variant = 0; variant < variantLimit; variant++) {
-                bool needed = false;
-                for (u32 lod = 0; lod < group.lodCount; lod++) {
-                    if (!azgaarPropsGlbHas(g_propGlb, group.species[lod], variant)) needed = true;
-                }
-                if (!needed) continue;
-                u32 seed = g_treeSeedBase ^ ((groupIndex + 1) * 0x9E3779B9u) ^
-                           ((variant + 1) * 0x85EBCA77u);
-                if (seed == 0) seed = 1;
-                tasks.push_back({groupIndex,
-                                 variant,
-                                 group.names[variant % group.nameCount],
-                                 group.kind,
-                                 seed});
-            }
-        }
-        if (tasks.empty()) return;
+    // Generates every variant of every group up front (before the scatter), so
+    // the variant table is complete when the world starts streaming tiles.  The
+    // CPU half runs in parallel across cores; texture uploads stay on the main
+    // thread.
+    static void generatePropVariants(std::vector<PropGeneratedVariant>& out) {
+        out.clear();
+        out.resize(kSpeciesGroupCount * kTreeVariants);
 
         char treesDir[1024] = {};
         snprintf(treesDir,
@@ -1865,145 +1316,144 @@ namespace game {
                  utils::platform.cacheDirectory,
                  utils::platform.seperator);
         utils::createDirectory(treesDir);
-        const u32 runtimeCrc = utils::dataManagerGetCRC("proctree/runtime.js");
 
-        std::vector<RuntimeGenOutcome> outcomes(tasks.size());
-        std::vector<u32> pending;
-        char path[2048] = {};
-        for (u32 i = 0; i < tasks.size(); i++) {
-            const RuntimeGenTask& t = tasks[i];
-            treeCachePath(path, sizeof(path), treesDir, t.kind, t.variant, t.seed, runtimeCrc);
-            if (treeCacheLoad(path, t.seed, runtimeCrc, outcomes[i].generated)) {
-                outcomes[i].valid  = true;
-                outcomes[i].cached = true;
-            } else {
-                pending.push_back(i);
+        std::vector<PropVariantTask> tasks;
+        for (u32 groupIndex = 0; groupIndex < kSpeciesGroupCount; groupIndex++) {
+            const PropSpeciesGroup& group          = kSpeciesGroups[groupIndex];
+            const engine::proctree::KindPlan* plan = engine::proctree::kindPlanFind(group.kind);
+            if (!plan) {
+                utils::warn("azgaarProps: unknown ProcThreeTree kind '%s'", group.kind);
+                continue;
+            }
+            const u32 limit = propVariantLimit(group);
+            for (u32 variant = 0; variant < limit; variant++) {
+                PropVariantTask t = {};
+                t.groupIndex      = groupIndex;
+                t.variant         = variant;
+                t.seed            = propVariantSeed(groupIndex, variant);
+                t.species         = group.names[variant % group.nameCount];
+                t.kind            = group.kind;
+                t.plan            = plan;
+                treeCachePath(t.path, sizeof(t.path), treesDir, t.kind, t.variant, t.seed);
+                tasks.push_back(t);
             }
         }
-        const u32 cachedCount = static_cast<u32>(tasks.size() - pending.size());
 
-        double generateMs = 0.0;
-        if (!pending.empty()) {
+        std::vector<PropVariantOutcome> outcomes(tasks.size());
+        const double start = utils::nanos();
+        if (!tasks.empty()) {
             u32 threadCount = static_cast<u32>(utils::numberOfCores());
-            if (threadCount > pending.size()) threadCount = static_cast<u32>(pending.size());
-            if (threadCount < 1) threadCount = 1;
-            if (threadCount > kTreeVariants) threadCount = kTreeVariants;
-
-            const double start = utils::nanos();
-            std::atomic<u32> cursor{0};
-            std::vector<std::unique_ptr<RuntimeGenWorker>> workers;
-            workers.reserve(threadCount);
-            pthread_attr_t attr = {};
-            pthread_attr_init(&attr);
-            pthread_attr_setstacksize(&attr, 64 * 1024 * 1024);
-            for (u32 i = 0; i < threadCount; i++) {
-                auto worker = std::make_unique<RuntimeGenWorker>();
-                worker->tasks      = &tasks;
-                worker->pending    = &pending;
-                worker->outcomes   = &outcomes;
-                worker->cursor     = &cursor;
-                worker->runtimeCrc = runtimeCrc;
-                snprintf(worker->treesDir, sizeof(worker->treesDir), "%s", treesDir);
-                if (!worker->runtime.initialize()) continue;
-                const int result =
-                    pthread_create(&worker->thread, &attr, runtimeGenWorkerEntry, worker.get());
-                if (result != 0) {
-                    utils::warn("azgaarProps: could not start runtime generation thread: %d", result);
-                    continue;
+            if (threadCount > tasks.size()) threadCount = static_cast<u32>(tasks.size());
+            if (threadCount > 1) {
+                std::atomic<u32> cursor{0};
+                auto worker = [&]() {
+                    for (;;) {
+                        const u32 index = cursor.fetch_add(1, std::memory_order_relaxed);
+                        if (index >= tasks.size()) break;
+                        const PropVariantTask& t = tasks[index];
+                        PropGeneratedVariant& slot = out[t.groupIndex * kTreeVariants + t.variant];
+                        generateOnePropVariant(t, slot, outcomes[index]);
+                    }
+                };
+                std::vector<std::thread> threads;
+                threads.reserve(threadCount);
+                for (u32 i = 0; i < threadCount; i++) threads.emplace_back(worker);
+                for (std::thread& thread : threads) thread.join();
+            } else {
+                for (size_t i = 0; i < tasks.size(); i++) {
+                    const PropVariantTask& t = tasks[i];
+                    PropGeneratedVariant& slot = out[t.groupIndex * kTreeVariants + t.variant];
+                    generateOnePropVariant(t, slot, outcomes[i]);
                 }
-                worker->threadStarted = true;
-                workers.push_back(std::move(worker));
             }
-            pthread_attr_destroy(&attr);
-            for (auto& worker : workers) {
-                if (worker->threadStarted) pthread_join(worker->thread, nullptr);
-            }
-            generateMs = (utils::nanos() - start) / MILLION;
         }
+        const double generateMs = (utils::nanos() - start) / MILLION;
 
-        u32 generatedCount = 0;
-        u32 failedCount    = 0;
-        for (u32 i = 0; i < tasks.size(); i++) {
-            RuntimeGenOutcome& outcome = outcomes[i];
-            const RuntimeGenTask& t    = tasks[i];
-            if (!outcome.valid || outcome.generated.lods.size() < kRuntimeSpecies[t.groupIndex].lodCount) {
+        u32 cachedCount = 0, generatedCount = 0, failedCount = 0;
+        for (size_t i = 0; i < tasks.size(); i++) {
+            const PropVariantTask& t   = tasks[i];
+            PropGeneratedVariant& slot = out[t.groupIndex * kTreeVariants + t.variant];
+            if (!outcomes[i].valid) {
                 failedCount++;
                 if (g_propsDebug)
-                    utils::warn("azgaarProps: runtime generation failed for %s variant %u",
+                    utils::warn("azgaarProps: ProcThreeTree failed for %s variant %u",
                                 t.species,
                                 t.variant);
                 continue;
             }
-            const RuntimeSpeciesGroup& group = kRuntimeSpecies[t.groupIndex];
-            const u32 barkTex = createRuntimeTexture(t.species, t.seed, "bark", outcome.generated.barkPng);
-            const u32 leafTex = createRuntimeTexture(t.species, t.seed, "leaf", outcome.generated.leafPng);
-            for (u32 lod = 0; lod < group.lodCount; lod++) {
-                const u32 speciesId = group.species[lod];
-                if (azgaarPropsGlbHas(g_propGlb, speciesId, t.variant)) continue;
-                appendRuntimeMesh(
-                    &builders[speciesId][t.variant], outcome.generated.lods[lod].bark, barkTex, false);
-                appendRuntimeMesh(
-                    &builders[speciesId][t.variant], outcome.generated.lods[lod].leaf, leafTex, true);
-            }
-            g_runtimeTextured[group.species[0]] |= leafTex != NO_PROPS_TEX;
-            if (!outcome.cached) generatedCount++;
+            if (outcomes[i].cached) cachedCount++;
+            else generatedCount++;
+
+            slot.barkTex = createGeneratedTexture(t.species,
+                                                  t.seed,
+                                                  "bark",
+                                                  slot.data.barkWidth,
+                                                  slot.data.barkHeight,
+                                                  slot.data.barkRgba);
+            slot.leafTex = createGeneratedTexture(t.species,
+                                                  t.seed,
+                                                  "leaf",
+                                                  slot.data.leafWidth,
+                                                  slot.data.leafHeight,
+                                                  slot.data.leafRgba);
+            const PropSpeciesGroup& group = kSpeciesGroups[t.groupIndex];
+            for (u32 lod = 0; lod < group.lodCount; lod++)
+                g_runtimeTextured[group.species[lod]] |= slot.leafTex != NO_PROPS_TEX;
+            slot.valid = true;
             if (g_propsDebug) {
-                utils::info("azgaarProps: runtime %s variant %u seed=0x%08x (%zu LODs)%s",
+                utils::info("azgaarProps: ProcThreeTree %s variant %u seed=%u (%zu LODs)%s",
                             t.species,
                             t.variant,
                             t.seed,
-                            outcome.generated.lods.size(),
-                            outcome.cached ? " cached" : "");
+                            slot.data.lods.size(),
+                            outcomes[i].cached ? " cached" : "");
             }
         }
-        utils::info("azgaarProps: runtime variants ready: %u cached, %u generated in %.1f ms%s",
-                    cachedCount,
-                    generatedCount,
-                    generateMs,
-                    failedCount > 0 ? " (failures fall back to ez-tree)" : "");
+        utils::info(
+            "azgaarProps: ProcThreeTree variants ready: %u cached, %u generated in %.1f ms%s",
+            cachedCount,
+            generatedCount,
+            generateMs,
+            failedCount > 0 ? " (some variants failed)" : "");
     }
 
-    static void runtimeBuildWorker(RuntimeBuildJob* job);
-
-    static void* runtimeBuildWorkerEntry(void* userData) {
-        runtimeBuildWorker(static_cast<RuntimeBuildJob*>(userData));
-        return nullptr;
-    }
-
-    static void runtimeBuildWorker(RuntimeBuildJob* job) {
-        for (u32 groupIndex = 0; groupIndex < sizeof(kRuntimeSpecies) / sizeof(kRuntimeSpecies[0]);
-             groupIndex++) {
-            const RuntimeSpeciesGroup& group = kRuntimeSpecies[groupIndex];
-            const u32 variantLimit = job->limit < runtimeVariantLimit(group) ? job->limit
-                                                                            : runtimeVariantLimit(group);
-            for (u32 variant = 0; variant < variantLimit; variant++) {
-                if (job->cancel.load(std::memory_order_relaxed)) {
-                    job->ready.store(true, std::memory_order_release);
-                    return;
-                }
-                bool needed = false;
-                for (u32 lod = 0; lod < group.lodCount; lod++) {
-                    if (!azgaarPropsGlbHas(g_propGlb, group.species[lod], variant)) needed = true;
-                }
-                if (!needed) continue;
-                const char* species = group.names[variant % group.nameCount];
-                u32 seed = g_treeSeedBase ^ ((groupIndex + 1) * 0x9E3779B9u) ^
-                           ((variant + 1) * 0x85EBCA77u);
-                if (seed == 0) seed = 1;
-                const u32 slotIndex = groupIndex * kTreeVariants + variant;
-                RuntimeVariantResult& result = job->results[slotIndex];
-                engine::ProcTreeVariant generated;
-                if (g_procTreeRuntime.generate(species, seed, group.kind, 128, generated)) {
-                    result.seed = seed;
-                    result.generated = std::move(generated);
-                    result.valid = true;
-                    utils::threadLock(&job->readyLock);
-                    job->readySlots.push_back(slotIndex);
-                    utils::threadUnlock(&job->readyLock);
+    // Which group/LOD a prop species is generated as, or false for hand-written
+    // species.
+    static bool propSpeciesLod(u32 species, u32* outGroup, u32* outLod) {
+        for (u32 g = 0; g < kSpeciesGroupCount; g++) {
+            for (u32 lod = 0; lod < kSpeciesGroups[g].lodCount; lod++) {
+                if (kSpeciesGroups[g].species[lod] == species) {
+                    *outGroup = g;
+                    *outLod   = lod;
+                    return true;
                 }
             }
         }
-        job->ready.store(true, std::memory_order_release);
+        return false;
+    }
+
+    // Vertex/index budget for one (species, variant) builder.  The generator
+    // reports its exact output size, so a generated species never overflows its
+    // builder (which would silently drop geometry).
+    static void propsMeshCaps(const PropGeneratedVariant* generated,
+                              u32 species,
+                              u32 variant,
+                              u32 defaultVertCap,
+                              u32 defaultIdxCap,
+                              u32* outVertCap,
+                              u32* outIdxCap) {
+        *outVertCap = defaultVertCap;
+        *outIdxCap  = defaultIdxCap;
+        if (!generated || variant >= kTreeVariants) return;
+        u32 groupIndex = 0, lod = 0;
+        if (!propSpeciesLod(species, &groupIndex, &lod)) return;
+        if (variant >= propVariantLimit(kSpeciesGroups[groupIndex])) return;
+        const PropGeneratedVariant& g = generated[groupIndex * kTreeVariants + variant];
+        if (!g.valid || lod >= g.data.lods.size()) return;
+        const engine::proctree::Lod& mesh = g.data.lods[lod];
+        *outVertCap = static_cast<u32>(mesh.bark.positions.size() / 3 +
+                                       mesh.leaf.positions.size() / 3);
+        *outIdxCap  = static_cast<u32>(mesh.bark.indices.size() + mesh.leaf.indices.size());
     }
 
     // ── Merged mesh buffer + variant metadata ─────────────────────────────────
@@ -2038,17 +1488,19 @@ namespace game {
         static const u32 kIdxCap  = 640;  // bridge deck + skirts + rails + posts
 
         grassLoadTextures();
-        leafLoadTextures();
-        azgaarPropsGlbLoad(g_propGlb);
         memset(g_runtimeTextured, 0, sizeof(g_runtimeTextured));
-        if (!g_procTreeRuntime.initialize())
-            utils::warn("azgaarProps: using baked/ez-tree fallback meshes");
+
+        // Generate every ProcThreeTree variant up front.  The generator reports
+        // its exact vertex/index counts, so the builders are sized from the real
+        // output below and no geometry is ever dropped for lack of room.
+        std::vector<PropGeneratedVariant> generated;
+        generatePropVariants(generated);
 
         MeshBuilder builders[AZGAAR_PROP_COUNT][kMaxVariants];
         for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
             for (u32 v = 0; v < kMaxVariants; v++) {
                 u32 vertCap = kVertCap, idxCap = kIdxCap;
-                propsMeshCaps(s, v, kVertCap, kIdxCap, &vertCap, &idxCap);
+                propsMeshCaps(generated.data(), s, v, kVertCap, kIdxCap, &vertCap, &idxCap);
                 mbInit(&builders[s][v], vertCap, idxCap);
             }
         }
@@ -2063,61 +1515,28 @@ namespace game {
                            g_grassBottomVs[i]);
             grassValid++;
         }
-        // Generate the remaining variants with the actual ProcThreeTree
-        // JavaScript logic inside the engine. Existing GLB variants win.
-        if (!g_runtimeAsync && !getenv("ENGINE_PROCTREE_DISABLE_RUNTIME")) buildRuntimeVariants(builders);
 
-        // Generated trees (engine::tree): fallback when the runtime bundle or
-        // a particular species cannot be generated. A species' near and *_FAR
-        // builders use the same seed, so variant v is the same tree at two
-        // bark tessellations.
-        for (u32 v = 0; v < g_fallbackVariantLimit; v++) {
-            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_CONIFER, v) &&
-                builders[AZGAAR_PROP_CONIFER][v].idxCount == 0)
-                buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER][v], kConiferSpec, v);
-            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_CONIFER_FAR, v) &&
-                builders[AZGAAR_PROP_CONIFER_FAR][v].idxCount == 0)
-                buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER_FAR][v], kConiferFarSpec, v);
-            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_CONIFER_FAR2, v) &&
-                builders[AZGAAR_PROP_CONIFER_FAR2][v].idxCount == 0)
-                buildGeneratedTree(&builders[AZGAAR_PROP_CONIFER_FAR2][v], kConiferFar2Spec, v);
-            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_SHRUB, v) &&
-                builders[AZGAAR_PROP_SHRUB][v].idxCount == 0)
-                buildGeneratedTree(&builders[AZGAAR_PROP_SHRUB][v],
-                                   (v < 2) ? kShrubSpec : kShrubSpec1, v);
-            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_SHRUB_FAR, v) &&
-                builders[AZGAAR_PROP_SHRUB_FAR][v].idxCount == 0)
-                buildGeneratedTree(&builders[AZGAAR_PROP_SHRUB_FAR][v],
-                                   (v < 2) ? kShrubFarSpec : kShrubFarSpec1, v);
-            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_DEAD_TREE, v) &&
-                builders[AZGAAR_PROP_DEAD_TREE][v].idxCount == 0)
-                buildGeneratedTree(&builders[AZGAAR_PROP_DEAD_TREE][v], kDeadTreeSpec, v);
-            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_DECIDUOUS, v) &&
-                builders[AZGAAR_PROP_DECIDUOUS][v].idxCount == 0)
-                buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS][v], kDeciduousSpecs[v % 4], v);
-            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_DECIDUOUS_FAR, v) &&
-                builders[AZGAAR_PROP_DECIDUOUS_FAR][v].idxCount == 0)
-                buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS_FAR][v], kDeciduousFarSpecs[v % 4], v);
-            if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_DECIDUOUS_FAR2, v) &&
-                builders[AZGAAR_PROP_DECIDUOUS_FAR2][v].idxCount == 0)
-                buildGeneratedTree(&builders[AZGAAR_PROP_DECIDUOUS_FAR2][v], kDeciduousFar2Specs[v % 4], v);
+        // Generated vegetation and rocks: one mesh per (group, variant, LOD).
+        // The near and *_FAR builders of a group share the variant's seed, so
+        // variant v is the same tree at different bark tessellations.
+        for (u32 groupIndex = 0; groupIndex < kSpeciesGroupCount; groupIndex++) {
+            const PropSpeciesGroup& group = kSpeciesGroups[groupIndex];
+            const u32 limit = propVariantLimit(group);
+            for (u32 variant = 0; variant < limit; variant++) {
+                const PropGeneratedVariant& g = generated[groupIndex * kTreeVariants + variant];
+                if (!g.valid || g.data.lods.size() < group.lodCount) continue;
+                for (u32 lod = 0; lod < group.lodCount; lod++) {
+                    const u32 speciesId = group.species[lod];
+                    if (speciesId >= AZGAAR_PROP_COUNT) continue;
+                    appendGeneratedMesh(
+                        &builders[speciesId][variant], g.data.lods[lod].bark, g.barkTex, false);
+                    appendGeneratedMesh(
+                        &builders[speciesId][variant], g.data.lods[lod].leaf, g.leafTex, true);
+                }
+            }
         }
-        if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_ACACIA, 0) &&
-            builders[AZGAAR_PROP_ACACIA][0].idxCount == 0)
-            buildAcacia(&builders[AZGAAR_PROP_ACACIA][0]);
-        if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_PALM, 0) &&
-            builders[AZGAAR_PROP_PALM][0].idxCount == 0)
-            buildPalm(&builders[AZGAAR_PROP_PALM][0]);
-        if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_CACTUS, 0) &&
-            builders[AZGAAR_PROP_CACTUS][0].idxCount == 0)
-            buildCactus(&builders[AZGAAR_PROP_CACTUS][0]);
+
         buildReed(&builders[AZGAAR_PROP_REED][0]);
-        if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_ROCK, 0) &&
-            builders[AZGAAR_PROP_ROCK][0].idxCount == 0)
-            buildRock(&builders[AZGAAR_PROP_ROCK][0]);
-        if (!azgaarPropsGlbHas(g_propGlb, AZGAAR_PROP_FLOWER, 0) &&
-            builders[AZGAAR_PROP_FLOWER][0].idxCount == 0)
-            buildFlower(&builders[AZGAAR_PROP_FLOWER][0]);
         buildHut(&builders[AZGAAR_PROP_HUT][0]);
         buildHouse(&builders[AZGAAR_PROP_HOUSE][0]);
         buildTower(&builders[AZGAAR_PROP_TOWER][0]);
@@ -2132,29 +1551,6 @@ namespace game {
         buildRuinArch(&builders[AZGAAR_PROP_RUIN_ARCH][0]);
         buildMineFrame(&builders[AZGAAR_PROP_MINE_FRAME][0]);
         buildBridge(&builders[AZGAAR_PROP_BRIDGE][0]);
-
-        // Append the imported meshes after their procedural fallbacks. Caps
-        // were sized from these exact buffers in propsMeshCaps().
-        for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
-            for (u32 v = 0; v < PROP_GLB_MAX_VARIANTS && v < g_treeVariantLimit; v++) {
-                const PropGlbMesh* imported = azgaarPropsGlbMesh(g_propGlb, s, v);
-                if (!imported) continue;
-                MeshBuilder* mb = &builders[s][v];
-                const u32 base = mb->vertCount;
-                const u32 vertexCount = static_cast<u32>(imported->vertices.size());
-                const u32 indexCount = static_cast<u32>(imported->indices.size());
-                if (mb->vertCount + vertexCount > mb->vertCap ||
-                    mb->idxCount + indexCount > mb->idxCap) {
-                    utils::warn("azgaarProps: imported mesh cap mismatch for species %u variant %u", s, v);
-                    continue;
-                }
-                memcpy(mb->verts.data() + base,
-                       imported->vertices.data(),
-                       vertexCount * sizeof(engine::PropsVertex));
-                mb->vertCount += vertexCount;
-                for (u32 k = 0; k < indexCount; k++) mb->idx[mb->idxCount++] = base + imported->indices[k];
-            }
-        }
 
         // [TEMP DEBUG]
         if (getenv("ENGINE_AZGAAR_PROPS_DUMP")) {
@@ -2185,43 +1581,13 @@ namespace game {
         g_variantCount[AZGAAR_PROP_GRASS_TUFT] = grassValid;
         realCount[AZGAAR_PROP_GRASS_TUFT]     = grassValid;
 
-        // While the runtime generator runs in the background, reserve its slots
-        // up front: the scatter picks variant IDs from a fixed slot count, so
-        // tile data stays deterministic and never needs a re-scatter when a
-        // generated variant arrives.  Slots without a mesh yet alias the fallback
-        // mesh of `v % realCount`; publishing a variant repoints its row (see
-        // publishRuntimeVariant), which upgrades existing tiles live.
-        const bool runtimeStreaming = g_runtimeAsync &&
-                                      !getenv("ENGINE_PROCTREE_DISABLE_RUNTIME") &&
-                                      g_procTreeRuntime.initialized();
-        if (runtimeStreaming) {
-            for (u32 groupIndex = 0;
-                 groupIndex < sizeof(kRuntimeSpecies) / sizeof(kRuntimeSpecies[0]);
-                 groupIndex++) {
-                const RuntimeSpeciesGroup& group = kRuntimeSpecies[groupIndex];
-                const u32 limit = runtimeVariantLimit(group);
-                for (u32 lod = 0; lod < group.lodCount; lod++) {
-                    const u32 s = group.species[lod];
-                    if (s >= AZGAAR_PROP_COUNT) continue;
-                    if (limit > g_variantCount[s]) g_variantCount[s] = limit;
-                }
-            }
-        }
-
         u32 totalVerts = 0, totalIdx = 0;
-        u32 runtimeExtraVerts = 0, runtimeExtraIdx = 0;
         for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
-            const u32 real  = realCount[s];
-            const u32 slots = g_variantCount[s];
-            if (slots == 0) continue;
+            const u32 real = realCount[s];
+            if (g_variantCount[s] == 0) continue;
             for (u32 v = 0; v < real; v++) {
                 totalVerts += builders[s][v].vertCount;
                 totalIdx += builders[s][v].idxCount;
-            }
-            for (u32 v = real; v < slots; v++) {
-                const u32 src = real > 0 ? v % real : 0;
-                runtimeExtraVerts += builders[s][src].vertCount;
-                runtimeExtraIdx += builders[s][src].idxCount;
             }
         }
 
@@ -2259,19 +1625,17 @@ namespace game {
         g_variantSphereRows = totalRows;
         u32 row             = 0;
         for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
-            const u32 real  = realCount[s];
-            const u32 slots = g_variantCount[s];
-            if (slots == 0) continue;
-            // One row per variant slot (grass = one card per texture, generated
+            const u32 real = realCount[s];
+            if (real == 0) continue;
+            // One row per variant (grass = one card per texture, generated
             // trees = one mesh per seed).  The scatter picks a variant
             // deterministically per instance, so a field mixes silhouettes.
-            for (u32 v = 0; v < slots; v++) {
-                const u32 meshVariant = (v < real) ? v : (real > 0 ? v % real : 0);
-                const MeshBuilder& mb = builders[s][meshVariant];
+            for (u32 v = 0; v < real; v++) {
+                const MeshBuilder& mb = builders[s][v];
                 engine::PropVariantRange* vr = &variants[row];
                 vr->species                  = s;
                 vr->variant                  = v;
-                vr->indexOffset              = spIdxOffset[s][meshVariant];
+                vr->indexOffset              = spIdxOffset[s][v];
                 vr->indexCount               = mb.idxCount;
                 float bmin[3]                = {1e9f, 1e9f, 1e9f};
                 float bmax[3]                = {-1e9f, -1e9f, -1e9f};
@@ -2297,8 +1661,8 @@ namespace game {
 
         outVertCount    = totalVerts;
         outIdxCount     = totalIdx;
-        outVertCap      = totalVerts + runtimeExtraVerts + runtimeExtraVerts / 2 + 64;
-        outIdxCap       = totalIdx + runtimeExtraIdx + runtimeExtraIdx / 2 + 64;
+        outVertCap      = totalVerts;
+        outIdxCap       = totalIdx;
         outVariantCount = totalRows;
 
         // [TEMP DEBUG] merged mesh dump
@@ -2659,7 +2023,7 @@ namespace game {
     // Forest understory shrub density (instances/m^2 at full tree cover and
     // iconsDensity 120), scaled per biome by BiomeSpecies::understory and the
     // biome's iconsDensity.  Forest biomes' FMG icon lists carry tree icons
-    // only, so this independent roll is what spreads the eztree bush presets
+    // only, so this independent roll is what spreads the shrub variants
     // as undergrowth (the forest looked bare-thin without it).
     // ENGINE_AZGAAR_UNDERSTORY scales it (0 = no understory at all) for A/B
     // perf runs; read once at boot like the other ENGINE_* knobs.
@@ -2743,6 +2107,30 @@ namespace game {
         [AZGAAR_PROP_BRIDGE] = 0.0f,
     };
 
+    // Solid-radius factor (fraction of instance height/scale) at undergrowth
+    // height, used by the shrub gate: a shrub must stay outside this radius so a
+    // bush never grows through a trunk or a boulder.  0 = no solid volume at
+    // shrub height (ground cover: grass, flower, reed), which therefore never
+    // blocks a shrub — every texel carries ground cover, so blocking on it would
+    // remove the undergrowth entirely.  Trees take their trunk + low-branch
+    // radius (not the canopy, so bushes still fill the gaps between trees).
+    static const float kSolidFactor[AZGAAR_PROP_COUNT] = {
+        [AZGAAR_PROP_GRASS_TUFT] = 0.0f,     [AZGAAR_PROP_CONIFER] = 0.16f,
+        [AZGAAR_PROP_CONIFER_FAR] = 0.16f,   [AZGAAR_PROP_DECIDUOUS] = 0.16f,
+        [AZGAAR_PROP_DECIDUOUS_FAR] = 0.16f, [AZGAAR_PROP_ACACIA] = 0.16f,
+        [AZGAAR_PROP_PALM] = 0.16f,          [AZGAAR_PROP_CACTUS] = 0.35f,
+        [AZGAAR_PROP_DEAD_TREE] = 0.16f,     [AZGAAR_PROP_REED] = 0.0f,
+        [AZGAAR_PROP_SHRUB] = 0.50f,         [AZGAAR_PROP_ROCK] = 0.60f,
+        [AZGAAR_PROP_FLOWER] = 0.0f,         [AZGAAR_PROP_HUT] = 0.0f,
+        [AZGAAR_PROP_HOUSE] = 0.0f,          [AZGAAR_PROP_TOWER] = 0.0f,
+        [AZGAAR_PROP_WALL] = 0.0f,           [AZGAAR_PROP_TEMPLE] = 0.0f,
+        [AZGAAR_PROP_DOCK] = 0.0f,           [AZGAAR_PROP_GATE] = 0.0f,
+        [AZGAAR_PROP_VOLCANO] = 0.0f,        [AZGAAR_PROP_LIGHTHOUSE] = 0.0f,
+        [AZGAAR_PROP_LIGHTHOUSE_CAP] = 0.0f, [AZGAAR_PROP_RUIN_COLUMN] = 0.0f,
+        [AZGAAR_PROP_RUIN_ARCH] = 0.0f,      [AZGAAR_PROP_MINE_FRAME] = 0.0f,
+        [AZGAAR_PROP_BRIDGE] = 0.0f,
+    };
+
 #define AZGAAR_PROPS_TILE_CAP 2000000u  // hard per-tile instance cap (plan B)
 
     // ── Placed-instance hash (overlap gate) ───────────────────────────────────
@@ -2814,7 +2202,9 @@ namespace game {
     // the max of the fixed per-species floor (kMinDist) and the sum of the two
     // canopy radii (kCanopyFactor * scale), so two trees whose canopy discs would
     // intersect are rejected.  Non-tree species (canopy factor 0) fall back to
-    // the kMinDist floor only.
+    // the kMinDist floor only.  Undergrowth (shrub) candidates are the exception:
+    // they only yield to the solid radius (kSolidFactor) of trees, rocks and
+    // other shrubs, and a placed shrub never rejects a tree or a rock.
     static bool placedTooClose(PlacedHash* ph, float x, float z, u32 candSpecies, float candScale) {
         if (ph->count == 0) return false;
         i32 bx = static_cast<i32>((x - ph->minX) * ph->invBucket);
@@ -2829,15 +2219,30 @@ namespace game {
                 for (i32 i = static_cast<i32>(ph->head[b]); i >= 0; i = ph->next[i]) {
                     float dx = ph->pts[i * 2] - x;
                     float dz = ph->pts[i * 2 + 1] - z;
+                    const u32 other = ph->sp[i];
+                    // A placed shrub yields to anything with a larger floor: it
+                    // must not carve holes into the tree / rock scatter.
+                    if (other == AZGAAR_PROP_SHRUB &&
+                        kMinDist[candSpecies] > kMinDist[AZGAAR_PROP_SHRUB])
+                        continue;
                     // Fixed floor (small species) + canopy-disc intersection (trees).
                     // Ground-level candidates (grass, flower, reed, shrub) only
                     // respect their own min distance — a placed tree's large
                     // minDist/canopy must not block grass from growing at its base.
                     float sep = kMinDist[candSpecies];
                     if (kCanopyFactor[candSpecies] > 0.0f) {
-                        if (kMinDist[ph->sp[i]] > sep) sep = kMinDist[ph->sp[i]];
+                        if (kMinDist[other] > sep) sep = kMinDist[other];
                         float need = kCanopyFactor[candSpecies] * candScale +
-                                     kCanopyFactor[ph->sp[i]] * ph->scale[i];
+                                     kCanopyFactor[other] * ph->scale[i];
+                        if (need > sep) sep = need;
+                    } else if (candSpecies == AZGAAR_PROP_SHRUB) {
+                        // Undergrowth clearance: only props with real geometry at
+                        // shrub height reject a shrub, and only by their solid
+                        // radius — a bush may still grow under a tree's canopy.
+                        const float otherSolid = kSolidFactor[other];
+                        if (otherSolid <= 0.0f) continue;  // ground cover: ignore
+                        float need = kSolidFactor[candSpecies] * candScale +
+                                     otherSolid * ph->scale[i];
                         if (need > sep) sep = need;
                     }
                     if (sep > 0.0f && dx * dx + dz * dz < sep * sep) return true;
@@ -2961,175 +2366,6 @@ namespace game {
 
     static void propsTileDrop(PropsTileState* t) {
         *t = PropsTileState{};
-    }
-
-    static void startRuntimeBuild(void) {
-        if (!g_runtimeAsync || getenv("ENGINE_PROCTREE_DISABLE_RUNTIME") ||
-            !g_procTreeRuntime.initialized())
-            return;
-        RuntimeBuildJob* job = new RuntimeBuildJob{};
-        job->limit = g_treeVariantLimit;
-        job->results.resize((sizeof(kRuntimeSpecies) / sizeof(kRuntimeSpecies[0])) * kTreeVariants);
-        g_runtimeJob = job;
-        pthread_attr_t attr = {};
-        pthread_attr_init(&attr);
-        pthread_attr_setstacksize(&attr, 64 * 1024 * 1024);
-        const int threadResult = pthread_create(&job->worker, &attr, runtimeBuildWorkerEntry, job);
-        pthread_attr_destroy(&attr);
-        if (threadResult != 0) {
-            utils::warn("azgaarProps: could not start runtime generation thread: %d", threadResult);
-            delete job;
-            g_runtimeJob = nullptr;
-            return;
-        }
-        job->workerStarted = true;
-        utils::info("azgaarProps: runtime generation started in background (%u variants/species)",
-                    job->limit);
-    }
-
-    // Publish one generated variant: append its meshes at the end of the merged
-    // arena and repoint the variant rows that alias the fallback mesh.  Tile
-    // buffers reference variant slots, not mesh offsets, so existing tiles pick
-    // up the generated mesh live on the next frame — no re-scatter needed.
-    static void publishRuntimeVariant(RuntimeBuildJob* job, u32 slotIndex) {
-        const u32 groupIndex = slotIndex / kTreeVariants;
-        const u32 variant    = slotIndex % kTreeVariants;
-        const RuntimeSpeciesGroup& group = kRuntimeSpecies[groupIndex];
-        RuntimeVariantResult& result     = job->results[slotIndex];
-        if (!result.valid || result.generated.lods.size() < group.lodCount) {
-            result.generated = {};
-            result.valid     = false;
-            return;
-        }
-
-        const char* speciesName = group.names[variant % group.nameCount];
-        const u32 barkTex = createRuntimeTexture(speciesName, result.seed, "bark",
-                                                 result.generated.barkPng);
-        const u32 leafTex = createRuntimeTexture(speciesName, result.seed, "leaf",
-                                                 result.generated.leafPng);
-
-        const u32 vertBase = g_meshVertCount;
-        const u32 idxBase  = g_meshIdxCount;
-        std::vector<engine::PropsVertex> verts;
-        std::vector<u32> idx;
-        struct RowUpdate {
-            u32 species;
-            u32 row;
-            u32 idxOffset;
-            u32 idxCount;
-            float bmin[3];
-            float bmax[3];
-        };
-        RowUpdate updates[3] = {};
-        u32 updateCount      = 0;
-        for (u32 lod = 0; lod < group.lodCount; lod++) {
-            const u32 speciesId = group.species[lod];
-            if (speciesId >= AZGAAR_PROP_COUNT) continue;
-            if (variant >= g_variantCount[speciesId]) continue;
-            RowUpdate& u = updates[updateCount];
-            u.species    = speciesId;
-            u.row        = propsVariantRow(speciesId, variant);
-            u.idxOffset  = idxBase + static_cast<u32>(idx.size());
-            u.bmin[0] = u.bmin[1] = u.bmin[2] = 1e9f;
-            u.bmax[0] = u.bmax[1] = u.bmax[2] = -1e9f;
-            appendPublishedMesh(verts,
-                                idx,
-                                vertBase,
-                                result.generated.lods[lod].bark,
-                                barkTex,
-                                false,
-                                u.bmin,
-                                u.bmax);
-            appendPublishedMesh(verts,
-                                idx,
-                                vertBase,
-                                result.generated.lods[lod].leaf,
-                                leafTex,
-                                true,
-                                u.bmin,
-                                u.bmax);
-            u.idxCount = idxBase + static_cast<u32>(idx.size()) - u.idxOffset;
-            if (u.idxCount > 0) updateCount++;
-        }
-        result.generated = {};
-        result.valid     = false;
-        if (updateCount == 0 || verts.empty() || idx.empty()) return;
-
-        utils::threadLock(&g_stateLock);
-        for (u32 i = 0; i < updateCount; i++) {
-            const RowUpdate& u = updates[i];
-            if (u.row >= g_variantTable.size()) continue;
-            engine::PropVariantRange& vr = g_variantTable[u.row];
-            vr.species                   = u.species;
-            vr.variant                   = variant;
-            vr.indexOffset               = u.idxOffset;
-            vr.indexCount                = u.idxCount;
-            for (u32 c = 0; c < 3; c++) {
-                vr.boundsMin[c] = u.bmin[c];
-                vr.boundsMax[c] = u.bmax[c];
-            }
-            vr.swayFactor = kSpecies[u.species].sway;
-            vr.playerPush = kSpecies[u.species].playerPush;
-            vr.flags      = kSpecies[u.species].flags;
-            vr.lodRole    = propsLodRole(u.species);
-            propsStoreVariantSphere(u.row, u.bmin, u.bmax);
-        }
-        utils::threadUnlock(&g_stateLock);
-
-        engine::vulkanAzgaarPropsAppendMeshes(verts.data(),
-                                              vertBase,
-                                              static_cast<u32>(verts.size()),
-                                              idx.data(),
-                                              idxBase,
-                                              static_cast<u32>(idx.size()));
-        engine::vulkanAzgaarPropsSetVariants(g_variantTable.data(),
-                                             static_cast<u32>(g_variantTable.size()));
-        g_meshVertCount += static_cast<u32>(verts.size());
-        g_meshIdxCount += static_cast<u32>(idx.size());
-        if (g_propsDebug) {
-            utils::info("azgaarProps: runtime %s variant %u published seed=0x%08x (%zu LODs)",
-                        speciesName,
-                        variant,
-                        result.seed,
-                        static_cast<size_t>(group.lodCount));
-        }
-    }
-
-    static void pollRuntimeBuild(void) {
-        RuntimeBuildJob* job = g_runtimeJob;
-        if (!job) return;
-        if (job->cancel.load(std::memory_order_relaxed)) {
-            if (job->workerStarted) {
-                pthread_join(job->worker, nullptr);
-                job->workerStarted = false;
-            }
-            delete job;
-            g_runtimeJob = nullptr;
-            return;
-        }
-        u32 slotIndex = 0;
-        bool haveSlot = false;
-        utils::threadLock(&job->readyLock);
-        if (!job->readySlots.empty()) {
-            slotIndex = job->readySlots.front();
-            job->readySlots.erase(job->readySlots.begin());
-            haveSlot = true;
-        }
-        utils::threadUnlock(&job->readyLock);
-        if (haveSlot) {
-            publishRuntimeVariant(job, slotIndex);
-            return;  // one variant per frame bounds the publish cost
-        }
-        if (job->ready.load(std::memory_order_acquire)) {
-            if (job->workerStarted) {
-                pthread_join(job->worker, nullptr);
-                job->workerStarted = false;
-            }
-            utils::info("azgaarProps: runtime pool streamed (%u variant/LOD rows)",
-                        static_cast<u32>(g_variantTable.size()));
-            delete job;
-            g_runtimeJob = nullptr;
-        }
     }
 
     // ── Per-instance culling (v2) ─────────────────────────────────────────────
@@ -4225,62 +3461,14 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
                     }
                 }
 
-                // ── Forest understory shrubs ──
-                // Independent density roll (like the grass undergrowth above,
-                // and for the same reason: it must run before the vegetation
-                // block, whose `continue`s would skip most texels).  Scaled by
-                // the biome's tree-icon fraction and iconsDensity, so grassland
-                // gets none, taiga some, temperate rainforest plenty.
-                //
-                // No overlap gate and no hash insert: on the ~4 m candidate
-                // lattice the 1.5 m shrub floor can never fire, and inserting
-                // BEFORE the tree roll would let a shrub block trees (a tree
-                // candidate keeps its own 5 m floor against any placed point).
-                // A shrub landing on a tree's texel centre is natural undergrowth
-                // at the trunk base, not an artifact.
-                if (biome < g_world->biomeCount && biome < AZGAAR_PROPS_MAX_BIOMES &&
-                    g_biomeSpecies[biome].understory > 0.0f &&
-                    g_variantCount[AZGAAR_PROP_SHRUB] > 0 &&
-                    slope <= kSpecies[AZGAAR_PROP_SHRUB].slopeMax &&
-                    !roadNear(&g_roadHash, wx, wz, 20.0f)) {
-                    float usD = propsUnderstoryDensity() * g_biomeSpecies[biome].understory *
-                                (static_cast<float>(g_world->biomes[biome].iconsDensity) / 120.0f);
-                    if (propsRand(tileSeed, tx, tz, 0x1B) < usD * keep * forestBoost * (tsz * tsz)) {
-                        const PropSpeciesDef* sdef = &kSpecies[AZGAAR_PROP_SHRUB];
-                        float usScale =
-                            sdef->baseMin + (sdef->baseMax - sdef->baseMin) *
-                                                propsRand(tileSeed, tx, tz, 0x1C);
-                        engine::PropInstance inst = {};
-                        inst.pos[0]               = wx;
-                        inst.pos[1]               = hGround;
-                        inst.pos[2]               = wz;
-                        inst.yaw =
-                            propsRand(tileSeed, tx, tz, 0x1D) * 2.0f * static_cast<float>(M_PI);
-                        inst.scale = usScale;
-                        propsVegetationColor(
-                            g_world, biome, wx, wz, tileSeed, tx, tz, 0x22u, inst.color);
-                        // The bush canopy is an alpha-masked leaf card (ash
-                        // sprig), same as the trees: keep the texture's value.
-                        propsCanopyTintToTexture(inst.color);
-                        inst.phase =
-                            propsRand(tileSeed, tx, tz, 0x1E) * 2.0f * static_cast<float>(M_PI);
-                        inst.species = AZGAAR_PROP_SHRUB;
-                        u32 uvc      = g_variantCount[AZGAAR_PROP_SHRUB];
-                        inst.variant =
-                            (uvc > 1)
-                                ? static_cast<u32>(propsRand(tileSeed, tx, tz, 0x26) *
-                                                   static_cast<float>(uvc))
-                                : 0;
-                        if (tempCount < AZGAAR_PROPS_TILE_CAP) {
-                            temp[tempCount++] = inst;
-                            perSpecies[AZGAAR_PROP_SHRUB]++;
-                        }
-                    }
-                }
-
                 // ── Vegetation ──
-                if (keep > 0.0f && biome < g_world->biomeCount && biome < AZGAAR_PROPS_MAX_BIOMES &&
-                    g_biomeSpecies[biome].count > 0) {
+                // In a lambda so a rejected candidate returns out of this pass
+                // instead of `continue`-ing the texel loop: the understory shrub
+                // pass below must still run for this texel.
+                auto placeVegetation = [&]() {
+                    if (!(keep > 0.0f && biome < g_world->biomeCount &&
+                          biome < AZGAAR_PROPS_MAX_BIOMES && g_biomeSpecies[biome].count > 0))
+                        return;  // nothing to place at this texel
                     BiomeSpecies* bs = &g_biomeSpecies[biome];
                     // Weighted species pick (icon repetition = weight).
                     u32 roll = static_cast<u32>(propsRand(tileSeed, tx, tz, 0xAB) *
@@ -4297,10 +3485,10 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
                     // Near-LOD instance (a tree's far-LOD twin follows below).
                     u32 sp = chosen;
                     if (g_variantCount[sp] == 0)
-                        continue;  // species has no mesh (e.g. its textures failed to load)
+                        return;  // species has no mesh (e.g. its textures failed to load)
                     const PropSpeciesDef* def = &kSpecies[sp];
-                    if (slope > def->slopeMax) continue;  // too steep for this species
-                    if (roadNear(&g_roadHash, wx, wz, 20.0f)) continue;  // road clearing
+                    if (slope > def->slopeMax) return;  // too steep for this species
+                    if (roadNear(&g_roadHash, wx, wz, 20.0f)) return;  // road clearing
                     float density =
                         kSpeciesDensity[sp] *
                         (static_cast<float>(g_world->biomes[biome].iconsDensity) / 120.0f);
@@ -4313,13 +3501,13 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
                         sp == AZGAAR_PROP_ACACIA || sp == AZGAAR_PROP_PALM ||
                         sp == AZGAAR_PROP_DEAD_TREE)
                         density *= propsTreeDensity();
-                    if (density <= 0.0f) continue;
+                    if (density <= 0.0f) return;
                     float expected = density * keep * forestBoost * (tsz * tsz);
-                    if (expected <= 0.0f) continue;
-                    if (propsRand(tileSeed, tx, tz, 0xCD) >= expected) continue;
+                    if (expected <= 0.0f) return;
+                    if (propsRand(tileSeed, tx, tz, 0xCD) >= expected) return;
                     float instScale = def->baseMin + (def->baseMax - def->baseMin) *
                                                          propsRand(tileSeed, tx, tz, 0xE2);
-                    if (placedTooClose(&ph, wx, wz, sp, instScale)) continue;  // overlap gate
+                    if (placedTooClose(&ph, wx, wz, sp, instScale)) return;  // overlap gate
 
                     engine::PropInstance inst = {};
                     inst.pos[0]               = wx;
@@ -4360,14 +3548,11 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
                                              0xE6u,
                                              inst.color);
                         // Generated species whose canopy is an alpha-masked leaf
-                        // CARD multiply this colour by the sprig texture, so keep
-                        // the texture's value (see propsCanopyTintToTexture).
-                        // Flat-card species (conifer) have no texture and take the
+                        // CARD multiply this colour by the generated leaf
+                        // texture, so keep the texture's value (see
+                        // propsCanopyTintToTexture).  Flat-card species take the
                         // tint as albedo directly, so they must keep it raw.
-                        const TreeSpeciesSpec* ts = propsTreeSpec(sp, 0);
-                        if ((ts && ts->leafTex >= 0) || azgaarPropsGlbHas(g_propGlb, sp, 0) ||
-                            g_runtimeTextured[sp])
-                            propsCanopyTintToTexture(inst.color);
+                        if (g_runtimeTextured[sp]) propsCanopyTintToTexture(inst.color);
                     }
                     inst.phase =
                         propsRand(tileSeed, tx, tz, 0xE4) * 2.0f * static_cast<float>(M_PI);
@@ -4402,6 +3587,63 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
                             u32 nextSp = kSpecies[twinSp].farVariant;
                             if (nextSp == twinSp) break;
                             twinSp = nextSp;
+                        }
+                    }
+                };
+                placeVegetation();
+
+                // ── Forest understory shrubs ──
+                // Independent density roll, run AFTER the vegetation pass so the
+                // trees (and rocks) of this texel are already committed: a shrub
+                // then yields to them through the overlap gate below.  Scaled by
+                // the biome's tree-icon fraction and iconsDensity, so grassland
+                // gets none, taiga some, temperate rainforest plenty.
+                //
+                // Shrubs are inserted into the placed hash like any other prop,
+                // but they never reject a tree or a rock candidate (they only
+                // clear the trees' trunk radius, see kSolidFactor), so the tree
+                // layout is unchanged.
+                if (biome < g_world->biomeCount && biome < AZGAAR_PROPS_MAX_BIOMES &&
+                    g_biomeSpecies[biome].understory > 0.0f &&
+                    g_variantCount[AZGAAR_PROP_SHRUB] > 0 &&
+                    slope <= kSpecies[AZGAAR_PROP_SHRUB].slopeMax &&
+                    !roadNear(&g_roadHash, wx, wz, 20.0f)) {
+                    float usD = propsUnderstoryDensity() * g_biomeSpecies[biome].understory *
+                                (static_cast<float>(g_world->biomes[biome].iconsDensity) / 120.0f);
+                    if (propsRand(tileSeed, tx, tz, 0x1B) < usD * keep * forestBoost * (tsz * tsz)) {
+                        const PropSpeciesDef* sdef = &kSpecies[AZGAAR_PROP_SHRUB];
+                        float usScale =
+                            sdef->baseMin + (sdef->baseMax - sdef->baseMin) *
+                                                propsRand(tileSeed, tx, tz, 0x1C);
+                        // Overlap gate: rejects a bush that would grow through a
+                        // tree trunk, a boulder or another shrub.
+                        if (!placedTooClose(&ph, wx, wz, AZGAAR_PROP_SHRUB, usScale)) {
+                            engine::PropInstance inst = {};
+                            inst.pos[0]               = wx;
+                            inst.pos[1]               = hGround;
+                            inst.pos[2]               = wz;
+                            inst.yaw =
+                                propsRand(tileSeed, tx, tz, 0x1D) * 2.0f * static_cast<float>(M_PI);
+                            inst.scale = usScale;
+                            propsVegetationColor(
+                                g_world, biome, wx, wz, tileSeed, tx, tz, 0x22u, inst.color);
+                            // The bush canopy is an alpha-masked leaf card (ash
+                            // sprig), same as the trees: keep the texture's value.
+                            propsCanopyTintToTexture(inst.color);
+                            inst.phase =
+                                propsRand(tileSeed, tx, tz, 0x1E) * 2.0f * static_cast<float>(M_PI);
+                            inst.species = AZGAAR_PROP_SHRUB;
+                            u32 uvc      = g_variantCount[AZGAAR_PROP_SHRUB];
+                            inst.variant =
+                                (uvc > 1)
+                                    ? static_cast<u32>(propsRand(tileSeed, tx, tz, 0x26) *
+                                                       static_cast<float>(uvc))
+                                    : 0;
+                            if (tempCount < AZGAAR_PROPS_TILE_CAP) {
+                                temp[tempCount++] = inst;
+                                perSpecies[AZGAAR_PROP_SHRUB]++;
+                                placedHashInsert(&ph, wx, wz, AZGAAR_PROP_SHRUB, usScale);
+                            }
                         }
                     }
                 }
@@ -4739,9 +3981,6 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         g_world         = world;
         g_propsDebug    = getenv("ENGINE_AZGAAR_PROPS_DEBUG") != nullptr;
         g_propsDisabled = getenv("ENGINE_AZGAAR_PROPS_DISABLED") != nullptr;
-        g_runtimeAsync  = false;
-        if (const char* async = getenv("ENGINE_PROCTREE_ASYNC"); async && *async)
-            g_runtimeAsync = atoi(async) != 0;
 
         // Map seed for deterministic scatter (FNV-1a of the map name, same as the
         // heightmap detail seed).
@@ -4750,17 +3989,17 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
             h ^= static_cast<u32>(static_cast<unsigned char>(*p));
             h *= 16777619u;
         }
-        // A new seed on every game load changes the variant chosen at each world
-        // position.  The seed remains fixed for the whole load, so tile eviction/
-        // regeneration is still deterministic.
-        u32 loadSeed = utils::randomU32() ^ static_cast<u32>(utils::nanos());
+        // The seed is derived from the map only, so every load places the same
+        // props at the same world positions (eviction + regeneration stays
+        // deterministic too).  ENGINE_PROCTREE_SEED overrides it for tests.
+        u32 loadSeed = 0;
         if (const char* fixed = getenv("ENGINE_PROCTREE_SEED"); fixed && *fixed)
             loadSeed = static_cast<u32>(strtoul(fixed, nullptr, 0));
         g_mapSeed = h ^ loadSeed;
         if (g_mapSeed == 0) g_mapSeed = 1;
-        // Runtime tree variants are generated up front and cached in cache/trees/,
-        // so their seed must not depend on the per-load seed: the shapes stay the
-        // same on every load and the cache can be reused.
+        // Generated variants are cached in cache/trees/, so their seeds must not
+        // depend on the per-load seed: the shapes stay the same on every load and
+        // the cache can be reused.
         g_treeSeedBase = h;
         if (g_treeSeedBase == 0) g_treeSeedBase = 1;
 
@@ -4769,11 +4008,7 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
             const u32 requested = static_cast<u32>(strtoul(count, nullptr, 0));
             if (requested > 0) g_treeVariantLimit = requested < kTreeVariants ? requested : kTreeVariants;
         }
-        g_fallbackVariantLimit = g_treeVariantLimit;
-        if (g_runtimeAsync && !getenv("ENGINE_PROCTREE_DISABLE_RUNTIME") &&
-            g_fallbackVariantLimit > 4)
-            g_fallbackVariantLimit = 4;
-        utils::info("azgaarProps: load seed=0x%08x, runtime variants=%u",
+        utils::info("azgaarProps: map seed=0x%08x, proctree variants=%u",
                     g_mapSeed,
                     g_treeVariantLimit);
 
@@ -4781,8 +4016,6 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         roadHashBuild(&g_roadHash, world, 20.0f);
 
         // Build the merged species-mesh buffer + variant table, push to the engine pass.
-        // `vCap`/`iCap` reserve arena headroom for the runtime variants that
-        // stream in from the background worker via AppendMeshes.
         std::vector<engine::PropsVertex> verts;
         std::vector<u32> idx;
         u32 vCount = 0, vCap = 0, iCount = 0, iCap = 0, variantCount = 0;
@@ -4790,8 +4023,6 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         buildAllMeshes(g_variantTable, variantCount, vCount, vCap, iCount, iCap, verts, idx);
         engine::vulkanAzgaarPropsSetMeshes(verts.data(), vCount, vCap, idx.data(), iCount, iCap);
         engine::vulkanAzgaarPropsSetVariants(g_variantTable.data(), variantCount);
-        g_meshVertCount = vCount;
-        g_meshIdxCount  = iCount;
 
         // Give the pass' per-tile frustum cull a Y range that covers this world's
         // terrain (its default [-20, 40] m wrongly culls whole tiles whenever the
@@ -4805,7 +4036,6 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         // pool kills the workers of every pool, see azgaarPropsDestroy).
         if (!g_pool) g_pool = utils::threadPoolInit(3);
         g_initialized = true;
-        startRuntimeBuild();
         utils::info("azgaarProps: variant table built: %u rows", variantCount);
         if (g_propsDebug) {
             utils::info(
@@ -4821,7 +4051,6 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
 
     void azgaarPropsUpdate(void) {
         if (!g_initialized || !g_world) return;
-        pollRuntimeBuild();
         static int hitchOn = -1;
         if (hitchOn < 0) hitchOn = getenv("ENGINE_HITCH_DEBUG") != nullptr;
         u32 enqNew = 0;
@@ -4952,19 +4181,7 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
     }
 
     void azgaarPropsDestroy(void) {
-        if (g_runtimeJob) {
-            g_runtimeJob->cancel.store(true, std::memory_order_relaxed);
-            if (g_runtimeJob->workerStarted) {
-                pthread_join(g_runtimeJob->worker, nullptr);
-                g_runtimeJob->workerStarted = false;
-            }
-            delete g_runtimeJob;
-            g_runtimeJob = nullptr;
-        }
-        g_runtimeAsync = true;
         g_variantTable.clear();
-        g_meshVertCount = 0;
-        g_meshIdxCount  = 0;
         if (g_pool) {
             utils::threadPoolWait(g_pool);
         }
@@ -4997,8 +4214,6 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         g_variantSphereC.clear();
         g_variantSphereR.clear();
         g_variantSphereRows = 0;
-        azgaarPropsGlbClear(g_propGlb);
-        g_procTreeRuntime.shutdown();
         memset(g_runtimeTextured, 0, sizeof(g_runtimeTextured));
 
         g_world       = nullptr;

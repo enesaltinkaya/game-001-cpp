@@ -3,8 +3,10 @@
 _Procedural tree generation — recursive branching skeleton + tube/leaf-card
 meshing — reimplemented as engine C++ instead of linking a library._
 
-**Status:** generator ported and wired into `azgaar_props`; verified against the
-JS reference. See §6 for what landed and §7 for what is still open.
+**Status:** superseded — the generator ported here (`TreeGen.{h,cpp}`, the
+`buildGeneratedTree` wiring, the ez-tree leaf/bark textures and the license) was
+removed once the ProcThreeTree port replaced it (see `plans/proctree-port.md`).
+This document is kept as the tuning record for the leaf/lighting look.
 
 ## 0. What landed (summary)
 

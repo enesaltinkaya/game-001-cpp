@@ -137,9 +137,12 @@ Image imageLoadKtx(const char *path, KtxFormat format) {
 void imageDestory(Image *image) {
   if (image->isKtx) {
     delete[] static_cast<u8*>(image->data);
-  } else if (!image->isRaw) {
+  } else if (image->isRaw) {
+    free(image->data);  // raw pixels are malloc'd by the creator (createTextureFromRgba)
+  } else {
     stbi_image_free(image->data);
   }
+  image->data = nullptr;
 }
 
 Image imageResize(Image *image, int newWidth, int newHeight) {

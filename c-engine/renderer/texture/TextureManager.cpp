@@ -99,6 +99,60 @@ Texture* createTextureFromData(const char* name,
                          .nonColor = nonColor);
 }
 
+Texture* createTextureFromRgba(const char* name,
+                               const u8* rgba,
+                               u32 width,
+                               u32 height,
+                               bool nonColor) {
+    if (!name || !rgba || width == 0 || height == 0) return nullptr;
+
+    utils::threadLock(&textureLock);
+    auto it = textureMap.find(name);
+    if (it != textureMap.end()) {
+        Texture* existing = it->second;
+        existing->refCount++;
+        utils::threadUnlock(&textureLock);
+        return existing;
+    }
+
+    // Reserve slot so other threads see this key is being loaded
+    Texture* texture = new Texture{};
+    textureMap[name] = texture;
+    utils::threadUnlock(&textureLock);
+
+    const u64 size      = static_cast<u64>(width) * height * 4u;
+    texture->image      = {};
+    texture->image.data = malloc(size);
+    if (!texture->image.data) {
+        utils::threadLock(&textureLock);
+        textureMap.erase(name);
+        utils::threadUnlock(&textureLock);
+        delete texture;
+        return nullptr;
+    }
+    memcpy(texture->image.data, rgba, size);
+    texture->image.size     = size;
+    texture->image.width    = static_cast<int>(width);
+    texture->image.height   = static_cast<int>(height);
+    texture->image.channels = 4;
+    texture->image.depth    = 1;
+    texture->image.mips     = 1;
+    texture->image.isRaw    = true;
+    utils::stringPrintf(&texture->name, name);
+
+    rendererUploadTexture(texture, nonColor, true);
+
+    utils::threadLock(&textureLock);
+    if (textureIdMap.contains(texture->id)) {
+        utils::terminate("textureId %d for \"%s\" exists", texture->id, name);
+    }
+    textureIdMap[texture->id] = texture;
+    texture->refCount++;
+    utils::threadUnlock(&textureLock);
+
+    return texture;
+}
+
 void textureManagerDestroy(void) {
     for (const auto& entry : textureMap) {
         Texture* texture = entry.second;
