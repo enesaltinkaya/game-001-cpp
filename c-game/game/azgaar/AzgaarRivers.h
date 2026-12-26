@@ -2,7 +2,7 @@
 
 #include "azgaar/AzgaarWorld.h"
 
-// Workstream C (rivers), plans/azgaar-world-population.md.  Builds the river
+// Azgaar rivers (workstream C).  Builds the river
 // ribbon mesh (uploaded to the azgaar_river Vulkan pass), the river-point
 // spatial hash (shared with riparian workstream B and bridge workstream E),
 // and the wet-strip ground decals.  All additive and failure-tolerant: with

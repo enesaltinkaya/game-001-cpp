@@ -10,7 +10,7 @@
 //
 // The corridor is GLOBAL (covers the whole world) and independent of tile
 // streaming, so streamed tiles deform shared border vertices identically and
-// never crack. See plans/azgaar-road-walkable-terrain.md.
+// never crack.
 
 // Build the corridor from the world's routes (roads only in Phase 1). Safe to
 // call again; clears any previous corridor first. Must be called before the

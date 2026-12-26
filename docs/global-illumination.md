@@ -1,12 +1,13 @@
 # Global Illumination — survey & recommendation
 
-Status: **removed** — screen-space GI (SSGI/SSGI++) was landed per
-`plans/ssgi.md` (all four phases) and later taken out of the tree: the pass
+Status: **removed** — screen-space GI (SSGI/SSGI++) was landed in four phases
+and later taken out of the tree: the pass
 (`c-engine/renderer/vulkan/pass/gi/`), its shaders
 (`shaders/pass/gi/`), the `sceneBuffer.gi` consumer wiring, the
 `giDisabled` settings key and both GUI toggles are gone. Ambient light is
-IBL-only again. The plan files (`plans/ssgi.md`, `plans/ssgi-artifacts.md`,
-`plans/ssgi-halo.md`) keep the measured history for a future attempt.
+IBL-only again. The removed plan files (`ssgi.md`, `ssgi-artifacts.md`,
+`ssgi-halo.md`, in git history) keep the measured history for a future
+attempt.
 
 This document is kept as the original method survey and engine
 inventory; facts below were verified against the tree at survey time (pre-GI),

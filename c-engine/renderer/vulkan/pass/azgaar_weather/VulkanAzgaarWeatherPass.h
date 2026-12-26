@@ -8,9 +8,8 @@
 /*
  * VulkanAzgaarWeatherPass
  * -----------------------
- * GPU-simulated weather particles (snow / rain / dust / leaves) —
- * plans/azgaar-weather-gpu-particles.md.  One pass, two stages in a single
- * command buffer:
+ * GPU-simulated weather particles (snow / rain / dust / leaves).  One pass,
+ * two stages in a single command buffer:
  *
  *   1. weather_update.comp integrates the persistent device-local particle
  *      buffer in place (camera-following wrap volume, analytic fall + wind

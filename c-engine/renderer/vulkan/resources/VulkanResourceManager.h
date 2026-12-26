@@ -142,7 +142,7 @@ void vulkanResourceSetIbl(const VulkanIblData* ibl);
 void vulkanResourceSetTerrainDefaults(u32 grassAlbedo, u32 grassNormal,
                                        u32 cliffAlbedo, u32 cliffNormal);
 
-// Azgaar climate blending (workstream A of plans/azgaar-world-population.md).
+// Azgaar climate blending.
 // `biomeColorIndex`/`climateIndex` are pool indices of the per-world RGBA8
 // textures (uploaded by the game at world load); 0 disables that map.
 void vulkanResourceSetTerrainClimateTextures(u32 biomeColorIndex, u32 climateIndex);

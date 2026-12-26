@@ -74,7 +74,7 @@ float azgaarHeightToMeters(const AzgaarWorld* world, float h) {
     return -AZGAAR_OCEAN_DEPTH_METERS * f;
 }
 
-// ── SVG river-path parsing (workstream C, plans/azgaar-world-population.md) ─
+// ── SVG river-path parsing (workstream C) ─
 // The .map's section 5 is a single SVG blob holding the river centerlines as
 // `<path id="riverN" d="M... C...">`.  Section 32 is a JSON array of river
 // metadata.  parseRivers() joins them by id and flattens each cubic at 16
@@ -331,7 +331,7 @@ static bool azgaarJsonFlag(json_t* obj, const char* key) {
     return false;
 }
 
-// Named settlements (workstream D of plans/azgaar-world-population.md).
+// Named settlements (workstream D).
 // Parses section 15 (the burg JSON array) into world->settlements: positions
 // (x,y) are converted to world space, population drives the footprint radius,
 // and the state id resolves the section 14 state colour.  Failure-tolerant:

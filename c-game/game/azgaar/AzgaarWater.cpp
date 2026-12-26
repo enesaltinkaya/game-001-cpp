@@ -159,10 +159,10 @@ void azgaarWaterUpdate(float camX, float camZ) {
     lastCamX = camX;
     lastCamZ = camZ;
 
-    // Wind coherence (workstream F / plans/azgaar-weather-gpu-particles.md
-    // D8): when the weather module is live, the ripple direction follows
-    // the same gusty wind that drives the weather particles and the props
-    // sway — one source so flakes, grass and waves stay coherent.
+    // Wind coherence (workstream F, D8): when the weather module is live, the
+    // ripple direction follows the same gusty wind that drives the weather
+    // particles and the props sway — one source so flakes, grass and waves stay
+    // coherent.
     float dirX, dirZ, speed;
     if (azgaarWeatherGetWind(&dirX, &dirZ, &speed)) {
         engine::VulkanWaterData params = engine::vulkanResourceGetWaterData();

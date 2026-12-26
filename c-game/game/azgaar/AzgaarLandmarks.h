@@ -5,8 +5,8 @@
 /*
  * AzgaarLandmarks
  * ---------------
- * CPU side of the landmark system (workstream E, Phase 4 of
- * plans/azgaar-world-population.md).  Turns section-35 markers into 3D props:
+ * CPU side of the landmark system (workstream E).  Turns section-35 markers
+ * into 3D props:
  *   - volcano: single large cone+crater instance (reads as a landmark from
  *     5 km; smoke quads are deliberately skipped in v1),
  *   - lighthouse: tower instance + near-white cap instance (v1 stand-in for

@@ -312,7 +312,7 @@ void generate(const Options&, uint32_t seed, const Detail&, MeshOut& branches, M
 Implementation notes for the port:
 
 * Use cglm `vec3`/`quat` + `glm_*` (project convention: fixed arrays, non-const
-  params, `static vec3` axis constants — see `plans/cpp-migration.md`).
+  params, `static vec3` axis constants).
   `glm_euler_xyz_quat` / `glm_euler_angles` are the parity-correct conversions
   (§2, last bullet); `glm_euler()` is an alias of `glm_euler_xyz()`, so any of
   the other `glm_euler_*` orders would silently produce different trees.

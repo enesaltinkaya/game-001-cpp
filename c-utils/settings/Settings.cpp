@@ -40,7 +40,7 @@ void settingsInit(void) {
      * upscaler default must be Off to match the effective startup state. */
     templates.push_back((Template{"upscalerMode", "double", 0.}));
     /* Which temporal upscaler takes the ratio axis: 0 = FSR 3.1,
-     * 1 = DittoSR (plans/dittosr-upscaler.md). The mode above stays the shared
+     * 1 = DittoSR. The mode above stays the shared
      * render-resolution list for both. */
     templates.push_back((Template{"upscalerProvider", "double", 0.}));
     templates.push_back((Template{"renderScale", "double", 1.}));

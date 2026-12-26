@@ -19,7 +19,7 @@ struct RiverHashPoint {
     float widthM;
 };
 
-// ── Azgaar rivers (workstream C, plans/azgaar-world-population.md) ────
+// ── Azgaar rivers (workstream C) ────
 // Builds, from the parsed AzgaarWorld rivers (section 32 metadata + section
 // 5 SVG centerlines):
 //   • a thin animated ribbon mesh uploaded to the azgaar_river pass

@@ -9,7 +9,7 @@
 #include <string.h>
 
 /*
- * AzgaarLandmarks (workstream E, plans/azgaar-world-population.md)
+ * AzgaarLandmarks (workstream E)
  * -----------------------------------------------------------------
  * One pass over world->markers at load: each modelled kind becomes
  * deterministic props (seeded by map name + marker id) uploaded to the

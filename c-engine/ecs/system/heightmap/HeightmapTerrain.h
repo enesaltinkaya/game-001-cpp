@@ -12,7 +12,7 @@
  * Azgaar map). The surface is NOT a mesh: it is a set of square tiles whose
  * height data is generated at runtime from a deterministic HeightmapSource.
  *
- * Per tile (see plans/heightmap-terrain.md):
+ * Per tile:
  *   - CPU height grid, final metres            [phase 1, done]
  *   - CPU physics subsample grid               [phase 1, done]
  *   - GPU height (R32F) texture                [phase 2, renderer pass]

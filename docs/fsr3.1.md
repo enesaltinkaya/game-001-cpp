@@ -515,7 +515,8 @@ dispatch (`vulkanDofPassApplyReactiveMask`), and
 `vulkanFsrPassSetReactiveMask(0|1)` toggles the whole mechanism
 (`reactiveMaskEnabled`, default 1 — no env/settings wiring exists today).
 
-**GI interaction** (plans/ssgi.md Phase 4): screen-space GI changes the
+**GI interaction** (measured while the screen-space GI pass existed):
+screen-space GI changes the
 opaque/composite ambient that term 3 measures. Validated empirically
 (parked vantage, FSR Native AA, GI on vs off): GI *reduces* the mean mask
 (0.094 vs 0.110 — the GI-driven CACAO attenuation shrinks the

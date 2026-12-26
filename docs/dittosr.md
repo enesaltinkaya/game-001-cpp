@@ -13,8 +13,8 @@ running natively on Linux.
 **Status: three of four passes ported and verified bit-exact; nothing wired
 into the frame yet.** The HLSL reference loads on the device, the GLSL ports
 compile, and the diff harness dispatches both sides over synthetic inputs. The
-render path still only ever runs FSR — see `plans/dittosr-upscaler.md` for the
-order the rest happens in.
+render path still only ever runs FSR — see "What's left before it's usable"
+for the order the rest happens in.
 
 ## Provenance
 
@@ -490,7 +490,7 @@ numbers — the ratio-dependent `width`, `shareFar`, `antiShimmer`,
 
 ## What's left before it's usable
 
-Phased with acceptance criteria in `plans/dittosr-upscaler.md`.
+Phases and acceptance criteria:
 
 1. ~~**Host code.**~~ Done — `VulkanDittoSrChain.cpp`, written against
    `VulkanImage` + the bindless pools. Upstream's `src/dittosr_vk.cpp` is not

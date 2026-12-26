@@ -11,9 +11,9 @@ cloned to `/tmp2/ProcThreeTree`. Decisions taken at the bottom: **baked GLBs are
 dropped**, all variants are generated live.
 
 **Resume here:** Phases 0-5 are done (the 40 shipped species plus all 100
-minerals). Phase 6 is the rest of the upstream catalog — see "Phase 6 — the
-rest of the catalog" for the measured scope (~32k more JS lines) and the family
-split; the remaining port gaps from Phase 1 are listed in its log.
+minerals). The rest of the upstream catalog is a separate workstream: see
+`plans/proctree-catalog.md` (scope: the full 2,237-asset catalog). The remaining
+port gaps from Phase 1 are listed in its log.
 
 ---
 
@@ -348,8 +348,6 @@ Planned port:
    reuse the props shader with the painted albedo (looks like stone + coloured
    crystals); a proper look needs a mineral material path (per-instance flag +
    second shader or a branch in the props shader for specular/translucency).
-7. Game wiring (separate from the generator): mineral node species in the prop
-   table, rare scatter, and the mining interaction (node state, yield, respawn).
 
 Acceptance: parity harness over the reference dump (counts/index exact,
 positions within ~1e-4, maps within ±1–2 per channel), `generate()` produces
@@ -375,56 +373,18 @@ all 100 species, and one mineral renders in-game.
   (per-species compare), `/tmp2/mineral_all.cpp` (all 100 smoke test),
   `/tmp2/gen-mineral-cpp.mjs` (recipe generator).
 - Still open for the game: mineral rendering (the props shader is matte; upstream
-  has a dedicated `mineralShader` for translucency/metal) and the mining-system
-  wiring (node species in the prop table, scatter, hit/yield/respawn).
+  has a dedicated `mineralShader` for translucency/metal).
 
 Open questions for the game side:
 
 1. Reuse the props shader (matte) first, or add a mineral material path?
-2. Where do mineral nodes live in the game: a new prop kind scattered by the
-   terrain/biome rules, or hand-placed mine sites?
 
-### Phase 6 — the rest of the catalog (planned)
+### Phase 6 — the rest of the catalog (moved)
 
-Upstream's asset library lists **2,237 assets** (all generate cleanly in
-v2.27.0). The ported 40 shipped species execute ~17k JS lines; generating every
-catalog asset executes **49,360 lines across 311 files, 3,382 functions**
-(measured the same way as §8, `/tmp2/all-assets.mjs` + `/tmp2/cov-report.mjs`):
-
-| area | executed JS lines | ported today |
-|---|---|---|
-| `src/` core (`grow.js` 3683, `maps.js` 1060, bark/foliage/conifer/flower) | 10,518 | mostly (tree/shrub/conifer/leaf/bark) |
-| `src/nature/` (new-zealand-alpine/ferns/scrub, arid, edible, wilds, pond, forest-floor, jungle, cushions, tropics, bower, ...) | 14,543 | cactus + 4 nature paths |
-| `src/plants/` (herb 1595, paint 829, crop-geometry 806, shrub 767, shrub-blooms 699, fern-geometry 554, tree-fruit 492, flowers 472, wild-plans 442, ...) | 10,676 | shrub/card/fern/flowers showpieces |
-| `src/plants/countries/` (cz-glades, new-zealand, ...) | 9,607 + 1,328 | none |
-| `src/rocks/minerals/` | 1,618 | **done (Phase 5)** |
-| `src/rocks/` | 922 | done |
-
-So the remaining work is roughly **32k JS lines** beyond the 20k already ported
-(plus a compact recipe table for ~2,200 recipes; the current 40-species table is
-119 KB of C++, so 2,200 species needs a compact binary or interned-string table
-rather than the current struct-literal style).
-
-Suggested dependency order:
-
-1. **Recipe table + dump for the whole catalog** (compact format; the dump script
-   enumerates `assetCatalog` and emits recipe + profile records).
-2. **`plants/` family paths**: crop geometry/maps, herb, field flowers, ferns,
-   tree fruit, `wild-plans.js` data-driven interpreter for the other wildflower
-   plans, remaining shrub bloom styles.
-3. **`nature/` family**: the regional generators (new-zealand, arid, edible,
-   wilds, pond, forest-floor, jungle, cushions, tropics, bower, ...), plus the
-   organs (`pulp`, `lamina`, `clefts`, `heart`, `petiole`) and the non-cactus
-   `paintNature` branches.
-4. **`plants/countries/`**: country-specific species generators.
-5. **Core deltas**: remaining `grow.js` habits/drawn trunks, `barkField` gum/
-   tree-fern/flake/cane sculptors, `paintBark` skin branches, `paintLeaves`
-   shape branches, `lod.js` `seasonalClusters`/`epiphytes`, `reducedLeafWriter`.
-6. **Game side**: `mineralShader`-style material for crystals/metals; optional
-   impostors / wind / shader presets if the renderer ever wants them.
-
-Acceptance per family: reference dump from v2.27.0 + parity harness (geometry
-bit-exact, maps within ±1–2/channel) like Phase 5.
+Moved to **`plans/proctree-catalog.md`**. Scope there: the full 2,237-asset
+upstream catalog (49,360 executed JS lines across 311 files, 3,382 functions;
+~32k beyond the ~20k already ported), in five port phases plus game-side
+rendering.
 
 ## 6. Risks and quirks
 
@@ -797,13 +757,7 @@ frames.
   the solid painter, and the geode `bands` default (`look.bands ?? 4` was made
   truthy).
 
-### Phase 6 — catalog survey (not started)
+### Phase 6 — catalog survey
 
-- Cloned v2.27.0 and ran every one of the **2,237 catalog assets** through
-  `createTree`/`createRock` + `createMeshLOD`: all succeed in 328 s.
-- V8 coverage over the full catalog: **311 files, 3,382 functions, 49,360 lines**
-  executed (vs 17k lines for the 40 shipped species). Breakdown by area in
-  §5 Phase 6: nature 14.5k, plants 10.7k, plants/countries 10.9k, core 10.5k,
-  rocks 2.5k.
-- Harnesses: `/tmp2/all-assets.mjs` (generate all), `/tmp2/cov-report.mjs`
-  (coverage report), `/tmp2/catalog-survey.mjs` (per-kind counts).
+Survey results and the plan for the remaining catalog now live in
+`plans/proctree-catalog.md` (§1 and §6).

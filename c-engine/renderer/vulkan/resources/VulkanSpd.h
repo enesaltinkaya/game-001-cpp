@@ -12,8 +12,8 @@
  * downsampled (see the fork patch notes in docs/fsr3.1.md).
  *
  * Not a render pass — call from wherever a mip chain is needed. First
- * consumer: the SSSR input-color pyramid (plans/fidelityfx-sdk-expansion.md,
- * Phase 5). Load-time texture mips keep the blit path (arbitrary formats).
+ * consumer: the SSSR input-color pyramid. Load-time texture mips keep the
+ * blit path (arbitrary formats).
  */
 
 namespace engine {

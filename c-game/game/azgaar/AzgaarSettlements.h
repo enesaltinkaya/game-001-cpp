@@ -5,8 +5,7 @@
 /*
  * AzgaarSettlements
  * -----------------
- * CPU side of the settlement system (workstream D of
- * plans/azgaar-world-population.md).  Owns:
+ * CPU side of the settlement system (workstream D).  Owns:
  *   - deterministic per-settlement building clusters (huts/houses/towers/
  *     walls/temples/docks/gates) uploaded as one whole-map instance buffer
  *     through the azgaar_props pass' global API,

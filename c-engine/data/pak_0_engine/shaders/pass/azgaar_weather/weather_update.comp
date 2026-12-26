@@ -4,7 +4,7 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_ARB_shading_language_include : enable
 
-// ── Weather particle simulation (plans/azgaar-weather-gpu-particles.md) ──
+// ── Weather particle simulation ──
 // Integrates the persistent device-local particle buffer in place: each
 // thread owns particles[gl_GlobalInvocationID.x] only, so no atomics, no
 // ping-pong, no compaction.  Per particle per frame:

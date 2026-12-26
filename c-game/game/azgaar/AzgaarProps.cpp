@@ -3911,7 +3911,7 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         // v1 uses winds[0] (plan F: seasons later).  Falls back to a default
         // direction when the map has no authored wind.  When the weather module
         // is live, the direction and a strength modulation come from its shared
-        // gust (plans/azgaar-weather-gpu-particles.md D8) so grass sway, water
+        // gust (D8) so grass sway, water
         // ripples and particle drift stay coherent.
         float deg      = world && world->winds[0] != 0.0f ? world->winds[0] : 45.0f;
         float rad      = deg * static_cast<float>(M_PI) / 180.0f;

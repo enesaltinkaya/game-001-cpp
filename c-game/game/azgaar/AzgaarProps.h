@@ -6,8 +6,7 @@
 /*
  * AzgaarProps
  * -----------
- * CPU side of the Azgaar vegetation / landmark system (workstream B of
- * plans/azgaar-world-population.md).  Owns:
+ * CPU side of the Azgaar vegetation / landmark system (workstream B).  Owns:
  *   - the merged species-mesh buffer (procedural placeholders, hand-authored
  *     objects, and offline ProcThreeTree GLBs) + the per-(species, variant)
  *     metadata table,

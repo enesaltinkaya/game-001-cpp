@@ -108,7 +108,7 @@ struct AzgaarRoute {
     u32              feature;
 };
 
-// Azgaar river (workstream C, plans/azgaar-world-population.md).  Metadata
+// Azgaar river (workstream C).  Metadata
 // comes from section 32 JSON; the centerline polyline comes from the SVG
 // paths in section 5, joined by `i == N`.  Widths (`width`, `sourceWidth`)
 // are in map pixels; convert to metres with world->metersPerPixel.  `type`
@@ -131,7 +131,7 @@ struct AzgaarRiver {
     u32     pointCount;
 };
 
-// Named settlement (section 15, workstream D of plans/azgaar-world-population.md).
+// Named settlement (section 15, workstream D).
 // Positions are converted to world space at parse time (azgaarMapToWorld of x,y).
 // `flatY` is the natural terrain height at the centre (sampled before any
 // plateau is applied) and drives the D8 terrain flattening.
@@ -169,8 +169,8 @@ struct AzgaarSettlement {
     float stateColor[3]; // from section 14 (state trim/band colour)
 };
 
-// FMG marker types we render 3D landmarks for (section 35, workstream E of
-// plans/azgaar-world-population.md).  The .map stores plural `type` strings
+// FMG marker types we render 3D landmarks for (section 35, workstream E).
+// The .map stores plural `type` strings
 // ("volcanoes", "ruins", ...); anything not modelled yet (encounters,
 // dungeons, inns, ...) maps to OTHER and is skipped as Phase-5 gameplay data.
 enum AzgaarMarkerKind {
@@ -210,7 +210,7 @@ struct AzgaarWorld {
     std::vector<u8> biomeColorGrid;
     u32 biomeColorGridWidth;
     u32 biomeColorGridHeight;
-    // Climate grids (workstream A of plans/azgaar-world-population.md).
+    // Climate grids (workstream A).
     // Rasterized from the per-cell temp/prec/coast scalars at the same
     // dimensions as heightGrid, then Gaussian-blurred like it (biomeGrid is
     // a nearest-cell id field and is NOT blurred).  Sampled by

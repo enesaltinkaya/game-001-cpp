@@ -2,7 +2,7 @@
 #include <math.h>
 #include <float.h>
 
-// ── Tunables (see plans/azgaar-road-walkable-terrain.md) ────────────────────
+// ── Tunables ────────────────────────────────────────────────────────────────
 // Corridor half-width must cover the painted road decal. The road decal width
 // is 34 m (AzgaarRoadDecals.c::routeWidth), so 34/2 + a margin.
 #define AZGAAR_ROAD_CORRIDOR_HALF_WIDTH_ROAD  19.0f

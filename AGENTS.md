@@ -117,7 +117,7 @@ PYTHONPATH=/home/enes/Apps/renderdoc/build/lib python3 <script>   # headless rep
 - `c-game/`: game-specific code and assets in `c-game/data/`
 - `scripts/`: build, run, packaging, shader, Blender export, and release scripts
 - `docs/`: topic deep-dives (terrain format, navmesh, vegetation, FSR, RenderDoc, OIT bug) — read the relevant doc before working on that topic
-- `plans/`: implementation plans / workstreams per subsystem (e.g. `heightmap-terrain.md`, `cpp-migration.md`)
+- `plans/`: implementation plans / workstreams per subsystem (e.g. `proctree-port.md`, `proctree-catalog.md`)
 - `tools/`: standalone offline builders (navmesh, terrain-chunker, vegetation, jolt-shape); built by scripts, not part of the game's CMake build
 - `build/`: local generated build directory (do not edit manually)
 
@@ -161,9 +161,9 @@ automated testing since the game won't wait for main menu input.
   - `c-engine/pch.h` (wraps third-party C headers like Lua in `extern "C"` guards)
 - Code is organized into per-module namespaces: `utils::`, `engine::`, `game::`.
 - The codebase has been migrated to idiomatic modern C++ (STL containers, RAII,
-  classes with access control, virtual-method `System` base class) — see
-  `plans/cpp-migration.md` for decisions. Keep new code idiomatic; do not
-  reintroduce C idioms (raw arrays, global singletons, macro-based containers).
+  classes with access control, virtual-method `System` base class). Keep new
+  code idiomatic; do not reintroduce C idioms (raw arrays, global singletons,
+  macro-based containers).
 - `c-engine` links publicly to `c-utils`.
 - `c-game` links the engine plus a large set of prebuilt static third-party libraries.
 - Asset packaging is part of the normal build workflow via scripts; building code alone may not be enough to run the game.
@@ -216,7 +216,6 @@ asset loading causes a crash.
 ## Terrain (heightmap streaming)
 
 For any work involving terrain, heightmaps, or the Azgaar world, read
-`plans/heightmap-terrain.md` (architecture and phases) and
 `docs/azgaar-terrain.md` (Azgaar `.map` format) first.
 
 - The terrain surface is **not a mesh**: an implicit lattice enumerated in the
@@ -249,8 +248,8 @@ For AI pathfinding work, read `docs/recast-navmesh.md` first.
 
 ## Vegetation / world population
 
-Read `docs/vegetation-map.md` (painted UDIM placement textures) and
-`plans/azgaar-world-population.md` before touching object placement. The CPU
+Read `docs/vegetation-map.md` (painted UDIM placement textures) before touching
+object placement. The CPU
 side is `c-game/game/azgaar/AzgaarProps.h` (deterministic per-tile scatter
 pushed to the domain-agnostic `azgaar_props` render pass); standalone helpers
 live in `tools/` (`build-vegetation-builder.sh`, `build-terrain-chunker.sh`).

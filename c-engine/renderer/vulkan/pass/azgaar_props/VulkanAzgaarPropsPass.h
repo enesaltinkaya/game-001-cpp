@@ -34,8 +34,8 @@ static_assert(sizeof(PropsVertex) == 48, "PropsVertex must be 48 bytes");
 /*
  * VulkanAzgaarPropsPass
  * ---------------------
- * Instanced renderer for the Azgaar world's vegetation / landmarks
- * (workstream B of plans/azgaar-world-population.md).  The pass is intentionally
+ * Instanced renderer for the Azgaar world's vegetation / landmarks.
+ * The pass is intentionally
  * domain-agnostic: it only knows a merged species-mesh buffer, a per-tile
  * instance buffer (instances grouped by (species, variant)), and a per-frame
  * data block (wind / density).  All scatter / species / variant logic lives in

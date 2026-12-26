@@ -7,7 +7,7 @@
 #include <string.h>
 
 /*
- * AzgaarSettlements (workstream D, plans/azgaar-world-population.md)
+ * AzgaarSettlements (workstream D)
  * ---------------------------------------------------------------------
  * 1. azgaarSettlementsInit: builds every settlement's building cluster
  *    (deterministic: seeded by map name + settlement id), groups the

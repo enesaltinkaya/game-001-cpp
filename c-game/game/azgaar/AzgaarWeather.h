@@ -3,7 +3,7 @@
 #include "azgaar/AzgaarWorld.h"
 #include <stdbool.h>
 
-// ── Azgaar weather: CPU side (plans/azgaar-weather-gpu-particles.md D8) ──
+// ── Azgaar weather: CPU side (workstream F, D8) ──
 // Climate→condition state machine driving the GPU particle weather pass.
 // Every 500 ms the climate at the camera is sampled (or ENGINE_AZGAAR_
 // WEATHER forces a condition) and a target VulkanWeatherData is built;
