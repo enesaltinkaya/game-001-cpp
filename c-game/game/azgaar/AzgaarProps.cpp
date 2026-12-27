@@ -260,6 +260,11 @@ namespace game {
             {"mine_frame", 4.0f, 6.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_MINE_FRAME, 0},
         [AZGAAR_PROP_BRIDGE] =
             {"bridge", 8.0f, 40.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_BRIDGE, 0},
+        // Mineral specimens share the geology scatter with rocks; a specimen
+        // is hand-sized (natural catalog heights run 0.05..1.1 m), so the
+        // scale range is the small-specimen band.
+        [AZGAAR_PROP_MINERAL] =
+            {"mineral", 0.12f, 0.45f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_MINERAL, 0},
     };
 
     // GPU LOD role for a species: 0 = near, 1 = far, 2 = no LOD (always visible),
@@ -928,6 +933,14 @@ namespace game {
          1, 4, "rock",
          {"Granite Boulder", "Red Sandstone", "Volcanic Scoria", "River Basalt"},
          {1420, 1431, 1442, 1453}},
+        // Mineral specimens: one variant per selected catalog mineral, covering
+        // the crystal (pages/facets), metal and massive layouts.  They share the
+        // rock LOD plan and geometry path; the variant rows carry the mineral
+        // material look (see propsMineralMaterial).
+        {{AZGAAR_PROP_MINERAL, AZGAAR_PROP_MINERAL, AZGAAR_PROP_MINERAL},
+         1, 4, "rock",
+         {"Clear Quartz Cluster", "Amethyst Cluster", "Pyrite Cubes", "Malachite"},
+         {1601, 1612, 1623, 1634}},
     };
 
     static const u32 kSpeciesGroupCount = sizeof(kSpeciesGroups) / sizeof(kSpeciesGroups[0]);
@@ -1432,6 +1445,40 @@ namespace game {
         return false;
     }
 
+    // Mineral material look for one generated variant (catalog minerals only).
+    // Fills the PROPS_VARIANT_FLAG_MINERAL* bits and the clarity / metalness /
+    // roughness scalars (upstream mineralUniforms() rules); leaves everything
+    // zero for non-mineral recipes.
+    static void propsMineralMaterial(u32 species,
+                                     u32 variant,
+                                     u32* outFlags,
+                                     float* outClarity,
+                                     float* outMetal,
+                                     float* outRough) {
+        *outFlags   = 0;
+        *outClarity = 0.0f;
+        *outMetal   = 0.0f;
+        *outRough   = 0.0f;
+        u32 groupIndex = 0, lod = 0;
+        if (!propSpeciesLod(species, &groupIndex, &lod)) return;
+        const PropSpeciesGroup& group = kSpeciesGroups[groupIndex];
+        if (group.nameCount == 0) return;
+        const engine::proctree::MineralLook* look =
+            engine::proctree::mineralFind(group.names[variant % group.nameCount]);
+        if (!look) return;
+        const bool whole =
+            strcmp(look->layout, "solid") == 0 || strcmp(look->layout, "botryoid") == 0;
+        const bool rounded = strcmp(look->layout, "balls") == 0 ||
+                             strcmp(look->layout, "nodule") == 0 ||
+                             strcmp(look->form, "puff") == 0;
+        *outFlags = PROPS_VARIANT_FLAG_MINERAL;
+        if (!whole) *outFlags |= PROPS_VARIANT_FLAG_MINERAL_PAGES;
+        if (!(whole || rounded)) *outFlags |= PROPS_VARIANT_FLAG_MINERAL_FACETS;
+        *outClarity = static_cast<float>(look->clarity);
+        *outMetal   = static_cast<float>(look->metal);
+        *outRough   = static_cast<float>(look->rough);
+    }
+
     // Vertex/index budget for one (species, variant) builder.  The generator
     // reports its exact output size, so a generated species never overflows its
     // builder (which would silently drop geometry).
@@ -1654,6 +1701,17 @@ namespace game {
                 vr->playerPush = kSpecies[s].playerPush;
                 vr->flags      = kSpecies[s].flags;
                 vr->lodRole    = propsLodRole(s);
+                vr->mineralClarity = 0.0f;
+                vr->mineralMetal   = 0.0f;
+                vr->mineralRough   = 0.0f;
+                u32 mineralFlags = 0;
+                propsMineralMaterial(s,
+                                     v,
+                                     &mineralFlags,
+                                     &vr->mineralClarity,
+                                     &vr->mineralMetal,
+                                     &vr->mineralRough);
+                vr->flags |= mineralFlags;
                 propsStoreVariantSphere(row, bmin, bmax);
                 row++;
             }
@@ -2018,6 +2076,7 @@ namespace game {
         [AZGAAR_PROP_RUIN_ARCH]      = 0.0f,
         [AZGAAR_PROP_MINE_FRAME]     = 0.0f,
         [AZGAAR_PROP_BRIDGE]         = 0.0f,
+        [AZGAAR_PROP_MINERAL]        = 0.0f,
     };
 
     // Forest understory shrub density (instances/m^2 at full tree cover and
@@ -2056,6 +2115,23 @@ namespace game {
         return density;
     }
 
+    // Fraction of rock placements that become mineral specimens (the catalog's
+    // mineral assets, rendered with the mineral material branch).  Default 0
+    // keeps the existing rock scatter untouched: scattering the catalog's
+    // minerals is a game decision, so it is opt-in via ENGINE_AZGAAR_MINERALS
+    // (fraction 0..1; 1 = minerals only).  Read once at boot like the other
+    // ENGINE_* knobs.
+    static float propsMineralChance(void) {
+        static const float chance = [] {
+            const float base = 0.0f;
+            const char* env  = getenv("ENGINE_AZGAAR_MINERALS");
+            if (!env || !*env) return base;
+            const float v = static_cast<float>(atof(env));
+            return v >= 0.0f ? v : 0.0f;
+        }();
+        return chance;
+    }
+
     // Per-species minimum separation (m) for the overlap gate.  Trees get the
     // largest value (placeholder canopy radius reaches ~3.4 m at max scale) so
     // trees on the ~4 m candidate lattice stop interpenetrating; grass/reed/
@@ -2077,7 +2153,7 @@ namespace game {
         [AZGAAR_PROP_VOLCANO] = 0.0f,        [AZGAAR_PROP_LIGHTHOUSE] = 0.0f,
         [AZGAAR_PROP_LIGHTHOUSE_CAP] = 0.0f, [AZGAAR_PROP_RUIN_COLUMN] = 0.0f,
         [AZGAAR_PROP_RUIN_ARCH] = 0.0f,      [AZGAAR_PROP_MINE_FRAME] = 0.0f,
-        [AZGAAR_PROP_BRIDGE] = 0.0f,
+        [AZGAAR_PROP_BRIDGE] = 0.0f,         [AZGAAR_PROP_MINERAL] = 1.0f,
     };
 
     // Effective canopy radius as a fraction of the instance's height (scale),
@@ -2104,7 +2180,7 @@ namespace game {
         [AZGAAR_PROP_VOLCANO] = 0.0f,        [AZGAAR_PROP_LIGHTHOUSE] = 0.0f,
         [AZGAAR_PROP_LIGHTHOUSE_CAP] = 0.0f, [AZGAAR_PROP_RUIN_COLUMN] = 0.0f,
         [AZGAAR_PROP_RUIN_ARCH] = 0.0f,      [AZGAAR_PROP_MINE_FRAME] = 0.0f,
-        [AZGAAR_PROP_BRIDGE] = 0.0f,
+        [AZGAAR_PROP_BRIDGE] = 0.0f,         [AZGAAR_PROP_MINERAL] = 0.0f,
     };
 
     // Solid-radius factor (fraction of instance height/scale) at undergrowth
@@ -2128,7 +2204,7 @@ namespace game {
         [AZGAAR_PROP_VOLCANO] = 0.0f,        [AZGAAR_PROP_LIGHTHOUSE] = 0.0f,
         [AZGAAR_PROP_LIGHTHOUSE_CAP] = 0.0f, [AZGAAR_PROP_RUIN_COLUMN] = 0.0f,
         [AZGAAR_PROP_RUIN_ARCH] = 0.0f,      [AZGAAR_PROP_MINE_FRAME] = 0.0f,
-        [AZGAAR_PROP_BRIDGE] = 0.0f,
+        [AZGAAR_PROP_BRIDGE] = 0.0f,         [AZGAAR_PROP_MINERAL] = 0.25f,
     };
 
 #define AZGAAR_PROPS_TILE_CAP 2000000u  // hard per-tile instance cap (plan B)
@@ -2415,6 +2491,7 @@ namespace game {
         [AZGAAR_PROP_RUIN_ARCH]      = 2000.0f,
         [AZGAAR_PROP_MINE_FRAME]     = 2000.0f,
         [AZGAAR_PROP_BRIDGE]         = 2000.0f,
+        [AZGAAR_PROP_MINERAL]        = 400.0f,
     };
 
 #define PROPS_CULL_MARGIN 40.0f  // conservative margin on frustum + caps
@@ -3653,6 +3730,42 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
                     !roadNear(&g_roadHash, wx, wz, 12.0f)) {
                     float rockD = 0.001f * (tsz * tsz);
                     if (propsRand(tileSeed, tx, tz, 0xF1) < rockD) {
+                        // Mineral specimens: a rare fraction of the geology
+                        // placements are crystals / ores from the catalog
+                        // minerals, drawn with the mineral material branch.
+                        if (g_variantCount[AZGAAR_PROP_MINERAL] > 0 &&
+                            propsRand(tileSeed, tx, tz, 0xF4) < propsMineralChance()) {
+                            const PropSpeciesDef* sdef = &kSpecies[AZGAAR_PROP_MINERAL];
+                            float mScale =
+                                sdef->baseMin + (sdef->baseMax - sdef->baseMin) *
+                                                    propsRand(tileSeed, tx, tz, 0xF5);
+                            if (placedTooClose(&ph, wx, wz, AZGAAR_PROP_MINERAL, mScale))
+                                continue;  // overlap gate
+                            engine::PropInstance inst = {};
+                            inst.pos[0]               = wx;
+                            inst.pos[1]               = hGround;
+                            inst.pos[2]               = wz;
+                            inst.yaw = propsRand(tileSeed, tx, tz, 0xF6) * 2.0f *
+                                       static_cast<float>(M_PI);
+                            inst.scale    = mScale;
+                            inst.color[0] = 1.0f;
+                            inst.color[1] = 1.0f;
+                            inst.color[2] = 1.0f;
+                            inst.phase    = 0.0f;
+                            inst.species  = AZGAAR_PROP_MINERAL;
+                            u32 mvc = g_variantCount[AZGAAR_PROP_MINERAL];
+                            inst.variant =
+                                (mvc > 1)
+                                    ? static_cast<u32>(propsRand(tileSeed, tx, tz, 0xF7) *
+                                                       static_cast<float>(mvc))
+                                    : 0;
+                            if (tempCount < AZGAAR_PROPS_TILE_CAP) {
+                                temp[tempCount++] = inst;
+                                perSpecies[AZGAAR_PROP_MINERAL]++;
+                                placedHashInsert(&ph, wx, wz, AZGAAR_PROP_MINERAL, mScale);
+                            }
+                            continue;
+                        }
                         float rockScale = 0.5f + 2.5f * propsRand(tileSeed, tx, tz, 0xF3);
                         if (placedTooClose(&ph, wx, wz, AZGAAR_PROP_ROCK, rockScale))
                             continue;  // overlap gate
@@ -3675,6 +3788,33 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
                         }
                     }
                 }
+            }
+        }
+
+        // Debug preview: ENGINE_AZGAAR_MINERAL_PREVIEW=x,y,z[,variant] places
+        // one mineral specimen at that world point in whichever tile contains
+        // it, so the mineral material branch can be checked in a close-up shot.
+        if (const char* preview = getenv("ENGINE_AZGAAR_MINERAL_PREVIEW");
+            preview && *preview && g_variantCount[AZGAAR_PROP_MINERAL] > 0) {
+            float px = 0.0f, py = 0.0f, pz = 0.0f;
+            u32 variant = 0;
+            const int fields = sscanf(preview, "%f,%f,%f,%u", &px, &py, &pz, &variant);
+            if (fields >= 3 && px >= originX && px < originX + tileSize &&
+                pz >= originZ && pz < originZ + tileSize &&
+                tempCount < AZGAAR_PROPS_TILE_CAP) {
+                engine::PropInstance inst = {};
+                inst.pos[0]               = px;
+                inst.pos[1]               = py;
+                inst.pos[2]               = pz;
+                inst.scale                = 0.40f;
+                inst.color[0]             = 1.0f;
+                inst.color[1]             = 1.0f;
+                inst.color[2]             = 1.0f;
+                inst.species              = AZGAAR_PROP_MINERAL;
+                const u32 mvc             = g_variantCount[AZGAAR_PROP_MINERAL];
+                inst.variant              = variant < mvc ? variant : 0u;
+                temp[tempCount++]         = inst;
+                perSpecies[AZGAAR_PROP_MINERAL]++;
             }
         }
 

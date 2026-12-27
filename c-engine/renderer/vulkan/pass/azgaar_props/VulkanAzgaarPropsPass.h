@@ -73,9 +73,16 @@ static_assert(sizeof(PropInstance) == 44, "PropInstance must be 44 bytes");
 // `indexOffset`/`indexCount` select this variant's sub-range of the merged mesh
 // index buffer.  `boundsMin/Max` are the local-space AABB used to normalise the
 // sway weight (trunk ~ 0, canopy == 1).  `swayFactor` is how much this species
-// sways (0 = rock/building).  `flags` bit 0 = alpha-test (flowers).  The table
+// sways (0 = rock/building).  The table
 // is flat: one row per (species, variant) pair.  A species with N authored
 // objects contributes N rows; single-variant species contribute one row.
+
+// PropVariantRange.flags bits.
+#define PROPS_VARIANT_FLAG_ALPHA_TEST     (1u << 0)  // alpha-masked cards (flowers)
+#define PROPS_VARIANT_FLAG_MINERAL        (1u << 1)  // mineral / crystal material
+#define PROPS_VARIANT_FLAG_MINERAL_PAGES  (1u << 2)  // crystal pages atlas (non-whole layouts)
+#define PROPS_VARIANT_FLAG_MINERAL_FACETS (1u << 3)  // true crystal facets (not rounded / sawn)
+
 typedef struct PropVariantRange {
     u32   species;
     u32   variant;
@@ -84,12 +91,18 @@ typedef struct PropVariantRange {
     float boundsMin[3];
     float boundsMax[3];
     float swayFactor;
-    u32   flags;   // bit 0 = alpha-test (flowers)
+    u32   flags;   // PROPS_VARIANT_FLAG_* bits
     u32   lodRole; // 0 near, 1 far, 2 always, 3 far2, 4 far-only
     // 0..1 reaction to the player brushing past (0 = trees / rigid props).
     // Independent of swayFactor: trees sway in the wind but are not pushed by
     // a person running against them.
     float playerPush;
+    // Mineral / crystal material look (upstream rocks/minerals/shader.js).
+    // Only read when flags has PROPS_VARIANT_FLAG_MINERAL; all zero for the
+    // matte vegetation / rock / building variants.
+    float mineralClarity;  // 0..1 crystal clarity (gem / translucency)
+    float mineralMetal;    // 0..1 metalness factor
+    float mineralRough;    // 0..1 roughness factor
 } PropVariantRange;
 
 // Within a tile's instance array, instances are grouped by (species, variant).

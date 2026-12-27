@@ -34,6 +34,20 @@ layout(location = 3) out vec4 outAlbedo;   // base albedo (R16G16B16A16)
 #include "../../includes/shadow.shader"
 #include "../../includes/forwardplus.shader"
 
+// Must match PropPushConstants in VulkanAzgaarPropsPass.cpp (std430).
+layout(push_constant) uniform PropPush {
+    vec4  boundsMin;      // xyz = local AABB min (metres)
+    vec4  boundsMax;      // xyz = local AABB max (metres)
+    float swayFactor;     // 0..1, how much this species sways
+    float lodRole;        // 0 near, 1 far, 2 always, 3 far2, 4 far-only
+    float playerPush;     // 0..1, reaction to the player brushing past
+    float mineralClarity; // crystal clarity (mineral material)
+    float mineralMetal;   // metalness factor
+    float mineralRough;   // roughness factor
+    uint  flags;          // PROPS_VARIANT_FLAG_* bits
+    uint  pad;            // std430 block alignment
+} pc;
+
 // ---------------------------------------------------------------------------
 // IBL sampling (envRotation rotates sample directions so the IBL stays in
 // sync with the rotated extracted sun). Diffuse-only — props are matte.
@@ -54,6 +68,27 @@ vec3 sampleIrradiance(vec3 dir) {
                        normalize(dir))
                    .rgb,
                vec3(32.0));
+}
+
+// ── Mineral / crystal surround ──────────────────────────────────────────
+// Upstream rocks/minerals/shader.js derives a soft studio surround from the
+// scene's hemisphere light when there is no environment map.  Here the IBL
+// environment map is sampled when it is available; otherwise the same window /
+// top / horizon pattern is built from the sun colour (sky) and a darker floor
+// (ground).  `blur` rises with roughness (0.12..0.8 in upstream).
+vec3 mineralSky(vec3 dir, float blur, vec3 sky, vec3 ground) {
+    if (sceneBuffer.ibl.enabled != 0u && sceneBuffer.ibl.environmentMapIndex != 0u) {
+        float lod = blur * sceneBuffer.ibl.environmentMapMaxLod;
+        return sampleEnvironment(dir, lod);
+    }
+    float turn  = atan(dir.z, dir.x);
+    float soft  = 0.06 + 0.5 * blur;
+    vec3  c     = mix(ground * 0.3, sky * 0.46, smoothstep(-0.35 - soft, 0.45 + soft, dir.y));
+    c *= 1.0 - 0.62 * (1.0 - blur) * (1.0 - smoothstep(0.0, 0.1 + soft, abs(dir.y - 0.04)));
+    float window = smoothstep(0.1 - soft, 0.1 + soft, sin(turn * 3.0 + 0.7)) *
+                   smoothstep(0.12 - soft, 0.2 + soft, dir.y) * smoothstep(0.98, 0.72, dir.y);
+    float top = smoothstep(0.8 - soft, 0.9 + soft, dir.y);
+    return c + sky * (0.95 * window + 0.8 * top) * mix(1.0, 0.5, blur);
 }
 
 vec3 evaluateSHIrradiance(vec3 N) {
@@ -240,10 +275,79 @@ void main() {
     vec3 shadowDarkFactor = mix(vec3(1.0), vec3(1.0 - SHADOW_DARKNESS), vec3(1.0 - shadowFull.rgb));
     shadowDarkFactor      = mix(shadowDarkFactor, vec3(1.0), smoothstep(0.3, 0.0, NdotL));
 
+    // ── Mineral / crystal material (upstream rocks/minerals/shader.js) ───
+    // Matte vegetation by default.  Mineral variants (the per-variant
+    // PROPS_VARIANT_FLAG_MINERAL bit) take the crystal look: Fresnel
+    // reflections and metal F0 against the environment, plus the gem body term
+    // that lets light bounce through clear faces.  The look's clarity /
+    // metalness / roughness uniforms drive the terms.
+    const bool isMineral = (pc.flags & 2u) != 0u;
+    float mineralGem          = 0.0;
+    float mineralRoughness    = 0.9;
+    float mineralMetallic     = 0.0;
+    vec3  mineralBody         = vec3(0.0);
+    vec3  mineralDirectSpec   = vec3(0.0);
+    vec3  mineralIndirectSpec = vec3(0.0);
+    if (isMineral) {
+        const bool  pages  = (pc.flags & 4u) != 0u;
+        const bool  facets = (pc.flags & 8u) != 0u;
+        mineralRoughness   = clamp(pc.mineralRough, 0.04, 1.0);
+        mineralMetallic    = clamp(pc.mineralMetal, 0.0, 1.0);
+        const float facing = clamp(dot(N, V), 0.0, 1.0);
+        // Pages: only the crystal-face atlas half (rows 0..0.5) carries gem
+        // light; massive/solid layouts glow evenly.
+        const float pageMask = pages ? step(inUV.y, 0.5) : 1.0;
+        mineralGem = clamp(pc.mineralClarity, 0.0, 1.0) * pageMask * (1.0 - mineralMetallic);
+        const vec3 mF0 = mix(vec3(0.045), albedo, mineralMetallic);
+        const vec3 mF  = mF0 + (1.0 - mF0) * pow(1.0 - facing, 5.0) * (1.0 - mineralRoughness);
+        const vec3 studioSky    = sceneBuffer.directionalLight.color.rgb;
+        const vec3 studioGround = studioSky * 0.5;
+        const vec3 envReflect =
+            mineralSky(reflect(-V, N), mineralRoughness, studioSky, studioGround);
+        mineralIndirectSpec =
+            envReflect * mF * (1.0 / PI) * mix(2.1, 3.1, mineralMetallic);
+        // Light that enters a clear crystal bounces off its far faces.  Each
+        // facet looks into a different part of the surround (the palette cell
+        // comes from the atlas UV, exactly as upstream).
+        const vec3  inDir = refract(-V, N, 0.65);
+        const vec3  cell  = inDir * 2.6 + N * 1.7 + inUV.xyx * vec3(9.0, 7.0, 5.0);
+        const vec3  back  = facets ? normalize(floor(cell) + 0.5) : normalize(inDir + 0.4 * N);
+        const vec3  outDir = reflect(inDir, back);
+        const vec3  body   = albedo * (0.75 + 0.25 * albedo);
+        const float thin   = pow(1.0 - facing, 2.0);
+        const vec3  bodySky = mineralSky(outDir, mix(0.7, 0.12, facets ? 1.0 : 0.0),
+                                         studioSky, studioGround);
+        const vec3  thinSky = mineralSky(-V, 0.8, studioSky, studioGround);
+        mineralBody = mineralGem * (1.0 / PI) *
+                      (body * bodySky * 2.4 + albedo * thinSky * thin * 0.9);
+        // Sun highlight.  Upstream keeps the specular below a flat white sheet
+        // by scaling it with .55 / (.55 + peak).
+        const float NdotV = max(dot(N, V), 0.001);
+        const vec3  L     = sunDir;
+        const vec3  H     = normalize(V + L);
+        const float HdotV = max(dot(H, V), 0.0);
+        const float D     = DistributionGGX(N, H, mineralRoughness);
+        const float G     = GeometrySmith(N, V, L, mineralRoughness);
+        const vec3  Fsun  = fresnelSchlick(HdotV, mF0);
+        vec3 spec = (D * G * Fsun) / (4.0 * NdotV * NdotL + 0.0001);
+        spec *= sunColor * NdotL * shadow;
+        const float peak = max(spec.r, max(spec.g, spec.b));
+        mineralDirectSpec = spec * (0.55 / (0.55 + peak));
+    }
+
     // Energy-consistent with the PBR passes: the Lambert diffuse integrates
     // to 1/PI, so the direct sun term carries the same /PI that scene.frag
-    // and heightmap_terrain.frag apply.
-    vec3 color = ambientDiffuse * shadowDarkFactor + albedo * (sunColor / PI) * NdotL * shadow;
+    // and heightmap_terrain.frag apply.  Minerals attenuate their diffuse
+    // light and add the bounced gem body on top.
+    vec3 directDiffuse   = albedo * (sunColor / PI) * NdotL * shadow;
+    vec3 indirectDiffuse = ambientDiffuse * shadowDarkFactor;
+    if (isMineral) {
+        directDiffuse *= 1.0 - 0.6 * mineralGem;
+        indirectDiffuse *= 1.0 - 0.5 * mineralGem;
+        indirectDiffuse += mineralBody * shadowDarkFactor;
+    }
+    vec3 color = indirectDiffuse + directDiffuse +
+                 (mineralIndirectSpec + mineralDirectSpec) * shadowDarkFactor;
 
     // Forward+ point/spot lights: Lambert-only accumulation (vegetation is
     // matte, so the specular GGX term is skipped).  Same light-grid source
@@ -254,8 +358,11 @@ void main() {
     if (any(isnan(color)) || any(isinf(color))) color = vec3(0.0);
     outColor    = vec4(color, 1.0); // opaque: the LOD fade is a dithered discard, not blending
     outNormal   = OctEncode(N);
-    // Vegetation is matte: high roughness, no metal.  alphaMask = 1 because
-    // leaf/flower textures are alpha-masked (FSR reactive mask uses this).
-    outMaterial = vec4(0.9, 0.0, 1.0, 0.0);  // .a = ground flag: props (grass/trees) are not ground, so GROUND_ONLY decals don't paint onto canopies
+    // Vegetation is matte: high roughness, no metal.  Minerals carry their
+    // look's roughness/metalness so SSR and the composite see them.  alphaMask
+    // = 1 because leaf/flower textures are alpha-masked (FSR reactive mask).
+    outMaterial = vec4(isMineral ? mineralRoughness : 0.9,
+                       isMineral ? mineralMetallic : 0.0,
+                       1.0, 0.0);  // .a = ground flag: props (grass/trees) are not ground, so GROUND_ONLY decals don't paint onto canopies
     outAlbedo   = vec4(albedo, 0.0);
 }

@@ -573,6 +573,7 @@ namespace engine::proctree {
                     if (line.empty()) continue;
                     Profile p;
                     decodeProfile(line, cat.pool, p);
+                    if (p.hasFlower) detail::fillFlowerExtra(p.species, p.flower);
                     cat.profiles.push_back(p);
                 }
             }

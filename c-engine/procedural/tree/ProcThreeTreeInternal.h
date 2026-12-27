@@ -343,6 +343,17 @@ bool treeFruitSpec(const Recipe& p, FruitSpec& out);
 bool fruitPatch(const Recipe& p, const Profile& profile);
 /* Fill the flower fields the catalog profile dump omits from flowerExtra. */
 void fillFlowerExtra(const char* species, FlowerSpec& spec);
+/* tree-flower-geometry.js flowerSpan(): measure the blossom sketch in leaf units. */
+struct FlowerMeasure {
+    double unit = 1.0;
+    double high = 0.0;
+    double width = 0.0;
+};
+FlowerMeasure measureFlower(const Recipe& p, const Profile& profile);
+/* Debug helper: one tile of the full flower sketch. */
+void debugFlowerSketch(const Recipe& p, const Profile& profile, int tile,
+                       std::vector<double>& pos, std::vector<uint32_t>& idx,
+                       std::vector<double>& tint);
 /* tree-fruit.js growFruit(): append the fruit solids to the foliage batch. */
 void growFruit(Batch& batch,
                const Recipe& p,
@@ -489,7 +500,9 @@ struct BarkField {
     explicit operator bool() const { return static_cast<bool>(sample); }
 };
 
-BarkField makeBarkField(const Recipe& p, NoiseSource& noise);
+BarkField makeBarkField(const Recipe& p, NoiseSource& noise, uint32_t seed);
+/* bark.js barkSettings()/relatedBark(): species bark remaps. */
+Recipe barkSettings(const Recipe& input);
 
 /* bark.js paintBark(): paints the wood albedo/height/ORM buffers. */
 void paintBark(const Recipe& p,
@@ -605,12 +618,20 @@ struct PlantRecord {
 };
 
 const PlantRecord* plantRecordFind(const char* table, const char* name);
+extern const char* const kProfileTableChunks[];
+extern const unsigned kProfileTableChunkCount;
 extern const char* const kPlantTableChunks[];
 extern const unsigned kPlantTableChunkCount;
 extern const char* const kShrubTableChunks[];
 extern const unsigned kShrubTableChunkCount;
 extern const char* const kFruitTableChunks[];
 extern const unsigned kFruitTableChunkCount;
+extern const char* const kFlowerTableChunks[];
+extern const unsigned kFlowerTableChunkCount;
+extern const char* const kBranchletTableChunks[];
+extern const unsigned kBranchletTableChunkCount;
+extern const char* const kFrondTableChunks[];
+extern const unsigned kFrondTableChunkCount;
 extern const char* const kCrownTableChunks[];
 extern const unsigned kCrownTableChunkCount;
 extern const char* const kCountryTableChunks[];

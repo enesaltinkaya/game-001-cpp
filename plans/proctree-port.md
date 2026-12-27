@@ -372,12 +372,15 @@ all 100 species, and one mineral renders in-game.
 - Harnesses: `/tmp2/mineral-ref.mjs` (reference dump), `/tmp2/mineral_test.cpp`
   (per-species compare), `/tmp2/mineral_all.cpp` (all 100 smoke test),
   `/tmp2/gen-mineral-cpp.mjs` (recipe generator).
-- Still open for the game: mineral rendering (the props shader is matte; upstream
-  has a dedicated `mineralShader` for translucency/metal).
+- Mineral rendering closed in `plans/proctree-catalog.md` Phase F: the
+  `azgaar_props` shader gained a mineral material branch (clarity / facets gem
+  body, metal F0, Fresnel reflections, roughness / metalness G-buffer output)
+  and a 4-mineral prop group; scattering catalog minerals is opt-in.
 
 Open questions for the game side:
 
 1. Reuse the props shader (matte) first, or add a mineral material path?
+   **Resolved:** the shader-branch material path (see catalog Phase F).
 
 ### Phase 6 — the rest of the catalog (moved)
 

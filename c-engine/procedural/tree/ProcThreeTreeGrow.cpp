@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -360,6 +361,14 @@ namespace engine::proctree::detail {
             const double crown = jsMax(0.0, (t - split) / (1.0 - split));
             return (0.99 - 0.26 * t) * (1.0 - 0.965 * std::pow(crown, 0.87));
         }
+        inline double gumTipRadius(const Recipe& p, double radius, double t, int level,
+                                   double endRatio) {
+            const double collar = level < 3 ? 1.0 + 0.28 * std::exp(-t * 15.0) : 1.0;
+            const double floor = jsMax(0.01, jsMin(0.5, p.tipRadius != 0.0 ? p.tipRadius : 0.027));
+            const double taper = floor + (1.0 - floor) *
+                std::pow(1.0 - t, level == 1 ? 1.12 : level == 2 ? 1.28 : 1.45);
+            return radius * (endRatio + (1.0 - endRatio) * collar * taper);
+        }
 
         constexpr int kVoxels = 48;
         constexpr int kLayer = kVoxels * kVoxels;
@@ -539,6 +548,10 @@ namespace engine::proctree::detail {
         bool waxPalm = false;
         bool feather = false;
         bool featherBole = false;
+        bool featherShaft = false;
+        double shaftFrom = 0.0, shaftSwell = 1.0, shaftTop = 1.0;
+        double shaftColour[3] = {1.0, 1.0, 1.0};
+        const PlantRecord* frondRec = nullptr;
         bool quiver = false;
         bool joshua = false;
         bool puzzle = false;
@@ -659,6 +672,15 @@ namespace engine::proctree::detail {
         std::vector<FruitTip> fruitTips;
         std::vector<FruitLimb> fruitLimbs;
         FruitClusters fruitClusters;
+        struct CrownShoot {
+            Path line;
+            double count = 0.0;
+            double from = 0.0;
+            double to = 1.0;
+            math::Vec3 cluster;
+        };
+        std::vector<CrownShoot> crownShoots;
+        bool crownShootsDone = false;
         bool cropTips = false;
         bool petals = false;
         bool cymes = false;
@@ -760,6 +782,8 @@ namespace engine::proctree::detail {
         double profileGumWaxValue = 0.0;
         bool profileBrush = false;
         bool profileSprig = false;
+        double profileSprigSpan = 0.0;
+        bool profileSprigSpanPresent = false;
         double profileTwigs = 0.0;
         bool profileTwigsPresent = false;
         bool profileBlunt = false;
@@ -841,8 +865,10 @@ namespace engine::proctree::detail {
         bool hasShell = false;
         double offset = 0.0;
         bool drawn = false;
+        double drawnTrunkTaper = 1.0;
         bool hasBough = false;
         double formArms = 0.0, formHeight = 0.0, formReach = 0.0, formDrop = 0.0;
+        double formAdultLength = 0.0;
         bool formBasal = false;
         double bladeStride = 0.0;
         double canopyLeafScale = 0.0;
@@ -858,17 +884,36 @@ namespace engine::proctree::detail {
         struct BoughResult {
             math::Vec3 base;
             double direction = 0.0, reach = 0.0, rise = 0.0, edge = 0.0, radius = 0.0;
+            bool gum = false, last = false;
         };
+        struct GumLeader {
+            Path path;
+            double angle = 0.0, weight = 0.0, radius = 0.0, endRatio = 0.0;
+        };
+        struct GumSlot {
+            int leader = 0, order = 0;
+        };
+        std::vector<GumLeader> gumLeaders;
+        std::vector<GumSlot> gumSlots;
+        std::vector<int> gumCounts;
+        JsRandom gumRand;
+        double gumPhase = 0.0, gumGap = 0.0;
         std::vector<Path> scaffoldLeaders;
         std::vector<double> scaffoldAngles;
         std::vector<double> scaffoldRadii;
         double scaffoldSpan = 0.0, scaffoldSplit = 0.0;
         BoughResult boughAt(int i, double azimuth);
+        BoughResult gumBoughAt(int i);
 
         void buildScaffold();
+        void buildGumScaffold();
         void shrubStem(int i, double a);
         void cane(int i, double a);
         void featherFrond(const math::Vec3& origin, double azimuth, double u);
+        double fernBoleValue(double t) const;
+        double shaftRadiusValue(double t) const;
+        void growTreeFern(int index, double a,
+                          const std::vector<Path>& leaders);
         void fanBlade(const math::Vec3& base,
                       math::Vec3 dir,
                       math::Vec3 side,
@@ -879,6 +924,11 @@ namespace engine::proctree::detail {
         void scales(const Path& line, double tint);
         void araucaria(int i, double offset);
         void peelBark();
+        void bendBlade(const math::Vec3& dir, const math::Vec3& side, double size,
+                       double turn, double fold);
+        void drawFerox();
+        void drawKanuka(const std::vector<Path>& leaders);
+        void drawNeinei();
 
         ShrubOrgans shrubOrgans() const;
         void bloomCard(const math::Vec3& base,
@@ -915,6 +965,7 @@ namespace engine::proctree::detail {
                             const math::Vec3& cluster,
                             const std::function<double(double)>* radiusAt,
                             double share = 1.0);
+        void openShoots();
         double domeStrength() const;
         double branchReach(double u) const;
         void makeShell(const Path& trunkPath);
@@ -947,6 +998,8 @@ namespace engine::proctree::detail {
                    double start = 0.0,
                    bool lateralBud = false,
                    double extent = 1.0);
+        void flowers(const Path& line, const math::Vec3& cluster, double tint);
+        void plume(const math::Vec3& tip, const math::Vec3& cluster, double tint);
         void attachBlade(const math::Vec3& base);
         OriginLink lastLink() const;
         void setupFoliage();
@@ -978,7 +1031,7 @@ namespace engine::proctree::detail {
         double crownForkStart = 0.0;
         bool crownHasForkStart = false;
         int crownStems = 0;
-        bool crownRopes = false;
+        double crownRopes = 0.0;
         const char* crownDraw = nullptr;
         bool crownHasBladeRows = false;
         double crownBladeRows[2] = {0.0, 0.0};
@@ -1014,6 +1067,7 @@ namespace engine::proctree::detail {
             if (p.asset != Asset::None) return false;
             if (profile.plantKind != PlantKind::None) return false;
             if (profile.shrubs.present) return false;
+            if (p.shape == Shape::Frond || p.shape == Shape::Pleated) return false;
             static const char* const specialised[] = {
                 "Traveller\u2019s Tree", "Cabbage Tree", "Mountain Cabbage Tree",
                 "Joshua Tree", "Dragon's Blood Tree", "Quiver Tree",
@@ -1383,266 +1437,6 @@ namespace engine::proctree::detail {
     }
 
     namespace {
-        struct FlowerSpanResult {
-            double unit = 0.0;
-            double high = 0.0;
-            double width = 0.0;
-        };
-
-        const std::vector<std::pair<double, double>>& latheRows(const char* name) {
-            static const std::vector<std::pair<double, double>> ball = {
-                {-1.0, 0.0}, {-0.6, 0.8}, {0.35, 0.94}, {1.0, 0.0}};
-            static const std::vector<std::pair<double, double>> sphere = {
-                {-1.0, 0.0}, {-0.78, 0.62}, {-0.25, 0.97}, {0.35, 0.94},
-                {0.82, 0.57}, {1.0, 0.0}};
-            static const std::vector<std::pair<double, double>> nut = {
-                {-1.0, 0.0}, {-0.72, 0.72}, {0.0, 1.0}, {0.6, 0.72}, {1.0, 0.0}};
-            static const std::vector<std::pair<double, double>> bead = {
-                {-1.0, 0.0}, {0.05, 1.0}, {1.0, 0.0}};
-            if (strIs(name, "sphere")) return sphere;
-            if (strIs(name, "nut")) return nut;
-            if (strIs(name, "bead")) return bead;
-            return ball;
-        }
-
-        /* tree-flower-geometry.js flowerSpan(): measure a blossom sketch in
-           the unit frame (local(p) -> dir (0,0,1), len 1). */
-        FlowerSpanResult flowerSpan(const FlowerSpec& spec) {
-            const double turn = math::kPi * (3.0 - std::sqrt(5.0));
-            double high = 0.01, wide = 0.01;
-            auto vertex = [&](const math::Vec3& at) {
-                high = math::jsMax(high, at.z);
-                wide = math::jsMax(wide, std::hypot(at.x, at.y));
-            };
-            auto across = [](const math::Vec3& axis) {
-                const math::Vec3 ref = std::fabs(axis.z) < 0.9 ? math::Vec3(0.0, 0.0, 1.0)
-                                                               : math::Vec3(1.0, 0.0, 0.0);
-                math::Vec3 a = math::Vec3().crossVectors(axis, ref).normalize();
-                math::Vec3 b = math::Vec3().crossVectors(axis, a);
-                return [a, b](double angle) {
-                    math::Vec3 v;
-                    v.addScaledVector(a, std::cos(angle)).addScaledVector(b, std::sin(angle));
-                    return v;
-                };
-            };
-            auto lathe = [&](const math::Vec3& at, const math::Vec3& axis,
-                             const std::vector<std::pair<double, double>>& rows,
-                             int sides, double radius, double half, double ribs,
-                             double rib, double spin) {
-                auto ray = across(axis);
-                for (const auto& row : rows) {
-                    const double z = row.first;
-                    const double rr = row.second;
-                    const bool point = rr == 0.0;
-                    const int maxI = point ? 0 : sides;
-                    for (int i = 0; i <= maxI; i++) {
-                        const double a =
-                            spin + (2.0 * math::kPi * static_cast<double>(i)) /
-                                       static_cast<double>(sides);
-                        const double reach =
-                            rr * radius *
-                            (1.0 + rib * std::cos(ribs * (a - spin)) *
-                                       ((ribs != 0.0 && rr > 0.3) ? 1.0 : 0.0));
-                        math::Vec3 pt = at.clone()
-                                            .addScaledVector(axis, z * half)
-                                            .addScaledVector(ray(a), reach);
-                        vertex(pt);
-                    }
-                }
-            };
-            auto stem = [&](const math::Vec3& from, const math::Vec3& to, double r,
-                            int sides) {
-                math::Vec3 axis = to.clone().sub(from);
-                const double half = axis.length();
-                axis.normalize();
-                lathe(from, axis, {{0.0, 1.0}, {1.0, 0.72}}, sides + 1, r, half, 0.0,
-                      0.0, 0.0);
-            };
-            auto filament = [&](const math::Vec3& from, const math::Vec3& to, double r,
-                                double i) {
-                math::Vec3 axis = to.clone().sub(from).normalize();
-                auto ray = across(axis);
-                math::Vec3 side = ray(i * 1.7);
-                vertex(from);
-                vertex(to.clone().addScaledVector(side, r));
-                vertex(to.clone().addScaledVector(side, -r));
-            };
-            auto fruit = [&](const math::Vec3& at, const math::Vec3& axis, double r,
-                             double spin) {
-                const char* profile = spec.profile ? spec.profile : "ball";
-                const int sides = spec.hasSides ? static_cast<int>(spec.sides[1]) : 12;
-                const double radius = r * (spec.girth != 0.0 ? spec.girth : 1.0);
-                lathe(at, axis, latheRows(profile), sides, radius, r, 0.0, 0.0, spin);
-            };
-            auto puff = [&](const math::Vec3& at, const math::Vec3& axis, double r,
-                            double spin) {
-                auto ray = across(axis);
-                const int count = spec.hasHairs ? static_cast<int>(spec.hairs[1]) : 24;
-                for (int i = 0; i < count; i++) {
-                    const double z = 1.0 - ((2.0 * i + 1.0) / count) * 1.0;
-                    const double a = spin + i * turn;
-                    math::Vec3 way = ray(a)
-                                         .multiplyScalar(std::sqrt(math::jsMax(0.0, 1.0 - z * z)))
-                                         .addScaledVector(axis, z);
-                    const double core = spec.core != 0.0 ? spec.core : 0.1;
-                    const double hair = spec.hair != 0.0 ? spec.hair : 0.05;
-                    const math::Vec3 foot = at.clone().addScaledVector(way, r * core * 0.8);
-                    const math::Vec3 tip = at.clone().addScaledVector(
-                        way, r * (0.93 + 0.09 * std::sin(i * 13.0)));
-                    filament(foot, tip, r * hair * 0.62, i);
-                }
-                if (spec.core != 0.0)
-                    lathe(at, axis, latheRows("sphere"), 10, r * spec.core,
-                          r * spec.core, 0.0, 0.0, spin);
-            };
-            const char* head = spec.head ? spec.head : "one";
-            const int n = spec.hasN ? static_cast<int>(spec.n[1]) : 1;
-            const double r = spec.f != 0.0 ? spec.f : 0.4;
-            auto lamina = [&](const math::Vec3& at, const math::Vec3& axis,
-                              const math::Vec3& rayVec, double reach,
-                              double styleWide, double cupVal, double foldVal) {
-                static const std::pair<double, double> rows[5] = {
-                    {0.2, 0.44}, {0.45, 0.88}, {0.7, 1.0}, {0.9, 0.78}, {1.0, 0.36}};
-                math::Vec3 side;
-                side.crossVectors(axis, rayVec);
-                math::Vec3 pos = at.clone();
-                const int cols = 2;
-                double from = 0.0;
-                vertex(pos);
-                for (const auto& row : rows) {
-                    const double t = row.first, width = row.second;
-                    const double angle = cupVal + 0.0 * (t + from) * 0.5;
-                    pos.addScaledVector(rayVec, std::cos(angle) * (t - from) * reach);
-                    pos.addScaledVector(axis, std::sin(angle) * (t - from) * reach);
-                    const double half = width * styleWide * reach;
-                    for (int i = 0; i <= cols; i++) {
-                        const double x = (2.0 * i) / cols - 1.0;
-                        math::Vec3 edge = pos.clone();
-                        edge.addScaledVector(side, x * half);
-                        const double lift = std::fabs(x) * foldVal * half;
-                        edge.addScaledVector(axis, lift * std::cos(angle));
-                        edge.addScaledVector(rayVec, -lift * std::sin(angle));
-                        vertex(edge);
-                    }
-                    from = t;
-                }
-            };
-            auto openFlower = [&](const math::Vec3& at, const math::Vec3& axis,
-                                  double reach, double spin) {
-                const int petals = static_cast<int>(spec.petals);
-                auto ray = across(axis);
-                const int whorls = spec.hasWhorls ? static_cast<int>(spec.whorls) : 1;
-                for (int k = 0; k < whorls; k++) {
-                    const double s = 1.0 - 0.17 * k;
-                    for (int i = 0; i < petals; i++) {
-                        const double a = spin +
-                            ((static_cast<double>(i) + 0.5 * static_cast<double>(k)) *
-                             2.0 * math::kPi) /
-                                static_cast<double>(petals);
-                        const math::Vec3 dirVec = ray(a);
-                        lamina(at, axis, dirVec,
-                               reach * s * (1.0 + 0.05 * std::sin(i * 7.0 + spin)),
-                               spec.wide,
-                               spec.cup + 0.42 * k + 0.07 * std::sin(i * 5.0 + spin),
-                               spec.fold);
-                    }
-                }
-                if (spec.boss != nullptr) {
-                    math::Vec3 bAt = at.clone();
-                    bAt.addScaledVector(axis, reach * spec.bossAt);
-                    const double bSize = spec.bossSize;
-                    const double bHalf =
-                        spec.hasBossHeight ? spec.bossHeight : bSize;
-                    lathe(bAt, axis, {{-1.0, 0.0}, {-0.6, 0.8}, {0.35, 0.94}, {1.0, 0.0}},
-                          7, reach * bSize, reach * bHalf, 0.0, 0.0, 0.0);
-                }
-                if (spec.hasStamens) {
-                    const int count = static_cast<int>(spec.stamens[1]);
-                    auto ray2 = across(axis);
-                    for (int i = 0; i < count; i++) {
-                        const double t =
-                            std::sqrt((static_cast<double>(i) + 0.5) /
-                                      static_cast<double>(count));
-                        const double a = static_cast<double>(i) * turn;
-                        math::Vec3 to = at.clone();
-                        to.addScaledVector(axis,
-                                           reach * spec.stamen * (1.0 - 0.32 * t * t));
-                        to.addScaledVector(ray2(a), reach * spec.stamenSpread * t);
-                        filament(at, to, reach * spec.stamenWidth * 0.6, i);
-                    }
-                }
-            };
-            if (strIs(head, "flat")) {
-                const double hubZ = spec.stem != 0.0 ? spec.stem : 0.3;
-                const math::Vec3 hub{0.0, 0.0, hubZ};
-                const double reach = spec.r != 0.0 ? spec.r : 0.3;
-                stem(math::Vec3{0.0, 0.0, 0.0}, hub,
-                     spec.stemWidth != 0.0 ? spec.stemWidth : 0.014, 3);
-                const double rise = spec.hasRise ? spec.rise : 0.3;
-                for (int i = 0; i < n; i++) {
-                    const double t = (i + 0.5) / static_cast<double>(n);
-                    const double a = static_cast<double>(i) * turn;
-                    const double q = std::sqrt(t);
-                    const math::Vec3 at{reach * q * std::cos(a),
-                                        reach * q * std::sin(a),
-                                        hubZ + rise * (1.0 - 0.42 * q * q) +
-                                            0.02 * std::sin(i * 11.0)};
-                    math::Vec3 axis{0.5 * q * std::cos(a), 0.5 * q * std::sin(a), 1.0};
-                    axis.normalize();
-                    stem(hub, at, 0.007, 3);
-                    openFlower(at, axis, r * (0.94 + 0.1 * std::cos(i * 5.0)),
-                               static_cast<double>(i) * 1.9);
-                }
-                const double unit = 1.0 / math::jsMax(high, 2.0 * wide);
-                return FlowerSpanResult{unit, high * unit,
-                                        math::jsMin(0.5, math::jsMax(0.09, wide * unit))};
-            }
-            if (strIs(head, "ball")) {
-                math::Vec3 hub(0.0, 0.0, spec.stem != 0.0 ? spec.stem : 0.3);
-                const double reach = spec.r != 0.0 ? spec.r : 0.3;
-                stem(math::Vec3(0.0, 0.0, 0.0), hub,
-                     spec.stemWidth != 0.0 ? spec.stemWidth : 0.014, 3);
-                for (int i = 0; i < n; i++) {
-                    const double t = (i + 0.5) / n;
-                    const double a = i * turn;
-                    const double z =
-                        1.0 - 2.0 * t * (spec.cover != 0.0 ? spec.cover : 0.8);
-                    const double q = std::sqrt(math::jsMax(0.0, 1.0 - z * z));
-                    math::Vec3 axis(q * std::cos(a), q * std::sin(a), z);
-                    const math::Vec3 at = hub.clone().addScaledVector(
-                        axis, reach * (1.0 + 0.1 * std::sin(i * 17.0)));
-                    stem(hub, at, 0.007, 3);
-                    fruit(at, axis, r * (0.94 + 0.1 * std::cos(i * 5.0)), i * 1.9);
-                }
-            } else if (strIs(head, "spike")) {
-                const double z0 = spec.from != 0.0 ? spec.from : 0.2;
-                const double reach = spec.r != 0.0 ? spec.r : 0.1;
-                stem(math::Vec3(0.0, 0.0, 0.0), math::Vec3(0.0, 0.0, 0.96),
-                     spec.stemWidth != 0.0 ? spec.stemWidth : 0.014, 3);
-                for (int i = 0; i < n; i++) {
-                    const double t = (i + 0.5) / n;
-                    const double a = i * turn;
-                    const double z = math::mix(z0, 1.0, t);
-                    const double near =
-                        1.0 - (spec.taper != 0.0 ? spec.taper : 0.35) * t;
-                    const double q = reach * near;
-                    const double lean = 0.4;
-                    math::Vec3 at(q * std::cos(a), q * std::sin(a), z);
-                    math::Vec3 axis(std::cos(lean) * std::cos(a),
-                                    std::cos(lean) * std::sin(a), std::sin(lean));
-                    if (q > 0.03)
-                        stem(math::Vec3(0.0, 0.0, math::jsMax(0.0, z - q * 0.5)), at,
-                             0.007, 3);
-                    const double rr =
-                        r * (1.0 - (spec.shrink != 0.0 ? spec.shrink : 0.35) * t);
-                    puff(at, axis, rr, i * 1.9);
-                }
-            }
-            const double unit = 1.0 / math::jsMax(high, 2.0 * wide);
-            return FlowerSpanResult{unit, high * unit,
-                                    math::jsMin(0.5, math::jsMax(0.09, wide * unit))};
-        }
-
         [[maybe_unused]] bool fracture(Habit habit, double u, double angle, double rank) {
             switch (habit) {
                 case Habit::Dead: return rank < 0.51;
@@ -1722,6 +1516,10 @@ namespace engine::proctree::detail {
     }
 
     void TreeGrow::buildScaffold() {
+        if (gumCrown) {
+            buildGumScaffold();
+            return;
+        }
         scaffoldLeaders.clear();
         scaffoldAngles.clear();
         scaffoldRadii.clear();
@@ -1761,6 +1559,7 @@ namespace engine::proctree::detail {
     }
 
     TreeGrow::BoughResult TreeGrow::boughAt(int i, double azimuth) {
+        if (gumCrown) return gumBoughAt(i);
         const int n = static_cast<int>(scaffoldLeaders.size());
         const int slot = i % n;
         const Path& path = scaffoldLeaders[static_cast<size_t>(slot)];
@@ -1794,27 +1593,498 @@ namespace engine::proctree::detail {
                            radius * (1.26 - 0.74 * t)};
     }
 
+    void TreeGrow::buildGumScaffold() {
+        gumLeaders.clear();
+        gumSlots.clear();
+        gumCounts.clear();
+        gumRand = JsRandom(seed + 31543u);
+        auto r = [&]() { return 2.0 * gumRand() - 1.0; };
+        const double height = h;
+        const double span = p.spread * height;
+        scaffoldSplit = math::jsMin(0.85, p.start / formHeight);
+        gumPhase = gumRand() * 2.0 * math::kPi;
+        gumGap = (0.17 + 0.17 * gumRand()) * 2.0 * math::kPi;
+        gumLeaders.push_back(
+            {trunkPath, gumPhase, formBasal ? 0.36 : 0.9, 0.0, 0.0});
+        const int count = static_cast<int>(math::jsMin(
+            static_cast<double>(static_cast<int>(formArms) +
+                                static_cast<int>(std::floor(3.0 * gumRand())) - 1),
+            p.branches - 1.0));
+        for (int k = 0; k < count; k++) {
+            const double rank = static_cast<double>(k) / count;
+            const double angle =
+                gumPhase + gumGap / 2.0 +
+                (2.0 * math::kPi - gumGap) *
+                    (static_cast<double>(k) + 0.5 + 0.39 * r()) / count;
+            const double t = formBasal
+                                 ? 0.012 + 0.042 *
+                                               (static_cast<double>(k) +
+                                                0.24 * (r() + 1.0)) /
+                                               count
+                                 : scaffoldSplit + (1.0 - scaffoldSplit) *
+                                                       (0.56 * rank +
+                                                        0.1 * (r() + 1.0) *
+                                                            (k != 0 ? 1.0 : 0.28));
+            const math::Vec3 base = at(trunkPath, t);
+            const double strength = 0.59 + 0.57 * gumRand();
+            const double reach =
+                span * formReach * strength * (1.21 - 0.31 * rank);
+            math::Vec3 delta = radial(angle).multiplyScalar(reach);
+            const double target =
+                formHeight -
+                    formDrop * (1.18 - 0.58 * rank + 0.51 * r()) +
+                (formBasal
+                     ? 0.1 * strength - 0.38 * std::max(0.0, reach / span - 0.42)
+                     : 0.0);
+            delta.y = math::jsMax(height * 0.075, height * target - base.y);
+            delta.x += p.lean * delta.y;
+            const double radius = formBasal
+                                      ? 0.41 + 0.25 * strength
+                                      : math::jsMin(0.69 * strength,
+                                                    boleRadius(formHeight, p.start, t) * 0.73);
+            const double endRatio = 0.073;
+            Path path = limb(base, delta, p.radius * radius, 18, 16, 1,
+                             -0.076 * formBend, endRatio);
+            gumLeaders.push_back({path, angle, strength, radius, endRatio});
+        }
+        if (!formBasal && p.branches >= 4.0) {
+            const double t = scaffoldSplit + (1.0 - scaffoldSplit) *
+                                                  (0.44 + gumRand() * 0.24);
+            const math::Vec3 base = at(trunkPath, t);
+            const double angle = gumPhase + math::kPi + r() * 0.82;
+            math::Vec3 delta = radial(angle).multiplyScalar(
+                span * (0.092 + 0.088 * gumRand()));
+            delta.y = height * (0.85 + 0.05 * gumRand()) - base.y;
+            delta.x += p.lean * delta.y;
+            const double radius = math::jsMin(
+                0.47, boleRadius(formHeight, p.start, t) * 0.73);
+            const double endRatio = 0.044;
+            Path path = limb(base, delta, p.radius * radius, 13, 16, 1,
+                             -0.096 * formBend, endRatio);
+            gumLeaders[0].weight = 0.5;
+            gumLeaders.push_back(
+                {path, angle, 0.9 + 0.66 * gumRand(), radius, endRatio});
+        }
+        gumCounts.assign(gumLeaders.size(), 0);
+        gumSlots.reserve(static_cast<size_t>(p.branches));
+        for (int i = 0; i < static_cast<int>(p.branches); i++) {
+            int slot = 0;
+            for (size_t k = 1; k < gumLeaders.size(); k++) {
+                if ((gumCounts[k] + 0.52) / gumLeaders[k].weight <
+                    (gumCounts[slot] + 0.52) / gumLeaders[slot].weight)
+                    slot = static_cast<int>(k);
+            }
+            gumSlots.push_back({slot, gumCounts[slot]++});
+        }
+    }
+
+    TreeGrow::BoughResult TreeGrow::gumBoughAt(int i) {
+        const GumSlot slot = gumSlots[static_cast<size_t>(i)];
+        const GumLeader& leader = gumLeaders[static_cast<size_t>(slot.leader)];
+        const bool last = slot.order == gumCounts[slot.leader] - 1;
+        const double u = last
+                             ? 0.97
+                             : (slot.order + 0.5 + 0.26 * (2.0 * gumRand() - 1.0)) /
+                                   (gumCounts[slot.leader] - 0.3);
+        const double start = slot.leader != 0
+                                 ? (formFill ? 0.24 : 0.32)
+                                 : scaffoldSplit + 0.22 * (1.0 - scaffoldSplit);
+        const double t = start + (1.0 - start) * u;
+        const math::Vec3 base = at(leader.path, t);
+        const double sign = (slot.order + slot.leader) % 2 ? 1.0 : -1.0;
+        const double heading =
+            leader.angle +
+            sign * (last ? 0.3 : 0.86 + 0.51 * (1.0 - u)) +
+            (2.0 * gumRand() - 1.0) * 0.42 * sign;
+        const double direction = slot.leader == 0
+                                     ? heading
+                                     : math::jsMax(gumPhase + gumGap * 0.28,
+                                                   math::jsMin(gumPhase + 2.0 * math::kPi -
+                                                                   gumGap * 0.28,
+                                                               heading));
+        const double span = p.spread * h;
+        const double reach =
+            span * (slot.leader != 0 ? 0.43 : 0.29) * (last ? 0.58 : 1.0) *
+            (1.11 - 0.44 * u + 0.25 * (2.0 * gumRand() - 1.0)) *
+            (0.72 + 0.28 * leader.weight);
+        const double edge = math::jsMin(
+            1.0, std::hypot(base.x - p.lean * base.y, base.z) / span);
+        const double end = math::jsMin(1.0,
+            std::hypot(base.x - p.lean * base.y + 0.9 * reach * std::cos(direction),
+                       base.z + 0.9 * reach * std::sin(direction)) /
+                span);
+        const double available =
+            math::jsMax(h * 0.026,
+                        h * (0.95 - 0.36 * std::pow(end, 1.5)) - base.y);
+        const double rise = math::jsMin(
+            available,
+            reach * (0.36 + 0.68 * p.lift + 0.33 * (2.0 * gumRand() - 1.0)));
+        const double parent = slot.leader != 0
+                                  ? gumTipRadius(p, leader.radius, t, 1, leader.endRatio)
+                                  : boleRadius(formHeight, p.start, t);
+        const double collar = parent * (0.38 + 0.1 * leader.weight) / 1.28;
+        BoughResult out{base, direction, reach, rise, edge, collar};
+        out.gum = true;
+        out.last = last;
+        return out;
+    }
+
+    void TreeGrow::growTreeFern(int index, double a,
+                                const std::vector<Path>& leaders) {
+        // plants/countries/new-zealand/tree-ferns.js growTreeFern().
+        const math::Vec3 up{0.0, 1.0, 0.0};
+        const PlantRecord* rec = frondRec;
+        auto n = [&](const char* key, double fallback) {
+            return rec != nullptr ? rec->num(key, fallback) : fallback;
+        };
+        auto tstr = [&](const char* key) -> const char* {
+            return rec != nullptr ? rec->str(key) : nullptr;
+        };
+        const double size = n("size", 1.0);
+        const double reachForm = n("reach", 1.0);
+        const double frondLen = n("frond", 1.0);
+        const double stalkF = n("stalk", 0.01);
+        const double bare = n("bare", 0.0);
+        const double pairs = n("pairs", 0.0);
+        const double pinnaF = n("pinna", 0.0);
+        const double sweep0 = n("sweep0", 0.0), sweep1 = n("sweep1", 0.0);
+        const double hangF = n("hang", 0.0);
+        const double young0 = n("young0", 0.0), young1 = n("young1", 0.0);
+        const double old0 = n("old0", 0.0), old1 = n("old1", 0.0);
+        const double bendF = n("bend", 1.0);
+        const double erect =
+            (rec != nullptr && rec->has("erect")) ? n("erect", 1.15) : 1.15;
+        const double koruCount = n("koru0", 0.0);
+        const double koruRise = n("koru1", 0.0);
+        const double koruCoil = n("koru2", 0.0);
+        const double koruThick = n("koru3", 0.0);
+        const char* koruSkin = tstr("koru4");
+        const double stubs = n("stubs", 0.0);
+        const double stubLength = n("stubLength", 0.0);
+        const bool rough = n("rough", 0.0) != 0.0;
+        const double dead = n("dead", 0.0);
+        const double deadLength = n("deadLength", 0.0);
+        const double ribs = n("ribs", 0.0);
+        const double ribLength = n("ribLength", 0.0);
+        const bool narrow = n("narrow", 0.0) != 0.0;
+        const bool canesF = n("canes", 0.0) != 0.0;
+        const char* woodHex = tstr("wood");
+        const char* trunkColourHex = tstr("trunkColour");
+        const char* tint0 = tstr("tint0");
+        const char* tint1 = tstr("tint1");
+        const char* dryHex = tstr("dry");
+
+        auto over = [](const char* hex, const char* mapHex, double k, double out[3]) {
+            const math::Color ca = math::Color::fromHex(hex);
+            const math::Color cb = math::Color::fromHex(mapHex);
+            const double av[3] = {ca.r, ca.g, ca.b};
+            const double bv[3] = {cb.r, cb.g, cb.b};
+            for (int i = 0; i < 3; i++)
+                out[i] = math::jsMin(1.0, (k * av[i]) / math::jsMax(0.012, bv[i]));
+        };
+        double rib0[3], rib1[3];
+        over(tint0, woodHex, 1.0, rib0);
+        over(tint1, woodHex, 1.0, rib1);
+
+        const double s = h / size;
+        const double wide = p.spread / reachForm;
+        const Path& leader = leaders[static_cast<size_t>(index) % leaders.size()];
+        const double per = p.branches / static_cast<double>(leaders.size());
+        const double order = std::floor(
+            static_cast<double>(index) / static_cast<double>(leaders.size()));
+        const double rankU = math::clamp01((order + 0.5) / per);
+        const double L = s * wide;
+
+        if (index == 0) {
+            // The trunks are already drawn. Darken them from the pale bark map.
+            double dark[3];
+            over(trunkColourHex, woodHex, 1.0, dark);
+            for (uint32_t i = 0; i < wood.count * 3u; i++)
+                wood.tint[i] *= static_cast<float>(dark[i % 3u]);
+        }
+
+        auto tintRows = [&](uint32_t start, int rows, const double from[3],
+                            const double to[3]) {
+            const uint32_t cnt = wood.count - start;
+            const double widthD = static_cast<double>(cnt) /
+                                  static_cast<double>(rows + 1);
+            for (uint32_t i = 0; i < cnt; i++) {
+                const double t =
+                    std::floor(static_cast<double>(i) / widthD) /
+                    static_cast<double>(rows);
+                const size_t k = (static_cast<size_t>(start) + i) * 3u;
+                const double shade = 0.85 + 0.15 * t;
+                wood.tint[k] = static_cast<float>((from[0] + (to[0] - from[0]) * t) * shade);
+                wood.tint[k + 1u] =
+                    static_cast<float>((from[1] + (to[1] - from[1]) * t) * shade);
+                wood.tint[k + 2u] =
+                    static_cast<float>((from[2] + (to[2] - from[2]) * t) * shade);
+            }
+        };
+
+        auto arc = [](const math::Vec3& foot, double az, double length,
+                      auto&& slope, int steps, double sway) {
+            std::vector<math::Vec3> line;
+            line.push_back(foot);
+            const double x = std::cos(az), z = std::sin(az);
+            double run = 0.0, rise = 0.0;
+            for (int i = 1; i <= steps; i++) {
+                const double t = static_cast<double>(i) / steps;
+                const double q = slope((static_cast<double>(i) - 0.5) / steps);
+                run += (std::cos(q) * length) / steps;
+                rise += (std::sin(q) * length) / steps;
+                const double drift = sway * length * t * t;
+                line.push_back(math::Vec3(foot.x + x * run - z * drift,
+                                          foot.y + rise,
+                                          foot.z + z * run + x * drift));
+            }
+            return line;
+        };
+
+        auto rod = [&](const std::vector<math::Vec3>& line, double radius,
+                       int sides, double end, const double from[3],
+                       const double to[3], int level) -> Path {
+            const uint32_t start = wood.count;
+            Path guide;
+            guide.pts = line;
+            const math::Vec3 delta =
+                line.back().clone().sub(line.front());
+            Path path = limb(line.front(), delta, radius,
+                             static_cast<int>(line.size()) - 1, sides, level,
+                             0.0, end, false, nullptr, &guide, nullptr, false);
+            tintRows(start, static_cast<int>(line.size()) - 1, from, to);
+            return path;
+        };
+
+        auto pinnae = [&](const Path& line, double azimuth,
+                          const math::Vec3& origin, double pairsCount,
+                          double reachVal, double startT, double light,
+                          bool old) {
+            const int count = p.density != 0.0
+                                  ? static_cast<int>(math::jsMax(
+                                        2.0, math::jsRound(pairsCount * p.density)))
+                                  : 0;
+            const uint32_t first = foliage.count;
+            const double lx = -std::sin(azimuth), lz = std::cos(azimuth);
+            for (int k = 0; k < count; k++) {
+                for (double sideSign : {-1.0, 1.0}) {
+                    const double hh =
+                        (static_cast<double>(k) + 0.5 + 0.13 * sideSign) / count;
+                    const double t = startT + (0.996 - startT) * hh;
+                    (void)at(line, t);
+                    const int m = static_cast<int>(math::jsMin(
+                        static_cast<double>(
+                            static_cast<int>(line.pts.size()) - 2),
+                        std::floor(t *
+                                   (static_cast<double>(line.pts.size()) - 1.0))));
+                    const math::Vec3 along =
+                        line.pts[static_cast<size_t>(m) + 1u]
+                            .clone()
+                            .sub(line.pts[static_cast<size_t>(m)])
+                            .normalize();
+                    math::Vec3 normal{along.y * lz, along.z * lx - along.x * lz,
+                                      -along.y * lx};
+                    if (normal.y < 0.0) normal.negate();
+                    const double q = sweep0 + (sweep1 - sweep0) * hh * hh;
+                    const double lean =
+                        old ? -0.5 + 0.7 * j() : -hangF - 0.1 + 0.12 * j();
+                    math::Vec3 dir{lx * sideSign * std::cos(q), 0.0,
+                                   lz * sideSign * std::cos(q)};
+                    dir.addScaledVector(along, std::sin(q));
+                    dir.addScaledVector(normal, lean);
+                    dir.normalize();
+                    math::Vec3 across = along.clone();
+                    across.addScaledVector(dir, -along.dot(dir));
+                    across.normalize();
+                    const double shape =
+                        narrow ? math::jsMin(1.0, 0.22 + 2.3 * hh) *
+                                     std::pow(1.0 - std::pow(hh, 3.4), 0.8)
+                               : math::jsMin(1.0, 0.52 + 1.7 * hh) *
+                                     std::pow(1.0 - std::pow(hh, 2.7), 0.75);
+                    const double sz = L * reachVal * (0.05 + 0.95 * shape) *
+                                      (1.0 + 0.07 * j());
+                    math::Vec3 baseBlade = at(line, t);
+                    baseBlade.addScaledVector(dir, -0.035 * sz);
+                    blade(baseBlade, dir, across, sz, origin,
+                          light * (0.93 + 0.16 * hh),
+                          width * (old ? 0.95 : 1.0));
+                }
+            }
+            if (dead != 0.0 && !old) {
+                for (uint32_t k = first * 2u + 1u; k < foliage.count * 2u; k += 2u)
+                    foliage.uv[k] = std::fmod(foliage.uv[k], 0.5f);
+            }
+            if (!old) return;
+            for (uint32_t i = first; i < foliage.count; i++) {
+                const double vv =
+                    0.68 + 0.32 * std::fabs(std::sin(
+                                      std::floor(static_cast<double>(i - first) / 6.0) *
+                                      1.7));
+                const size_t k = static_cast<size_t>(i) * 2u;
+                for (size_t c = 0; c < 3; c++)
+                    foliage.tint[static_cast<size_t>(i) * 3u + c] =
+                        static_cast<float>(vv);
+                foliage.uv[k] = std::fmod(foliage.uv[k], 0.5f);
+                foliage.uv[k + 1u] = static_cast<float>(
+                    0.5 + std::fmod(static_cast<double>(foliage.uv[k + 1u]), 0.5));
+            }
+        };
+
+        auto hang = [&](double azimuth, double longLen, double top, double flare,
+                        int steps) {
+            const math::Vec3 at0 = at(leader, top);
+            const double out = 0.84 * p.radius * fernBoleValue(top);
+            const math::Vec3 root{at0.x + std::cos(azimuth) * out, at0.y,
+                                  at0.z + std::sin(azimuth) * out};
+            return arc(root, azimuth, math::jsMin(longLen, at0.y * 0.96),
+                       [&](double t) {
+                           return -1.52 + flare +
+                                  (1.45 - flare) *
+                                      std::pow(1.0 - math::jsMin(1.0, 5.5 * t), 2.0) *
+                                      0.9 -
+                                  0.1 * t;
+                       },
+                       steps, 0.05 * r());
+        };
+
+        const math::Vec3 foot = at(leader, 0.965 + 0.033 * rankU);
+        const double fromV =
+            old0 + (young0 - old0) * std::pow(rankU, erect) + 0.08 * r() +
+            0.4 * (p.lift - 0.5);
+        const double toV =
+            old1 + (young1 - old1) * std::pow(rankU, 1.4) + 0.12 * r() -
+            0.6 * (p.droop - 0.3);
+        const double lengthVal =
+            L * frondLen * (1.0 - 0.16 * std::pow(rankU, 3.0)) *
+            (1.0 + 0.07 * r());
+        const std::vector<math::Vec3> line = arc(
+            foot, a, lengthVal,
+            [&](double t) { return fromV + (toV - fromV) * std::pow(t, bendF); },
+            22, 0.06 * r());
+        const Path frond = rod(line, s * stalkF, 7, 0.12, rib0, rib1, 1);
+        pinnae(frond, a, foot, pairs, pinnaF, bare, 0.86 + 0.26 * rankU, false);
+        if (order != 0.0) return;
+
+        for (int k = 0; k < static_cast<int>(dead); k++) {
+            const double angle = a + k * 2.39996 + 0.3 * r();
+            const double q = (static_cast<double>(k) + 0.5) / dead;
+            const double longLen =
+                s * deadLength * (0.72 + 0.36 * std::fabs(r()));
+            const double flare =
+                canesF ? 0.22 * std::fabs(r()) : 0.02 + 0.16 * q;
+            double dryFrom[3], dryTo[3];
+            over(dryHex, woodHex, 0.8, dryFrom);
+            over(dryHex, woodHex, 1.0, dryTo);
+            const std::vector<math::Vec3> dl =
+                hang(angle, longLen, 0.985 - 0.1 * q, flare, 10);
+            const Path oldPath =
+                rod(dl, s * stalkF * 0.75, 4, 0.2, dryFrom, dryTo, 2);
+            pinnae(oldPath, angle, oldPath.pts.front(), pairs * 0.74,
+                   pinnaF * 1.05, 0.08, 1.0, true);
+        }
+        // Kātote keeps only the bare midribs of its old fronds.
+        for (int k = 0; k < static_cast<int>(ribs); k++) {
+            const double q = (static_cast<double>(k) + 0.5) / ribs;
+            const double tone = 0.6 + 0.6 * std::fabs(r());
+            const double angle = k * 2.39996 + 0.4 * r();
+            const double longLen =
+                s * ribLength * (0.62 + 0.45 * std::fabs(r()));
+            const double flare =
+                -0.05 + 0.14 * std::fabs(r()) * (1.0 - 0.4 * q);
+            double f0[3], f1[3];
+            over(dryHex, woodHex, 0.8 * tone, f0);
+            over(dryHex, woodHex, 1.25 * tone, f1);
+            const std::vector<math::Vec3> rl =
+                hang(angle, longLen, 0.99 - 0.16 * q, flare, 9);
+            rod(rl, s * stalkF * 0.42, 4, 0.25, f0, f1, 2);
+        }
+        // Short stubs of broken stalks point up around the stem.
+        for (int k = 0; k < static_cast<int>(stubs); k++) {
+            const double q = (static_cast<double>(k) + 0.5) / stubs;
+            const double t = rough ? 0.03 + 0.94 * q : 0.955 + 0.035 * q;
+            const double angle = k * 2.39996 + 0.35 * r();
+            const math::Vec3 cpt = at(leader, t);
+            const double sz =
+                s * stubLength *
+                (rough ? 0.55 + 0.6 * std::fabs(r()) : 0.5 + std::fabs(r()));
+            const math::Vec3 root{cpt.x + std::cos(angle) * p.radius * 0.72,
+                                  cpt.y,
+                                  cpt.z + std::sin(angle) * p.radius * 0.72};
+            const std::vector<math::Vec3> sl =
+                arc(root, angle, sz,
+                    [&](double v) { return rough ? 1.12 + 0.35 * v : 0.7; }, 2,
+                    0.0);
+            double s0[3], s1[3];
+            over(tint0, woodHex, 1.15, s0);
+            over(rough ? "#6b4a30" : tint0, woodHex, 1.0, s1);
+            rod(sl, s * stalkF * (rough ? 0.72 : 1.05), rough ? 4 : 6, 0.6, s0,
+                s1, rough ? 3 : 2);
+        }
+        for (int k = 0; k < static_cast<int>(koruCount); k++) {
+            const double angle = a + 1.2 + k * 2.2;
+            const double high = s * koruRise * (0.8 + 0.25 * k);
+            const double turns = 1.9;
+            const double spiral = s * koruCoil * turns * math::kPi;
+            const double longLen = high + spiral;
+            const double split = high / longLen;
+            const std::vector<math::Vec3> kl = arc(
+                at(leader, 0.997), angle, longLen,
+                [&](double t) {
+                    const double sl =
+                        t < split
+                            ? 0.1 * (t / split)
+                            : 0.1 + turns * 2.0 * math::kPi *
+                                        (1.0 - std::sqrt(math::jsMax(
+                                                   0.0, 1.0 - (t - split) /
+                                                            (1.0 - split))));
+                    return 1.32 + sl;
+                },
+                46, 0.0);
+            double sk0[3], sk1[3];
+            over(koruSkin, woodHex, 1.0, sk0);
+            over(koruSkin, woodHex, 1.5, sk1);
+            rod(kl, s * koruThick, 9, 0.42, sk0, sk1, 1);
+        }
+        (void)up;
+    }
+
+    double TreeGrow::fernBoleValue(double t) const {
+        const double x = 1.0 - t;
+        if (strIs(p.species, "Mamaku"))
+            return 0.86 + 0.75 * std::pow(x, 9.0) +
+                   0.12 * std::cos(8.0 * t) * x + 0.42 * std::pow(t, 14.0);
+        if (strIs(p.species, "Whek\xC4\xAB"))
+            return 0.9 + 0.35 * std::pow(x, 8.0) + 0.25 * std::pow(t, 9.0);
+        if (strIs(p.species, "Whek\xC4\xAB-ponga"))
+            return 0.92 + 0.3 * std::pow(x, 4.0) + 0.06 * std::sin(9.0 * t) -
+                   0.42 * std::pow(t, 12.0);
+        if (strIs(p.species, "K\xC4\x81tote"))
+            return 0.9 + 0.5 * std::pow(x, 7.0) + 0.2 * std::pow(t, 8.0);
+        return 1.0;
+    }
+
+    double TreeGrow::shaftRadiusValue(double t) const {
+        const double bole = 0.86 + 0.3 * std::pow(1.0 - t, 9.0);
+        if (t < shaftFrom) return bole;
+        const double u = (t - shaftFrom) / (1.0 - shaftFrom);
+        const double rise = math::jsMin(1.0, u / 0.2);
+        const double lip = rise * rise * (3.0 - 2.0 * rise);
+        const double body = shaftSwell + (shaftTop - shaftSwell) * std::pow(u, 1.5);
+        return bole + (body - bole) * lip;
+    }
+
     void TreeGrow::featherFrond(const math::Vec3& origin, double azimuth, double u) {
         struct Frond {
             double low, high, arch, start, pitch, scatter, stalk;
         };
-        Frond form;
-        if (strIs(p.species, "Coconut Palm"))
-            form = {-0.91, 1.29, 0.25, 0.116, -0.54, 0.19, 0.243};
-        else if (strIs(p.species, "Canary Island Date Palm"))
-            form = {-1.075, 1.36, 0.255, 0.087, 0.27, 0.32, 0.157};
-        else if (strIs(p.species, "Date Palm"))
-            form = {-0.79, 1.19, 0.17, 0.126, 0.35, 0.36, 0.179};
-        else if (strIs(p.species, "Cuban Royal Palm"))
-            form = {-0.79, 1.16, 0.186, 0.064, -0.14, 0.86, 0.19};
-        else if (strIs(p.species, "Chilean Wine Palm"))
-            form = {-0.99, 1.39, 0.205, 0.109, 0.12, 0.14, 0.133};
-        else if (strIs(p.species, "Tasmanian Tree Fern"))
-            form = {-0.375, 1.22, 0.21, 0.153, -0.09, 0.11, 0.119};
-        else if (strIs(p.species, "Silver Tree Fern"))
-            form = {-0.53, 0.87, 0.201, 0.203, 0.03, 0.082, 0.103};
-        else
-            return;
+        if (frondRec == nullptr) return;
+        const Frond form{frondRec->num("low", 0.0),
+                         frondRec->num("high", 0.0),
+                         frondRec->num("arch", 0.0),
+                         frondRec->num("start", 0.0),
+                         frondRec->num("pitch", 0.0),
+                         frondRec->num("scatter", 0.0),
+                         frondRec->num("stalk", 0.0)};
         const math::Vec3 up(0.0, 1.0, 0.0);
         const math::Vec3 horizontal(std::cos(azimuth), 0.0, std::sin(azimuth));
         const math::Vec3 lateral(-horizontal.z, 0.0, horizontal.x);
@@ -2766,6 +3036,22 @@ namespace engine::proctree::detail {
             const math::Vec3 anchor = at(path, t);
             const math::Vec3 side = ray(angle + math::kPi / 2.0, 1.0, 0.0);
             const double length = h * size * (1.0 + 0.13 * j());
+            if (service && !season) {
+                // Racemes crowd every spur of the twig while the leaves unfold.
+                for (int k = 0; k < 5; k++) {
+                    const double az = angle + k * turn;
+                    const math::Vec3 dir = ray(az, 1.0, 0.45 - 0.3 * k).normalize();
+                    const math::Vec3 across = ray(az + math::kPi / 2.0, 1.0, 0.0);
+                    const math::Vec3 rb = at(path, t * (1.0 - 0.18 * k));
+                    for (int c = p.detail == Detail::Closeup ? 1 : 0; c < 2; c++) {
+                        const math::Vec3 sc =
+                            c ? across : across.clone().cross(dir);
+                        blade(rb, dir, sc, length * (1.0 - 0.06 * k),
+                              path.front(), 2.3, 0.5, true, 0);
+                    }
+                }
+                return;
+            }
             // Balanced cutouts need depth even when the viewer looks down the row.
             if (p.detail != Detail::Closeup) {
                 const math::Vec3 dir1 = axis.clone().normalize();
@@ -3465,10 +3751,13 @@ namespace engine::proctree::detail {
         const Recipe& p = this->p;
         const Profile& profile = this->profile;
         if (!blossoms || !reproductive || cards || p.density == 0.0) return;
+        if (profile.flower.outer != 0.0 && radiusAt == nullptr &&
+            !crownShootsDone) {
+            crownShoots.push_back({line, count, from, to, cluster});
+            return;
+        }
         count *= bloomRate * math::jsMin(1.4, p.density) * share;
-        FlowerSpec flowerSpec = profile.flower;
-        fillFlowerExtra(p.species, flowerSpec);
-        const FlowerSpanResult span = flowerSpan(flowerSpec);
+        const FlowerMeasure span = measureFlower(p, profile);
         const double half = span.width;
         const int heads = static_cast<int>(std::floor(count + flowerRng()));
         const math::Vec3 up(0.0, 1.0, 0.0);
@@ -3529,6 +3818,140 @@ namespace engine::proctree::detail {
         }
     }
 
+    void TreeGrow::openShoots() {
+        const Recipe& p = this->p;
+        const Profile& profile = this->profile;
+        crownShootsDone = true;
+        auto middle = [](const Path& line) -> const math::Vec3& {
+            return line.pts[line.pts.size() >> 1u];
+        };
+        auto bin = [&](const math::Vec3& q) {
+            return 12.0 * std::floor((10.0 * q.y) / h) +
+                   std::floor((std::atan2(q.z, q.x) / math::kPi + 1.0) * 5.99);
+        };
+        std::map<double, double> widest;
+        for (const CrownShoot& shoot : crownShoots) {
+            const math::Vec3& q = middle(shoot.line);
+            const double key = bin(q);
+            const double reach = std::hypot(q.x, q.z);
+            auto it = widest.find(key);
+            const double old = it != widest.end() ? it->second : 0.0;
+            widest[key] = math::jsMax(old, reach);
+        }
+        const double stem =
+            math::jsMax(p.radius * (h / 10.0) * 1.6, 0.095 * h);
+        std::vector<double> mids;
+        mids.reserve(crownShoots.size());
+        for (const CrownShoot& shoot : crownShoots)
+            mids.push_back(middle(shoot.line).y);
+        std::sort(mids.begin(), mids.end());
+        const size_t lowIdx = static_cast<size_t>(std::floor(
+            static_cast<double>(crownShoots.size()) * 0.03));
+        const double low = mids[lowIdx];
+        std::vector<double> shares(crownShoots.size(), 0.0);
+        for (size_t i = 0; i < crownShoots.size(); i++) {
+            const math::Vec3& q = middle(crownShoots[i].line);
+            const double reach = std::hypot(q.x, q.z);
+            if (q.y < low) {
+                shares[i] = 0.0;
+                continue;
+            }
+            if (q.y < (p.start + 0.18) * h) {
+                const math::Vec3 t1 = at(trunkPath, q.y / h);
+                const math::Vec3 t2 = at(trunkPath, q.y / h);
+                if (std::hypot(q.x - t1.x, q.z - t2.z) < stem) {
+                    shares[i] = 0.0;
+                    continue;
+                }
+            }
+            const double key = bin(q);
+            auto it = widest.find(key);
+            const double widestVal = it != widest.end() ? it->second : 0.0;
+            const double ratio = reach / math::jsMax(0.01, widestVal);
+            const double depth = (q.y / h - 0.6) * 2.5;
+            shares[i] = 1.0 - profile.flower.outer *
+                                  (1.0 - std::pow(math::jsMax(ratio, depth), 2.0));
+        }
+        if (profile.flower.crest != 0.0) {
+            auto cell = [&](const math::Vec3& q) {
+                return 400.0 * math::jsRound(q.x / (0.05 * h)) +
+                       math::jsRound(q.z / (0.05 * h));
+            };
+            std::map<double, double> roof;
+            for (const CrownShoot& shoot : crownShoots) {
+                const math::Vec3& q = middle(shoot.line);
+                const double key = cell(q);
+                auto it = roof.find(key);
+                const double old = it != roof.end() ? it->second : 0.0;
+                roof[key] = math::jsMax(old, q.y);
+            }
+            for (size_t i = 0; i < crownShoots.size(); i++) {
+                const math::Vec3& q = middle(crownShoots[i].line);
+                const double key = cell(q);
+                auto it = roof.find(key);
+                const double roofVal = it != roof.end() ? it->second : 0.0;
+                shares[i] *= math::jsMax(
+                                 0.0,
+                                 1.0 - (roofVal - q.y) /
+                                           (profile.flower.crest * h)) *
+                             math::jsMin(
+                                 1.0,
+                                 math::jsMax(0.1, (q.y / h - p.start) * 3.0));
+            }
+        }
+        double sum = 0.0;
+        for (double share : shares) sum += share;
+        const double mean =
+            sum / math::jsMax(1.0, static_cast<double>(shares.size()));
+        for (size_t i = 0; i < crownShoots.size(); i++) {
+            if (shares[i] > 0.0) {
+                const CrownShoot& shoot = crownShoots[i];
+                inflorescences(shoot.line, shoot.count, shoot.from, shoot.to,
+                               shoot.cluster, nullptr, shares[i] / mean);
+            }
+        }
+    }
+
+    void TreeGrow::plume(const math::Vec3& tip,
+                         const math::Vec3& cluster,
+                         double tint) {
+        const Recipe& p = this->p;
+        const math::Vec3 up{0.0, 1.0, 0.0};
+        if ((strIs(p.species, "Coast Banksia") ||
+             strIs(p.species, "Firewood Banksia")) &&
+            p.shape == Shape::Brush) {
+            if (leafRand() > p.density * 0.24) return;
+            const double az = leafRand() * 2.0 * math::kPi;
+            math::Vec3 dir = radial(az);
+            dir.multiplyScalar(0.26);
+            dir.addScaledVector(up, 1.0).normalize();
+            const double size = scale * p.leafSize * (1.05 + 0.16 * j());
+            math::Vec3 side = dir.clone();
+            side.cross(radial(0.0)).normalize();
+            const int tiles = detail ? 1 : 2;
+            for (int k = 0; k < tiles; k++) {
+                const math::Vec3 s = side.clone().applyAxisAngle(
+                    dir, (static_cast<double>(k) * math::kPi) / 2.0);
+                blade(tip, dir, s, size, cluster, tint, 0.29, true);
+            }
+            return;
+        }
+        const int count = static_cast<int>(math::jsRound(
+            p.density * (p.shape == Shape::Silk
+                             ? 3.0
+                             : strIs(p.species, "Chinese Fringetree") ? 8.0
+                                                                       : 5.0)));
+        const double phase = leafRand() * 2.0 * math::kPi;
+        for (int k = 0; k < count; k++) {
+            const double a = phase + k * 2.4;
+            math::Vec3 dir = radial(a);
+            dir.addScaledVector(up, 1.15 + 0.6 * j()).normalize();
+            const double size = scale * p.leafSize * (1.03 + 0.2 * j());
+            blade(tip, dir, radial(a + math::kPi / 2.0), size, cluster, tint,
+                  0.58, true);
+        }
+    }
+
     void TreeGrow::setup() {
         Recipe& eff = stored;
         const Profile& profile = this->profile;
@@ -3576,7 +3999,7 @@ namespace engine::proctree::detail {
         rng = JsRandom(seed);
         leafRand = JsRandom(seed + 893u);
         surfaceNoise = NoiseSource(seed + 13u);
-        barkRelief = makeBarkField(p, surfaceNoise);
+        barkRelief = makeBarkField(p, surfaceNoise, seed);
         cards = profile.usesBranchCards && p.density > 0.0;
         bush = profile.shrubs.present;
         conifer = profile.spruce.present || profile.pine.present || profile.branchlet.present;
@@ -3597,10 +4020,12 @@ namespace engine::proctree::detail {
         if (coast) coastVec = radial((p.windAngle.value_or(0.0) * math::kPi) / 180.0);
         form = false;
         formArms = formHeight = formReach = formDrop = formBend = 0.0;
+        formAdultLength = 0.0;
         formFill = formBasal = false;
         if (const PlantRecord* formRec = plantRecordFind("aussieForm", p.species)) {
             form = true;
             formArms = formRec->num("arms");
+            formAdultLength = formRec->num("adultLength");
             formHeight = formRec->num("height");
             formReach = formRec->num("reach");
             formDrop = formRec->num("drop");
@@ -3632,7 +4057,7 @@ namespace engine::proctree::detail {
         crownForkStart = 0.0;
         crownHasForkStart = false;
         crownStems = 0;
-        crownRopes = false;
+        crownRopes = 0.0;
         crownDraw = nullptr;
         crownHasBladeRows = false;
         crownBladeRows[0] = crownBladeRows[1] = 0.0;
@@ -3673,7 +4098,7 @@ namespace engine::proctree::detail {
             crownSag = crownRec->num("sag");
             crownStems =
                 crownRec->has("stems") ? static_cast<int>(crownRec->num("stems")) : 0;
-            crownRopes = crownRec->has("ropes");
+            crownRopes = crownRec->num("ropes", 0.0);
             crownDraw = crownRec->str("draw");
             crownHasBladeRows = crownRec->has("bladeRows0");
             crownBladeRows[0] = crownRec->num("bladeRows0");
@@ -3694,17 +4119,29 @@ namespace engine::proctree::detail {
             broadTip = broadRec->num("tip");
         }
         if (crownSpire) spruce = true;
-        palm = strIs(p.species, "Coconut Palm") || strIs(p.species, "Date Palm") ||
-               strIs(p.species, "California Fan Palm") || strIs(p.species, "Bismarck Palm");
-        fanPalm = strIs(p.species, "California Fan Palm") || strIs(p.species, "Bismarck Palm");
+        frondRec = plantRecordFind("frond", p.species);
+        fanPalm = strIs(p.species, "California Fan Palm") ||
+                  strIs(p.species, "Bismarck Palm") ||
+                  strIs(p.species, "Windmill Palm") ||
+                  strIs(p.species, "Doum Palm") ||
+                  p.shape == Shape::Pleated;
         washingtonia = strIs(p.species, "California Fan Palm");
         windmill = strIs(p.species, "Windmill Palm");
         doum = strIs(p.species, "Doum Palm");
         desertDate = strIs(p.species, "Date Palm");
         traveller = strIs(p.species, "Traveller’s Tree");
         waxPalm = strIs(p.species, "Quindío Wax Palm");
-        feather = strIs(p.species, "Coconut Palm") || strIs(p.species, "Date Palm");
-        featherBole = false;
+        feather = frondRec != nullptr;
+        featherBole = frondRec != nullptr && frondRec->num("bole", 0.0) != 0.0;
+        featherShaft = frondRec != nullptr && frondRec->has("shaftfrom.");
+        if (featherShaft) {
+            shaftFrom = frondRec->num("shaftfrom.", 0.0);
+            shaftSwell = frondRec->num("shaftswell.", 1.0);
+            shaftTop = frondRec->num("shafttop.", 1.0);
+            shaftColour[0] = frondRec->num("shaftcolour.0", 1.0);
+            shaftColour[1] = frondRec->num("shaftcolour.1", 1.0);
+            shaftColour[2] = frondRec->num("shaftcolour.2", 1.0);
+        }
         quiver = strIs(p.species, "Quiver Tree");
         cabbage = strIs(p.species, "Cabbage Tree");
         joshua = cabbage || strIs(p.species, "Joshua Tree");
@@ -3720,6 +4157,9 @@ namespace engine::proctree::detail {
         royal = strIs(p.species, "Cuban Royal Palm");
         acai = strIs(p.species, "Açaí Palm");
         wine = strIs(p.species, "Chilean Wine Palm");
+        palm = waxPalm || p.shape == Shape::Frond || featherBole || wine ||
+               traveller || royal || acai || desertDate || fern || date ||
+               fanPalm || strIs(p.species, "Coconut Palm");
         seaGrape = strIs(p.species, "Sea Grape");
         ghaf = strIs(p.species, "Ghaf Tree");
         willow = ghaf || crownCurtain || strIs(p.species, "Weeping Willow");
@@ -3791,10 +4231,7 @@ namespace engine::proctree::detail {
         swiss = strIs(p.species, "Swiss Stone Pine");
         corkOak = strIs(p.species, "Cork Oak");
         kauriHabit = strIs(p.species, "Kauri");
-        grounded = !bush && !palm && !strIs(p.species, "Traveller’s Tree") &&
-                   !strIs(p.species, "Cabbage Tree") && !strIs(p.species, "Joshua Tree") &&
-                   !strIs(p.species, "Dragon's Blood Tree") && !strIs(p.species, "Quiver Tree") &&
-                   !strIs(p.species, "Rhizophora racemosa") && !strIs(p.species, "Bald Cypress");
+        grounded = supportsSurfaceRoots(p, profile);
         native = strIs(p.species, "Serviceberry") || strIs(p.species, "Common Ninebark") ||
                  strIs(p.species, "American Elderberry") ||
                  strIs(p.species, "Black Chokeberry") || strIs(p.species, "Winterberry") ||
@@ -3837,6 +4274,8 @@ namespace engine::proctree::detail {
         limited = p.leafLow > 0.0 || p.leafHigh < 1.0;
         blunt = false;
         drawnTrunk = false;
+        gumCrown = !drawnTrunk && form && formAdultLength != 0.0 &&
+                   p.habit != Habit::Pollarded;
         sketchAxes = false;
         clipped = p.heightCap != 0.0 || p.widthCap != 0.0 || p.depthCap != 0.0;
         nativeSkin = false;
@@ -3970,6 +4409,14 @@ namespace engine::proctree::detail {
                     pt.y += sway * 0.059 * std::cos(phase + 9.0 * t);
                 }
             }
+            if (quadrijuga && level <= 1) {
+                // Crooked scaffolds turn in more than one plane between forks.
+                const double bend =
+                    length * std::sin(math::kPi * t) * (level ? p.twist : p.bend);
+                pt.addScaledVector(radial(phase + 8.0 * t),
+                                   bend * (level ? 0.102 : 0.084));
+                pt.y += bend * std::sin(phase + 10.0 * t) * 0.058;
+            }
             if (coast && level <= 2) {
                 const double curveC = length * p.coastalExposure.value_or(0.0) * std::sin(math::kPi * t);
                 pt.addScaledVector(coastVec, -curveC * (level ? 0.072 : 0.113));
@@ -4054,12 +4501,19 @@ namespace engine::proctree::detail {
         math::Vec3 axis(1.0, 0.0, 0.0);
         double distance = 0.0;
         const double circumference = 2.0 * math::kPi * radius;
-        const double swell = 1.0;
+        const double swell =
+            (!level && crownBole)
+                ? jsMax(1.0, (crownBoleWidths[0] + crownBoleWidths[1] + crownBoleWidths[2]) / 3.0)
+                : 1.0;
         const double loops = jsMax(1.0, jsRound((circumference * swell) / (0.91 * p.barkScale)));
         const double tileHeight =
             p.barkType == BarkType::Ringed
                 ? 2.8 * p.barkScale
-                : jsMin(1.14 * p.barkScale, jsMax(0.15, circumference * 1.6));
+                : jsMin(1.14 * p.barkScale, jsMax(0.15, circumference * 1.6)) *
+                      (gumCrown && shedding && !level && p.barkType != BarkType::Scribbly
+                           ? 1.8
+                           : 1.0) *
+                      (!level && p.barkType == BarkType::Rainbow ? 2.2 : 1.0);
         if (!level) {
             trunk.path = points;
             trunk.axisPoints = axisPoints;
@@ -4125,7 +4579,7 @@ namespace engine::proctree::detail {
         const double plank =
             !level ? (kapok || fig || tualang ? 1.0
                      : crownHasButtress ? crownButtress
-                                       : (swelling ? 0.0 : 0.0))
+                                       : (swelling ? 0.12 : 0.0))
                    : 0.0;
         if (plank != 0.0) parent->plank = plank;
         const double lobes =
@@ -4156,6 +4610,8 @@ namespace engine::proctree::detail {
                                                 std::pow(1.0 - t, level ? 0.86 : oak ? 0.89 : 0.76));
             if (form && !level) rad = radius * boleRadius(formHeight, p.start, t);
             if (endRatio != 0.0) rad = radius * endRatio + rad * (1.0 - endRatio);
+            if (gumCrown && level > 0 && level <= 3 && !guide && !landing)
+                rad = gumTipRadius(p, radius, t, level, endRatio);
             if (knee) {
                 const double shoulder = 0.48 + 0.17 * std::sin(phase);
                 const double crown = jsMax(0.0, (t - 0.77) / 0.23);
@@ -4164,15 +4620,65 @@ namespace engine::proctree::detail {
                        0.083 * std::sin(11.0 * t + phase)) *
                       std::sqrt(jsMax(0.035, 1.0 - crown * crown));
             }
+            if (!level && date)
+                rad = radius * (1.07 - 0.23 * t + 0.35 * std::pow(t, 10.0) +
+                                0.172 * std::pow(1.0 - t, 9.0));
             if (!level && strIs(p.species, "Coconut Palm"))
                 rad = radius * (0.87 - 0.22 * t + 0.36 * std::pow(1.0 - t, 8.0) +
                                 0.178 * std::pow(t, 9.0));
             if (!level && desertDate)
                 rad = radius * (0.924 - 0.13 * t + 0.147 * std::pow(t, 8.0) +
                                 0.18 * std::pow(1.0 - t, 8.0));
+            if (!level && fern)
+                rad = radius * (0.91 + 0.36 * std::pow(1.0 - t, 5.0) +
+                                (silverFern ? 0.34 : 0.57) * std::pow(t, 8.0));
             if (!level && fanPalm && !windmill)
                 rad = radius * (1.04 - 0.28 * t + 0.149 * std::pow(t, 7.0) +
                                 0.18 * std::pow(1.0 - t, 8.0));
+            if (!level && traveller)
+                rad = radius * (0.98 - 0.16 * t + 0.35 * std::pow(t, 5.0));
+            if (!level && wine)
+                rad = radius * (1.17 - 0.21 * t - 0.37 * std::pow(t, 5.0));
+            if (!level && waxPalm)
+                rad = radius * (1.0 - 0.34 * t + 0.14 * std::pow(1.0 - t, 9.0) +
+                                0.12 * std::pow(t, 12.0));
+            if (!level && royal)
+                rad = radius * (0.83 + 0.24 * std::sin(1.23 * math::kPi * t) +
+                                0.21 * std::pow(1.0 - t, 8.0) -
+                                0.168 * smoothstep(t, 0.74, 0.84));
+            if (!level && featherBole && frondRec != nullptr)
+                rad = radius * fernBoleValue(t);
+            if (!level && featherShaft) rad = radius * shaftRadiusValue(t);
+            if (!level && quiver)
+                rad = radius * (1.18 - 0.62 * t + 0.23 * std::pow(1.0 - t, 5.0));
+            if (!level && joshua)
+                rad = radius * (1.02 - 0.58 * t + 0.18 * std::pow(1.0 - t, 5.0));
+            if (!level && kauri)
+                rad = radius * (1.28 - 0.17 * t) * (1.0 - std::pow(t, 9.0));
+            if (!level && grandidier)
+                rad = radius * (1.58 - 0.34 * t) * (1.0 - 0.97 * std::pow(t, 18.0));
+            if (!level && windmill)
+                rad = radius * (0.76 + 0.29 * t + 0.04 * std::cos(76.0 * t));
+            if (!level && strIs(p.species, "Australian Boab"))
+                rad = radius * (1.24 + 0.61 * std::sin(math::kPi * t * 1.34)) *
+                      (1.0 - 0.98 * std::pow(t, 8.0));
+            if (!level && floss)
+                rad = radius * (1.0 + 0.54 * std::sin(math::kPi * jsMin(1.0, t * 1.8))) *
+                      (1.0 - std::pow(t, 1.56));
+            if (!level && dragon)
+                rad = radius * (1.0 - 0.39 * t) * (1.0 - 0.97 * std::pow(t, 12.0));
+            if (!level && strIs(p.species, "Giant Sequoia"))
+                rad = radius * (1.0 - 0.97 * std::pow(t, 1.9));
+            if (!level && redwood)
+                rad = radius * (1.0 - 0.97 * std::pow(t, 1.35));
+            if (!level && guide && drawn)
+                rad = radius * (drawnTrunkTaper + (1.0 - drawnTrunkTaper) *
+                                                 std::pow(1.0 - t, 0.84));
+            if (!level && stilts) {
+                rad *= 0.3 + 0.7 * smoothstep(t, 0.01, 0.16);
+                if (strIs(p.species, "Iriartea deltoidea"))
+                    rad *= 1.0 + 0.42 * std::exp(-std::pow((t - 0.56) / 0.17, 2.0));
+            }
             if (!level && bristle) rad = radius * (1.0 - 0.79 * t - 0.18 * std::pow(t, 5.0));
             if (!level && crownBole) {
                 const double tt = t * 4.0;
@@ -4189,7 +4695,10 @@ namespace engine::proctree::detail {
                       (1.0 - 0.98 * std::pow(t, 10.0));
             if (swelling) rad *= 1.0 + 0.85 * std::exp(-std::pow(t / 0.15, 1.6));
             if (landing && strIs(landing, "base")) rad *= 1.0 + 0.3 * std::exp(-t * 15.0);
-            const double flare = level ? 0.0 : p.flare * (palm ? 0.6 : 1.0) * std::exp(-t * 20.0);
+            const double flare =
+                level ? 0.0
+                      : p.flare * (palm ? 0.6 : 1.0) *
+                            std::exp(-t * (bald ? 11.0 : 20.0));
             const math::Color c;
             math::Vec3 n;
             math::Vec3 ring;
@@ -4237,12 +4746,17 @@ namespace engine::proctree::detail {
                 double v = distance / tileHeight + phase;
                 if (landing && strIs(landing, "down") && p.barkType == BarkType::Ringed)
                     v = 0.03 + distance / (tileHeight * 15.0);
+                if (!level && featherShaft && t > shaftFrom)
+                    v = std::floor(v) + 0.5 + 0.1 * t;
                 double reliefOffset = 0.0;
                 double stain = 0.0;
                 if (!level) {
                     const double drift =
                         surfaceNoise.noise(static_cast<double>(s) / sides, t, 5.0, 11.0) - 0.5;
                     u += 0.12 * drift + 0.14 * std::sin(9.0 * t + phase);
+                    if (gumCrown && shedding && !level && p.barkType != BarkType::Scribbly)
+                        u += 0.27 * distance / tileHeight +
+                             0.11 * std::sin(23.0 * t + 2.0 * phase);
                     v += (girdled ? 0.055 : wander) * (0.16 * drift + 0.073 * std::cos(3.0 * a + 4.0 * t));
                     if (barkRelief) {
                         const BarkSample sample = barkRelief(u, v);
@@ -4303,6 +4817,15 @@ namespace engine::proctree::detail {
                     cc.multiplyScalar(0.59 + 0.31 * std::cos(a * 8.0 + t * 7.0) +
                                       0.18 * std::sin(t * 93.0));
                 if (royal && !level && t > 0.86) cc.multiply(math::Color{0.37, 0.73, 0.23});
+                if (!level && featherShaft && t >= shaftFrom) {
+                    const double uu = (t - shaftFrom) / (1.0 - shaftFrom);
+                    const double raw = math::jsMax(
+                        0.0, std::sin(3.0 * a + 7.0 * uu));
+                    const double seam = 1.0 - 0.13 * std::pow(raw, 9.0);
+                    const double light = math::jsMax(cc.g, 0.55) * seam;
+                    cc.setRGB(shaftColour[0] * light, shaftColour[1] * light,
+                              shaftColour[2] * light);
+                }
                 const double slope = 0.12 * swell5 + 0.1 * std::cos(13.0 * a + 5.0 * t + phase) +
                                      (flare != 0.0 ? flare * 0.39 * std::sin(9.0 * a + 2.0 * t) : 0.0);
                 n.addScaledVector(axis, -slope * sa)
@@ -4354,7 +4877,7 @@ namespace engine::proctree::detail {
         }
         if (!level)
             skirtTrunk(*parent, radius, 0.91 * p.barkScale, tileHeight, joints,
-                       tightBark(p.barkType));
+                       tightBark(barkSettings(p).barkType));
         if (hasJoin) fitJunction(join, start, static_cast<uint32_t>(sides), points, tileHeight, joints);
         if (hasFruitSpec && !landing && !stubStart) {
             if (level >= 2) {
@@ -4391,6 +4914,21 @@ namespace engine::proctree::detail {
         profileFingers = profile.fingers.value_or(21.0);
         const PlantRecord* extraRec = plantRecordFind("profileExtra", p.species);
         const RecView extra{extraRec, ""};
+        hasAdultGumLength = extra.num("adultLength") != 0.0;
+        adultGumLength = hasAdultGumLength
+                             ? extra.num("adultLength") * shootLeafSize /
+                                   extra.num("presetLeafSize", p.leafSize)
+                             : 0.0;
+        const char* leafHost = strIs(p.leafSource, "native") ? p.species : p.leafSource;
+        const RecView leafExtra{plantRecordFind("profileExtra", leafHost), ""};
+        gumLeaves = leafExtra.num("adultLength") != 0.0 &&
+                    leafExtra.num("gumWax") != 0.0 && p.leafForm == LeafForm::Native;
+        gumFlowers = reproductive && p.organDensity > 0.0 &&
+                     extra.num("adultLength") != 0.0 && p.organ == Organ::Flower;
+        profileGumJuvenile = extra.num("gumJuvenile", 0.0);
+        profileGumJuvenilePresent = extra.has("gumJuvenile");
+        profileGumWaxValue = extra.num("gumWax", 0.0);
+        profileGumWax = profileGumWaxValue != 0.0;
         profileBloom = extra.num("bloom", 0.7);
         profileBloomScale = extra.num("bloomScale", 1.0);
         profileBloomScalePresent = extra.has("bloomScale");
@@ -4412,12 +4950,10 @@ namespace engine::proctree::detail {
         profileAxillaryKind = extra.str("axillary");
         profileAxillary = profileAxillaryKind != nullptr;
         axillary = bloom && profileAxillary;
-        profileGumJuvenile = 0.0;
-        profileGumJuvenilePresent = false;
-        profileGumWax = false;
-        profileGumWaxValue = 0.0;
         profileBrush = extra.flag("brush");
         profileSprig = extra.flag("sprig");
+        profileSprigSpan = extra.num("sprig.span", 0.0);
+        profileSprigSpanPresent = extra.has("sprig.span");
         profileTwigs = extra.num("twigs", 0.0);
         profileTwigsPresent = extra.has("twigs");
         profileBlunt = false;
@@ -4486,20 +5022,26 @@ namespace engine::proctree::detail {
                                        ? 2.25
                                        : 1.56))
                          : 1.0;
-        bladeRows = rows;
+        bladeRows = paddle ? (rows == 3 ? 33 : 17) : rows;
         if (crownHasBladeRows && rows >= 2 && rows - 2 < 2) {
             const double br = crownBladeRows[rows - 2];
             if (br > 0.0) bladeRows = static_cast<int>(br);
         }
-        bladeCols = 2;
+        bladeCols = paddle ? (rows == 3 ? 12 : 8) : 2;
         sprayFraction = profileBrush ? 1.0
                                        : profileSprig ? 0.86
                                                       : profileTwigsPresent
                                                             ? 0.62
                                                             : jsMin(0.65, h / 45.0);
         sprayScale = 0.0;
-        if (!cards && profileTwigs > 0.0 && p.leafForm == LeafForm::Native)
-            sprayScale = profileTwigs;
+        if (!cards) {
+            if (profileTwigs > 0.0) {
+                if (p.leafForm == LeafForm::Native)
+                    sprayScale = profileSprigSpanPresent ? profileSprigSpan : profileTwigs;
+            } else if (profile.gumSprayScale != 0.0) {
+                sprayScale = profile.gumSprayScale;
+            }
+        }
         hasSprayRand = sprayScale != 0.0;
         hasOrganRand = false;
         hasFlowerRand = false;
@@ -4555,6 +5097,38 @@ namespace engine::proctree::detail {
         if (hasBareRand && !blossom && bareRng() < profile.flower.bare) {
             for (int i = 0; i < 3; i++) leafRand();
             return;
+        }
+        // Eucalypt flower heads gather at shoot tips and face out or up.
+        double chance = 1.0;
+        if (gumFlowers && &base == &sprayBase) {
+            const auto it = origins.find(base.tag);
+            chance = (it != origins.end() && it->second.t > 0.58) ? 1.8 : 0.16;
+        }
+        if (extra && reproductive && organRng() < p.organDensity * chance) {
+            blossom = true;
+            w = p.organ == Organ::Cone ? 0.294 : 0.5;
+            size *= p.organSize;
+            if (gumFlowers || p.organ != Organ::Flower) {
+                // The cones of firs and true cedars stand up on the bough.
+                const char* name = p.species;
+                const size_t nameLen = name != nullptr ? std::strlen(name) : 0u;
+                const bool firNamed =
+                    name != nullptr && nameLen >= 4u &&
+                    std::strcmp(name + nameLen - 4u, " Fir") == 0 &&
+                    std::strncmp(name, "Douglas", 7u) != 0;
+                const bool upright =
+                    gumFlowers ||
+                    (p.organ == Organ::Cone &&
+                     (firNamed || strIs(name, "Atlas Cedar") ||
+                      strIs(name, "Deodar Cedar") ||
+                      (name != nullptr &&
+                       std::strncmp(name, "Cedar of", 8u) == 0)));
+                dir.multiplyScalar(gumFlowers ? 0.84 : 0.31)
+                    .addScaledVector(math::Vec3(0.0, 1.0, 0.0),
+                                     upright ? 1.0 : -1.0)
+                    .normalize();
+                side.addScaledVector(dir, -side.dot(dir)).normalize();
+            }
         }
         if (!blossom && profileJuvenile && profileYouth != 0.0) {
             dir.addScaledVector(math::Vec3(0.0, 1.0, 0.0), -profileYouth * 1.38).normalize();
@@ -4662,6 +5236,8 @@ namespace engine::proctree::detail {
             if (sprayCard) {
                 size *= sprayScale;
                 w = sprayWidth;
+            } else if (profileSprigSpanPresent) {
+                size *= profileSprigSpan / profileTwigs;
             }
         }
         if (profileSunTilePresent && !blossom && variant < 2) {
@@ -4705,6 +5281,15 @@ namespace engine::proctree::detail {
                              p.leafTwist * x * y) -
                         p.leafCurl * y * y;
                     pt.addScaledVector(n, lift * size);
+                }
+                if (paddle) {
+                    // Keep the central rib pinned. The outer lamina twists,
+                    // corrugates and hangs away from the central fan in long,
+                    // torn strips.
+                    const double wave =
+                        std::sin(y * 26.0 + variant * 1.71 + x * 3.0);
+                    pt.z += size * w * (0.16 * wave * x * x + x * y * 0.36);
+                    pt.y -= size * (0.14 * std::pow(y, 3.0) + 0.044 * x * x * y);
                 }
                 if (!twig)
                     pt.y += size * (std::fabs(x) * w * (0.21 + 0.1 * y) - y * curl +
@@ -4807,11 +5392,18 @@ namespace engine::proctree::detail {
                  : oak ? 19.0 : 17.0) *
             multiplier * profileDense * (1.0 + j() * 0.25)));
         const double phase = leafRand() * 6.28;
-        const int group = p.arrangement == Arrangement::Opposite
+        const char* leafHost = strIs(p.leafSource, "native") ? p.species : p.leafSource;
+        const bool gumPair = p.arrangement == Arrangement::Native && gumLeaves &&
+                             (strIs(leafHost, "Sydney Red Gum") ||
+                              profileGumJuvenile > 0.45);
+        const int group = p.arrangement == Arrangement::Opposite || gumPair
                               ? 2
                               : p.arrangement == Arrangement::Whorled
                                     ? static_cast<int>(p.whorlSize)
-                                    : 1;
+                                    : (p.arrangement == Arrangement::Native && ginkgo &&
+                                       p.shape == Shape::Fan)
+                                          ? 4
+                                          : 1;
         OriginLink link;
         link.id = line.id;
         link.t = 0.0;
@@ -4886,7 +5478,19 @@ namespace engine::proctree::detail {
                 .addScaledVector(tangent, willow ? 1.15 : 0.47)
                 .addScaledVector(math::Vec3(0.0, 1.0, 0.0), profileUpright)
                 .normalize();
-            across.set(-std::sin(a), 0.0, std::cos(a)).applyAxisAngle(axis, j() * 0.97);
+            if (crownPlates != 0.0) {
+                axis.y *= 0.45;
+                axis.normalize();
+            }
+            across.set(-std::sin(a), 0.0, std::cos(a))
+                .applyAxisAngle(axis, j() * (crownPlates != 0.0 ? 0.6 : 0.97));
+            if (gumLeaves) {
+                axis.y -= (0.94 + 0.3 * p.droop - 0.34 * t) *
+                          (1.0 - 0.73 * profileGumJuvenile);
+                axis.normalize();
+                across.crossVectors(axis, math::Vec3{0.0, 1.0, 0.0});
+                across.normalize().applyAxisAngle(axis, j() * 1.34);
+            }
             const double size =
                 (hasAdultGumLength ? adultGumLength : p.leafSize * scale) *
                 profileLengthScale * bladeScale * (1.0 + j() * 0.31) *
@@ -4923,6 +5527,54 @@ namespace engine::proctree::detail {
                           size * p.organSize * (ulmo ? 1.3 : 1.0), cluster,
                           localTint * (ulmo ? 1.9 : 1.0), 0.5, true);
                 }
+            }
+        }
+    }
+
+    void TreeGrow::flowers(const Path& line,
+                           const math::Vec3& cluster,
+                           double tint) {
+        const Recipe& p = this->p;
+        const bool pendant = p.shape == Shape::Raceme;
+        const double direction =
+            strIs(p.species, "Brazilian Coral Tree") ? 1.0 : -1.0;
+        const double countVal = math::jsRound(
+            p.density *
+            (pendant ? 2.0
+                     : static_cast<double>(line.pts.size()) * 1.43));
+        const int count = static_cast<int>(countVal);
+        const math::Vec3 up{0.0, 1.0, 0.0};
+        for (int i = 0; i < count; i++) {
+            const math::Vec3 start =
+                at(line, (static_cast<double>(i) + leafRand()) / countVal);
+            const double a = leafRand() * 2.0 * math::kPi;
+            const double length =
+                scale * p.leafSize * (2.1 + 0.56 * j()) * (0.77 + p.droop);
+            const int n = pendant ? 17 : 6;
+            for (int k = 0; k < n; k++) {
+                const double t = static_cast<double>(k) / n;
+                const double az = a + k * 2.4;
+                math::Vec3 base = start;
+                if (pendant) {
+                    base.addScaledVector(up, direction * t * length);
+                    base.addScaledVector(radial(a),
+                                         t * t * length * 0.13);
+                    base.tag = nextTag++;
+                    auto it = origins.find(start.tag);
+                    if (it != origins.end()) origins[base.tag] = it->second;
+                }
+                math::Vec3 dir = radial(az);
+                dir.addScaledVector(
+                    up, pendant ? direction * (0.55 + t) : 0.93 * j());
+                dir.normalize();
+                const double size =
+                    p.leafSize * scale *
+                    (pendant ? 0.55 - 0.23 * t : 0.46) *
+                    (1.0 + 0.19 * j());
+                const math::Vec3 side =
+                    radial(az + math::kPi / 2.0)
+                        .applyAxisAngle(dir, j() * 0.85);
+                blade(base, dir, side, size, cluster, tint, 0.54, true);
             }
         }
     }
@@ -5085,7 +5737,7 @@ namespace engine::proctree::detail {
         const bool fibre = p.barkType == BarkType::Stringybark || p.barkType == BarkType::Fibrous;
         const bool hickory =
             shag && (strIs(p.species, "Shagbark Hickory") || strIs(p.species, "Shellbark Hickory"));
-        const bool gum = false;
+        const bool gum = form && formAdultLength != 0.0 && !paper && !shag;
         const bool tatters = strIs(p.species, "K\xC5\x8Dtukutuku");
         const double barkDev = p.barkDevelopment != 0.0 ? p.barkDevelopment : 1.0;
         const int amount = static_cast<int>(math::jsRound(
@@ -5130,9 +5782,22 @@ namespace engine::proctree::detail {
                 tatters ? 0.2 + 0.45 * prng()
                         : (fibre ? (gum ? 0.6 : 0.19) : paper ? 0.89 : 0.66) *
                               (0.69 + 0.3 * prng());
+            double drop = 0.0;
+            if (gum)
+                drop = len / math::Vec3()
+                                 .fromArray(wood.pos.data(), 3u * at(row + 1, side))
+                                 .distanceTo(math::Vec3().fromArray(
+                                     wood.pos.data(), 3u * at(row, side)));
+            const double twist = gum ? (prng() - 0.5) * 2.0 : 0.0;
+            const double lift = p.peelLift * len * (gum && fibre ? 0.3 : 1.0);
             math::Color shade;
-            shade.setRGB(1.16, 0.95, 0.73)
-                .multiplyScalar((hickory ? 0.8 : 0.72) + prng() * 0.55);
+            if (gum && fibre)
+                shade.setRGB(1.12, 1.04, 0.95);
+            else if (gum)
+                shade.setRGB(1.08, 0.96, 0.82);
+            else
+                shade.setRGB(1.16, 0.95, 0.73);
+            shade.multiplyScalar((hickory ? 0.8 : 0.72) + prng() * 0.55);
             if (reach < 1.0 && place > static_cast<double>(row)) continue;
             grids.push_back(LodGrid{static_cast<uint32_t>(rows), static_cast<uint32_t>(cols), 4u});
             branches.push_back(0.0f);
@@ -5153,14 +5818,46 @@ namespace engine::proctree::detail {
                         .lerp(math::Vec3().fromArray(wood.nor.data(), 3u * b), width)
                         .normalize();
                     math::Vec3 point;
-                    point.fromArray(wood.pos.data(), 3u * a)
-                        .lerp(math::Vec3().fromArray(wood.pos.data(), 3u * b), width);
-                    point.addScaledVector(axis, -len * std::sin(angle) / roll);
-                    point.addScaledVector(
-                        normal,
-                        p.peelLift * len * (fibre ? 0.16 : 1.0) *
-                            ((1.0 - std::cos(angle)) / roll * (shag && !hickory ? 0.45 : 1.0) +
-                             0.09 * z + 0.042 * z * std::sin(math::kPi * k / cols)));
+                    if (gum) {
+                        const double level = math::jsMax(0.2, row - drop * z);
+                        const int lower = static_cast<int>(std::floor(level));
+                        auto ring = [&](int r) {
+                            return math::Vec3()
+                                .fromArray(wood.pos.data(), 3u * at(r, side))
+                                .lerp(math::Vec3().fromArray(
+                                          wood.pos.data(), 3u * at(r, side + cols)),
+                                      width * static_cast<double>(k) /
+                                          static_cast<double>(cols));
+                        };
+                        const math::Vec3 across = ring(row)
+                                                      .sub(ring(row - 1))
+                                                      .cross(normal)
+                                                      .normalize();
+                        point = ring(lower)
+                                    .lerp(ring(lower + 1), level - static_cast<double>(lower))
+                                    .addScaledVector(
+                                        normal,
+                                        lift * (0.055 * std::sin(math::kPi *
+                                                                 std::pow(z, 0.8)) +
+                                                0.045 * z +
+                                                0.02 * twist * z *
+                                                    (static_cast<double>(k) / cols - 0.5)) +
+                                            0.002 * z)
+                                    .addScaledVector(
+                                        across,
+                                        len * 0.045 * twist * std::sin(3.3 * z) * z);
+                    } else {
+                        point.fromArray(wood.pos.data(), 3u * a)
+                            .lerp(math::Vec3().fromArray(wood.pos.data(), 3u * b), width);
+                        point.addScaledVector(axis, -len * std::sin(angle) / roll);
+                        point.addScaledVector(
+                            normal,
+                            p.peelLift * len * (fibre ? 0.16 : 1.0) *
+                                ((1.0 - std::cos(angle)) / roll *
+                                     (shag && !hickory ? 0.45 : 1.0) +
+                                 0.09 * z +
+                                 0.042 * z * std::sin(math::kPi * k / cols)));
+                    }
                     if (tatters) {
                         const math::Vec3 across = axis.clone().cross(normal);
                         point.addScaledVector(
@@ -5176,7 +5873,9 @@ namespace engine::proctree::detail {
                             point.addScaledVector(
                                 axis, len * 0.03 * std::sin(k * 2.6 + i));
                     }
-                    if (p.habit != Habit::Uprooted)
+                    if (gum)
+                        ;
+                    else if (p.habit != Habit::Uprooted)
                         point.y = math::jsMax(1e-3, point.y);
                     const double u =
                         static_cast<double>(wood.uv[2u * a]) +
@@ -5185,10 +5884,11 @@ namespace engine::proctree::detail {
                     const double v =
                         static_cast<double>(wood.uv[2u * a + 1u]) -
                         len * z / p.barkScale;
-                    const math::Vec3 n2 = normal.clone()
-                                              .multiplyScalar(std::cos(angle))
-                                              .addScaledVector(axis, std::sin(angle))
-                                              .normalize();
+                    math::Vec3 n2 = normal;
+                    if (!gum)
+                        n2.multiplyScalar(std::cos(angle))
+                            .addScaledVector(axis, std::sin(angle))
+                            .normalize();
                     wood.vertex(point, n2, u, v, shade);
                     const uint32_t cur = wood.count - 1u;
                     if (j && k)
@@ -5196,6 +5896,234 @@ namespace engine::proctree::detail {
                                   cur - static_cast<uint32_t>(cols) - 1u);
                 }
             }
+        }
+    }
+
+    void TreeGrow::bendBlade(const math::Vec3& dir,
+                             const math::Vec3& side,
+                             double size,
+                             double turn,
+                             double fold) {
+        const int rows = bladeRows;
+        if (rows < 2 || foliage.count < static_cast<uint32_t>(3 * rows)) return;
+        const uint32_t first = foliage.count - static_cast<uint32_t>(3 * rows);
+        const size_t o = 3u * (static_cast<size_t>(first) + 1u);
+        double x = static_cast<double>(foliage.pos[o]);
+        double y = static_cast<double>(foliage.pos[o + 1u]);
+        double z = static_cast<double>(foliage.pos[o + 2u]);
+        const double nx = side.y * dir.z - side.z * dir.y;
+        const double ny = side.z * dir.x - side.x * dir.z;
+        const double nz = side.x * dir.y - side.y * dir.x;
+        const double step = size / static_cast<double>(rows - 1);
+        for (int row = 0; row < rows; row++) {
+            const double t = static_cast<double>(row) / (rows - 1);
+            if (row) {
+                const double mid =
+                    turn * std::pow(t - 0.5 / (rows - 1), 1.35);
+                const double c = std::cos(mid) * step;
+                const double sn = std::sin(mid) * step;
+                x += dir.x * c - nx * sn;
+                y += dir.y * c - ny * sn;
+                z += dir.z * c - nz * sn;
+            }
+            const double angle = turn * std::pow(t, 1.35);
+            const double c = std::cos(angle);
+            const double sn = std::sin(angle);
+            const double ax = nx * c + dir.x * sn;
+            const double ay = ny * c + dir.y * sn;
+            const double az = nz * c + dir.z * sn;
+            for (int col = 0; col < 3; col++) {
+                const double e = (col - 1) * width * size;
+                const double lift = std::fabs(e) * fold * (1.0 - 0.5 * t);
+                const size_t i = 3u * (static_cast<size_t>(first) +
+                                       static_cast<size_t>(3 * row + col));
+                foliage.pos[i] =
+                    static_cast<float>(x + side.x * e + ax * lift);
+                foliage.pos[i + 1u] =
+                    static_cast<float>(y + side.y * e + ay * lift);
+                foliage.pos[i + 2u] =
+                    static_cast<float>(z + side.z * e + az * lift);
+                const double k = (1 - col) * fold * 0.8;
+                const double l = 1.0 / std::sqrt(1.0 + k * k);
+                foliage.nor[i] = static_cast<float>((ax + side.x * k) * l);
+                foliage.nor[i + 1u] = static_cast<float>((ay + side.y * k) * l);
+                foliage.nor[i + 2u] = static_cast<float>((az + side.z * k) * l);
+            }
+        }
+    }
+
+    void TreeGrow::drawFerox() {
+        const Recipe& p = this->p;
+        const math::Vec3 up{0.0, 1.0, 0.0};
+        auto sat = [](double v) { return math::jsMin(1.0, math::jsMax(0.0, v)); };
+        const int count = static_cast<int>(math::jsRound(92.0 * p.density));
+        for (int i = 0; i < count; i++) {
+            const double u =
+                (static_cast<double>(i) + 0.4 * leafRand()) / count;
+            const double t =
+                p.start + (0.995 - p.start) * std::pow(u, 0.86);
+            const double a = i * 2.39996 + 0.35 * leafRand();
+            const double fresh = sat((u - 0.84) / 0.16);
+            const double fall =
+                -1.16 + 0.42 * u + 1.7 * std::pow(fresh, 1.5) +
+                0.2 * (leafRand() - 0.5);
+            const math::Vec3 dir = radial(a)
+                                       .multiplyScalar(std::cos(fall))
+                                       .addScaledVector(up, std::sin(fall));
+            const double size =
+                h * p.leafSize * (0.86 + 0.3 * leafRand()) *
+                (1.0 - 0.5 * std::pow(fresh, 1.4)) *
+                (0.82 + 0.18 * math::jsMin(1.0, u * 4.0));
+            const math::Vec3 base = at(trunkPath, t);
+            const math::Vec3 side = radial(a + math::kPi / 2.0);
+            blade(base, dir, side, size, base, 0.86 + 0.24 * leafRand(), width);
+            bendBlade(dir, side, size, 0.1 + 0.16 * leafRand(), 0.3);
+        }
+    }
+
+    void TreeGrow::drawKanuka(const std::vector<Path>& leaders) {
+        const Recipe& p = this->p;
+        const math::Vec3 up{0.0, 1.0, 0.0};
+        JsRandom bones(seed + 2073u);
+        const int boughs = static_cast<int>(math::jsRound(1.45 * p.branches));
+        for (int i = 0; i < boughs; i++) {
+            const double u = (static_cast<double>(i) + 0.5) / boughs;
+            const Path& stem = leaders[static_cast<size_t>(i) % leaders.size()];
+            const double a = i * 2.39996 + 0.5 * bones();
+            const double top = h * (0.4 + 0.52 * u);
+            const double wide =
+                h * p.spread * 1.12 *
+                std::sqrt(math::jsMax(
+                    0.02, 1.0 - std::pow((u - 0.36) / 0.68, 2.0))) *
+                (0.5 + 0.5 * std::sqrt(bones()));
+            math::Vec3 goal = radial(a).multiplyScalar(wide);
+            goal.y = top;
+            const double stemEndY = stem.pts.back().y;
+            const double fromT = math::jsMin(
+                0.97,
+                math::jsMax(0.2, (top - wide * (0.7 + 0.5 * p.lift) - 0.03 * h) /
+                                     stemEndY));
+            const math::Vec3 from = at(stem, fromT);
+            const math::Vec3 delta = goal.clone().sub(from);
+            const Path bough =
+                limb(from, delta, p.radius * (0.34 - 0.16 * u), 9, 8, 1, -0.1, 0.1);
+            const int forks = static_cast<int>(math::jsRound(p.forks));
+            for (int f = 0; f < forks + 1; f++) {
+                const double v = static_cast<double>(f) / forks;
+                const math::Vec3 root = at(bough, 0.34 + 0.66 * v);
+                const double b =
+                    a + (f == forks
+                             ? 0.0
+                             : (f % 2 ? 1.0 : -1.0) * (0.55 + 0.6 * bones()));
+                const double reach =
+                    h * (0.05 + 0.034 * bones()) * (1.1 - 0.3 * v);
+                math::Vec3 step =
+                    radial(b).multiplyScalar(reach * (0.95 - 0.35 * v));
+                step.y = reach * (0.7 + 0.5 * bones());
+                const Path fork = limb(root, step, p.radius * 0.05, 4, 4, 2, -0.12, 0.2);
+                for (int m = 0; m < 4; m++) {
+                    const math::Vec3 node = at(fork, 0.4 + 0.2 * m);
+                    const double c = b + (m == 3 ? 0.0 : m * 2.1 + bones());
+                    const double lean = m == 3 ? 0.35 : 0.8;
+                    const double grow = h * 0.026 * (0.8 + 0.5 * bones());
+                    const math::Vec3 twigStep = radial(c)
+                                                    .multiplyScalar(grow * lean)
+                                                    .addScaledVector(up, grow);
+                    const Path twig = limb(node, twigStep, p.radius * 0.016, 2, 3, 3,
+                                           -0.05, 0.3);
+                    const double count =
+                        p.density != 0.0
+                            ? math::jsRound(6.4 * p.density + leafRand())
+                            : 0.0;
+                    const double light = 0.8 + 0.2 * v + 0.22 * u;
+                    for (int k = 0; k < static_cast<int>(count); k++) {
+                        const double g = c + k * 2.39996 + leafRand();
+                        math::Vec3 dir =
+                            radial(g).multiplyScalar(0.34 + 0.32 * leafRand());
+                        dir.addScaledVector(radial(b), 0.24);
+                        dir.addScaledVector(up, 0.95);
+                        dir.normalize();
+                        math::Vec3 side = radial(
+                            g + math::kPi / 2.0 + 0.9 * (leafRand() - 0.5));
+                        side.addScaledVector(dir, -side.dot(dir));
+                        side.normalize();
+                        blade(at(twig, 0.2 + (0.8 * k) / count), dir, side,
+                              h * p.leafSize * (0.75 + 0.4 * leafRand()), root,
+                              light, width);
+                    }
+                    if (m > 1)
+                        inflorescences(twig, 1.0, 1.0, 1.0, twig.pts.front(),
+                                       nullptr);
+                }
+            }
+        }
+    }
+
+    void TreeGrow::drawNeinei() {
+        const Recipe& p = this->p;
+        const math::Vec3 up{0.0, 1.0, 0.0};
+        struct Head {
+            Path line;
+            double a = 0.0, radius = 0.0;
+        };
+        std::vector<Head> heads;
+        std::function<void(const math::Vec3&, double, double, double, double, int)> arm;
+        arm = [&](const math::Vec3& from, double a, double reach, double top,
+                  double radius, int depth) {
+            math::Vec3 delta = radial(a).multiplyScalar(reach);
+            delta.y = math::jsMax(0.05 * h, top - from.y);
+            Path line = limb(from, delta, radius, 10, 14, depth ? 2 : 1, -0.17, 0.74);
+            const math::Vec3 tip = line.pts.back();
+            if (depth == 2 || (depth == 1 && leafRand() < 0.34)) {
+                heads.push_back({std::move(line), a, radius});
+                return;
+            }
+            const double turn = 0.55 + 0.3 * leafRand();
+            for (double sign : {-1.0, 1.0}) {
+                arm(tip, a + sign * turn,
+                    h * (0.075 + 0.055 * leafRand()) * (depth ? 0.8 : 1.15),
+                    tip.y + h * (0.085 + 0.075 * leafRand()), radius * 0.72,
+                    depth + 1);
+            }
+        };
+        const int boughs = static_cast<int>(math::jsRound(p.branches));
+        for (int i = 0; i < boughs; i++) {
+            const double u = (static_cast<double>(i) + 0.5) / boughs;
+            const math::Vec3 from =
+                at(trunkPath, p.start + (0.99 - p.start) * u);
+            const double a = i * 2.39996 + 0.5 * leafRand();
+            arm(from, a,
+                h * p.spread * (0.78 - 0.5 * u + 0.12 * leafRand()),
+                h * (0.5 + 0.17 * u + 0.05 * leafRand()),
+                p.radius * (0.4 - 0.08 * u), 0);
+        }
+        for (size_t n = 0; n < heads.size(); n++) {
+            const Head& hd = heads[n];
+            const math::Vec3 tip = hd.line.pts.back();
+            const int count = static_cast<int>(math::jsRound(52.0 * p.density));
+            const math::Vec3 lean = radial(hd.a).multiplyScalar(0.2);
+            const double vigour = 0.86 + 0.28 * leafRand();
+            for (int k = 0; k < count; k++) {
+                const double age = (static_cast<double>(k) + 0.5) / count;
+                const double b = k * 2.39996 + hd.a;
+                const double polar =
+                    0.14 + 1.75 * std::pow(age, 0.85) + 0.16 * (leafRand() - 0.5);
+                math::Vec3 dir = radial(b).multiplyScalar(std::sin(polar));
+                dir.addScaledVector(up, std::cos(polar));
+                dir.add(lean);
+                dir.normalize();
+                const math::Vec3 side = radial(b + math::kPi / 2.0);
+                const math::Vec3 base = at(hd.line, 1.0 - 0.13 * age);
+                const double size =
+                    h * p.leafSize * vigour *
+                    (0.62 + 0.5 * math::jsMin(1.0, age * 2.6)) *
+                    (0.9 + 0.2 * leafRand());
+                blade(base, dir, side, size, tip, 1.22 - 0.42 * age, width);
+                bendBlade(dir, side, size, 0.8 + 0.95 * age + 0.4 * leafRand(), 0.55);
+            }
+            if (n % 5 == 1)
+                inflorescences(hd.line, 1.0, 1.0, 1.0, hd.line.pts.front(),
+                               nullptr);
         }
     }
 
@@ -5212,6 +6140,8 @@ namespace engine::proctree::detail {
         if (pohutukawa || silk || palo || fever) stemHeight = 0.68;
         if (palm) stemHeight = 0.55 + p.start * 0.31;
         if (waxPalm) stemHeight = 0.79 + 0.13 * p.start;
+        if (featherBole && frondRec != nullptr)
+            stemHeight = frondRec->num("trunk", 0.97);
         if (traveller) stemHeight = 0.348;
         if (royal) stemHeight = 0.698 + 0.133 * p.start;
         if (date) stemHeight = 0.514 + 0.26 * p.start;
@@ -5257,7 +6187,10 @@ namespace engine::proctree::detail {
         for (int a = 0; a < rootCount; a++) {
             const double d = ((a + 0.16 * r()) * math::kPi * 2.0) / rootCount;
             const double anchor = 1.0;
-            const math::Vec3 origin = at(trunkPath, 0.015 + 0.026 * rng());
+            const math::Vec3 origin = at(
+                trunkPath,
+                (waxPalm ? 0.002 : 0.015) +
+                    (waxPalm ? 0.004 : 0.026) * rng());
             const math::Vec3 delta =
                 radial(d)
                     .multiplyScalar(p.radius * anchor * (1.72 + p.flare + r() * 0.48))
@@ -5267,7 +6200,131 @@ namespace engine::proctree::detail {
             limb(origin, delta, rad, 8, 10, 1, -0.06, 0.0, false,
                  rootsFn ? &rootsFn : nullptr, nullptr, nullptr, false);
         }
+        JsRandom propsRand(seed + 6131u);
+        auto pillar = [&](const math::Vec3& top, const math::Vec3& foot,
+                          double girth) {
+            const JsRandom kept = rng;
+            rng = propsRand;
+            limb(foot, top.clone().sub(foot), girth, 14, 10, 1, 0.0, 0.5,
+                 false, nullptr, nullptr, "base", false);
+            propsRand = rng;
+            const int extraCount =
+                static_cast<int>(std::floor(3.0 * propsRand()));
+            for (int q = extraCount; q > 0; q--) {
+                const double sideAngle = 6.3 * propsRand();
+                const math::Vec3 sideDir = radial(sideAngle);
+                const double sideReach = girth * (0.9 + 1.4 * propsRand());
+                const math::Vec3 side =
+                    foot.clone().addScaledVector(sideDir, sideReach);
+                const math::Vec3 join =
+                    foot.clone().lerp(top, 0.45 + 0.5 * propsRand());
+                const double joinRadius = girth * (0.3 + 0.4 * propsRand());
+                rng = propsRand;
+                limb(side, join.clone().sub(side), joinRadius, 9, 7, 1, 0.0,
+                     0.6, false, nullptr, nullptr, "base", false);
+                propsRand = rng;
+            }
+            rng = kept;
+        };
+        if (pillared) {
+            for (int i = 0; i < 4; i++) {
+                const double topT = 0.3 + 0.3 * propsRand();
+                const math::Vec3 top = at(trunkPath, topT);
+                const double footAngle = i * 1.7 + 0.9 * propsRand();
+                const double footScale = p.radius * (2.6 + 1.8 * propsRand());
+                const math::Vec3 foot =
+                    radial(footAngle).multiplyScalar(footScale);
+                const double girthV = propsRand();
+                const double girth =
+                    p.radius * (0.1 + 0.24 * girthV * girthV);
+                pillar(top, foot, girth);
+            }
+        }
+        if (greyMangrove && p.habit != Habit::Uprooted) {
+            for (int ray = 0; ray < 17; ray++) {
+                const double a = ray * 2.39996 + 0.17 * r();
+                const double reach = h * p.spread * (0.65 + 0.46 * rng());
+                for (int i = 0; i < 10; i++) {
+                    const double angle = a + 0.105 * r();
+                    math::Vec3 dir = radial(angle);
+                    const double scaleBase =
+                        p.radius * 1.4 +
+                        (reach * (static_cast<double>(i) + rng())) / 10.0;
+                    const math::Vec3 base = dir.multiplyScalar(scaleBase);
+                    const double height = h * (0.025 + 0.054 * rng());
+                    const double dx = 0.09 * r();
+                    const double dz = 0.09 * r();
+                    const math::Vec3 delta{dx * height, height, dz * height};
+                    limb(base, delta, h * (0.0021 + 0.0011 * rng()), 4, 5, 2,
+                         0.0, 0.22, false, nullptr, nullptr, "up", false);
+                }
+            }
+        }
+        if (stilts) {
+            const uint32_t firstWood = wood.count;
+            for (int i = 0; i < 15; i++) {
+                const math::Vec3 from =
+                    at(trunkPath, 0.076 + (i % 5) * 0.044);
+                math::Vec3 to = radial(i * 2.4)
+                                    .multiplyScalar(h * (0.052 + 0.036 * (i % 3)));
+                to.y = -0.008 * h;
+                limb(from, to.clone().sub(from),
+                     p.radius * (0.41 + 0.05 * (i % 4)), 8, 6, 1, 0.036, 0.62,
+                     false, nullptr, nullptr, "down", false);
+            }
+            const JsRandom kept = rng;
+            rng = JsRandom(seed + 6151u);
+            for (int i = 0; i < 17; i++) {
+                const double fromT = 0.09 + 0.2 * rng();
+                const math::Vec3 from = at(trunkPath, fromT);
+                const double toAngle = i * 2.4 + 1.1 + 0.4 * r();
+                math::Vec3 dir = radial(toAngle);
+                const double toReach = h * (0.034 + 0.075 * rng());
+                math::Vec3 to = dir.multiplyScalar(toReach);
+                to.y = -0.008 * h;
+                const double rootRadius = p.radius * (0.26 + 0.16 * rng());
+                limb(from, to.clone().sub(from), rootRadius, 8, 6, 1, 0.03,
+                     0.7, false, nullptr, nullptr, "down", false);
+            }
+            rng = kept;
+            for (uint32_t i = firstWood * 3u; i < wood.count * 3u; i += 3u) {
+                wood.tint[i] *= 0.5f;
+                wood.tint[i + 1u] *= 0.42f;
+                wood.tint[i + 2u] *= 0.38f;
+            }
+        }
         for (size_t i = 3; i < branches.size(); i += 3) branches[i] = -1.0f;
+        if (mangrove) {
+            for (int i = 0; i < 11; i++) {
+                const double topT = loopRoot ? 0.09 + 0.24 * rng()
+                                             : 0.17 + 0.35 * rng();
+                const math::Vec3 top = at(trunkPath, topT);
+                const double a = i * 2.39996 + 0.33 * r();
+                const double span = h * p.spread * (0.27 + 0.32 * rng());
+                const math::Vec3 dir = radial(a).multiplyScalar(span);
+                math::Vec3 delta = dir;
+                delta.addScaledVector(math::Vec3(0.0, 1.0, 0.0),
+                                       -top.y - 0.04);
+                const double primaryRadius =
+                    p.radius * (0.31 + 0.15 * rng());
+                const Path primary = limb(
+                    top, delta, primaryRadius, 14, 8, 1,
+                    loopRoot ? 0.36 : 0.21, 0.42, false, nullptr, nullptr,
+                    "down", false);
+                for (double side : {-1.0, 1.0}) {
+                    const double forkT = 0.4 + 0.31 * rng();
+                    const math::Vec3 fork = at(primary, forkT);
+                    const double stepAngle =
+                        a + side * (0.56 + 0.52 * rng());
+                    const double stepSpan = span * (0.4 + 0.29 * rng());
+                    math::Vec3 stepDir = radial(stepAngle);
+                    math::Vec3 step = stepDir.multiplyScalar(stepSpan);
+                    step.y = -fork.y - 0.04;
+                    limb(fork, step, p.radius * 0.16, 9, 6, 2, 0.12, 0.4,
+                         false, nullptr, nullptr, "down", false);
+                }
+            }
+        }
 
         std::vector<Path> leaders;
         leaders.push_back(trunkPath);
@@ -5298,6 +6355,159 @@ namespace engine::proctree::detail {
                 const Path stemPath =
                     limb(root, step, p.radius * (0.7 + 0.22 * rng()), 16, 12, 1, 0.1);
                 leaders.push_back(stemPath);
+            }
+        }
+
+        auto shootBase = [&](const math::Vec3& step, double spread) {
+            if (site) return at(trunkPath, 0.01);
+            math::Vec3 v{step.x, 0.0, step.z};
+            v.setLength(p.radius * spread);
+            return v;
+        };
+        if (!drawnTrunk && crownRopes > 0.0) {
+            JsRandom ropeRng(seed + 5531u);
+            const int ropeCount = static_cast<int>(crownRopes);
+            const double pi = math::kPi;
+            for (int k = 0; k < ropeCount; k++) {
+                const double phase =
+                    ((static_cast<double>(k) + 0.7 * ropeRng()) / ropeCount) * 2.0 * pi;
+                const double twist =
+                    (0.5 + 0.9 * ropeRng()) * (ropeRng() < 0.5 ? 1.0 : -1.0);
+                const double top = p.start * (0.62 + 0.5 * ropeRng());
+                const double radius = p.radius * (0.17 + 0.17 * ropeRng());
+                const double wave = 2.0 * pi * ropeRng();
+                std::vector<math::Vec3> pts;
+                for (int i = 0; i <= 18; i++) {
+                    const double u = static_cast<double>(i) / 18.0;
+                    const double t = 0.002 + top * std::pow(u, 1.25);
+                    const double bole = p.radius * std::pow(1.0 - t, 0.76);
+                    const double flare =
+                        1.75 * std::exp(-u * 9.0) + 0.5 * std::exp(-u * 3.0);
+                    const double depth =
+                        bole * (0.96 + flare + 0.16 * std::sin(7.0 * u + wave)) -
+                        radius * (0.35 + 1.2 * std::pow(u, 6.0));
+                    const double ang = phase + twist * u +
+                                      0.13 * std::sin(9.0 * u + wave);
+                    math::Vec3 point = at(trunkPath, t).clone();
+                    point.x += depth * std::cos(ang);
+                    point.z += depth * std::sin(ang);
+                    if (i == 0) point.y = -0.02 * p.height;
+                    pts.push_back(point);
+                }
+                math::Vec3 foot = at(trunkPath, 0.004);
+                foot.copy(pts[0]);
+                pts[0] = foot;
+                math::Vec3 delta = pts.back().clone();
+                delta.sub(foot);
+                Path guidePath;
+                guidePath.pts = pts;
+                limb(foot, delta, radius, static_cast<int>(pts.size()) - 1, 9, 2,
+                     0.0, 0.62, false, nullptr, &guidePath, nullptr, false);
+            }
+        }
+        if (!drawnTrunk && greyMangrove) {
+            const double angle = r() * math::kPi;
+            for (double ang : {angle, angle + 2.87}) {
+                math::Vec3 step = radial(ang).multiplyScalar(h * p.spread * 0.45);
+                step.y = h * (0.52 + 0.065 * r());
+                leaders.push_back(
+                    limb(at(trunkPath, 0.115), step, p.radius * 0.71, 15, 12, 1, -0.12));
+            }
+        }
+        if (!drawnTrunk && feather && frondRec != nullptr &&
+            frondRec->num("canes", 0.0) > 0.0) {
+            const double canesN = frondRec->num("canes", 0.0);
+            for (int k = 1; static_cast<double>(k) < canesN; k++) {
+                math::Vec3 step =
+                    radial(static_cast<double>(k) * 2.4 + 0.2 * r())
+                        .multiplyScalar(h * p.spread * (0.29 + 0.24 * rng()) *
+                                        frondRec->num("splay", 1.0));
+                step.y = h * stemHeight *
+                         (1.0 - (0.53 * static_cast<double>(k)) / canesN);
+                leaders.push_back(limb(shootBase(step, 1.9 + 0.8 * k), step,
+                                       p.radius * 0.84, 16, 9, 1, -0.11, 0.82));
+            }
+        }
+        if (!drawnTrunk &&
+            (birch || alder || acai || andean || mountainBirch)) {
+            for (double ang : {0.27, 3.26}) {
+                if (riverBirch || himalayan) {
+                    math::Vec3 side =
+                        radial(ang + (riverBirch ? 0.56 : 0.29) * r());
+                    const double branchHeight = riverBirch ? 0.04 : 0.021;
+                    side.multiplyScalar(p.spread * h * (riverBirch ? 0.68 : 0.51));
+                    side.y = h * (0.62 + 0.19 * r());
+                    side.x += p.lean * h;
+                    leaders.push_back(limb(at(trunkPath, branchHeight), side,
+                                           p.radius * (riverBirch ? 0.69 : 0.79),
+                                           21, 14, 1, 0.082));
+                    continue;
+                }
+                math::Vec3 delta = radial(ang + 0.34 * r())
+                                       .multiplyScalar(h * p.spread *
+                                                       (0.42 + 0.08 * r()));
+                delta.y = h * (acai ? 0.54 + 0.1 * r()
+                               : mountainBirch || andean ? 0.55 + 0.12 * r()
+                                                         : 0.81 + 0.09 * r());
+                delta.x += h * p.lean;
+                if (quadrijuga) {
+                    delta.multiplyScalar(0.78 + 0.4 * rng());
+                    const math::Vec3 foot =
+                        at(trunkPath, 0.095 + 0.22 * rng());
+                    if (domeStrength() != 0.0) {
+                        makeShell(trunkPath);
+                        math::Vec3 point = delta.clone();
+                        point.add(foot);
+                        point = shell.trim(point, 0.7);
+                        point.sub(foot);
+                        delta = point;
+                        hasShell = false;
+                    }
+                    leaders.push_back(
+                        limb(foot, delta, p.radius * 0.8, 22, 15, 1, -0.048));
+                } else {
+                    leaders.push_back(
+                        limb(acai ? shootBase(delta, 3.1) : at(trunkPath, 0.017),
+                             delta, p.radius * 0.79, 24, 16, 1, -0.038,
+                             acai ? 0.78 : 0.0));
+                }
+            }
+        }
+        if (!drawnTrunk && doum) {
+            leaders.clear();
+            const double angle = r() * math::kPi;
+            for (double sign : {-1.0, 1.0}) {
+                math::Vec3 armDelta =
+                    radial(angle)
+                        .multiplyScalar(h * p.spread * 0.42 * sign)
+                        .addScaledVector(math::Vec3(0.0, 1.0, 0.0),
+                                         h * (0.22 + 0.035 * r()));
+                const Path arm = limb(at(trunkPath, 0.95), armDelta,
+                                      p.radius * 0.72, 12, 10, 1, -0.075, 0.78);
+                for (double side : {-1.0, 1.0}) {
+                    math::Vec3 step =
+                        radial(angle + side * 1.21)
+                            .multiplyScalar(h * p.spread * 0.39 * sign);
+                    step.y = h * (0.203 + 0.073 * r());
+                    leaders.push_back(limb(at(arm, 0.97), step,
+                                           p.radius * 0.53, 9, 8, 1, -0.06, 0.81));
+                }
+            }
+        }
+
+        if (bald) {
+            // Tapered cypress knees emerge in small groups along surface roots.
+            for (int i = 0; i < 14; i++) {
+                const double a =
+                    (2.0 * math::kPi * i) / 14.0 + r() * 0.21;
+                const math::Vec3 origin =
+                    radial(a).multiplyScalar(p.radius * (2.2 + 2.8 * rng()));
+                const double size = p.radius * (0.57 + 1.47 * rng());
+                const double dx = 0.08 * r();
+                const double dz = 0.08 * r();
+                const math::Vec3 delta{dx, size, dz};
+                limb(origin, delta, p.radius * 0.24, 7, 8, 1, 0.0, 0.0, false,
+                     nullptr, nullptr, "up", false);
             }
         }
 
@@ -5332,12 +6542,223 @@ namespace engine::proctree::detail {
                    ? ((seaGrape || ghaf) ? (ghaf ? 0.85 : 0.5) : domeStrength())
                    : 0.0;
         if (dome != 0.0) makeShell(trunkPath);
-        hasBough = !drawnTrunk && form;
+        hasBough = !drawnTrunk && form && p.habit != Habit::Pollarded;
         if (hasBough) buildScaffold();
         offset = r() * math::kPi;
 
+        auto rosette = [&](const math::Vec3& origin, double tilt, double a) {
+            const bool cabbageR =
+                strIs(p.species, "Cabbage Tree") || crownTuft != 0.0;
+            const double tuftCount =
+                crownTuft != 0.0
+                    ? crownTuft
+                    : (quiver ? 68.0 : cabbageR ? 142.0 : 172.0);
+            const double amount = math::jsRound(p.density * tuftCount);
+            const math::Vec3 up{0.0, 1.0, 0.0};
+            for (int k = 0; k < static_cast<int>(amount); k++) {
+                const double angle = k * 2.39996 + a;
+                const double age = static_cast<double>(k) / amount;
+                const double polar =
+                    (quiver ? 1.42 : cabbageR ? 1.85 : 1.72) * std::sqrt(age) +
+                    p.droop * 0.39 + 0.092 * std::sin(7.0 * angle);
+                const bool dry = !quiver &&
+                                 age > (cabbageR ? 0.91 : 0.87) &&
+                                 p.habit != Habit::Pruned;
+                const math::Vec3 side = radial(angle + math::kPi / 2.0);
+                math::Vec3 dir = radial(angle);
+                dir.multiplyScalar(std::sin(polar));
+                dir.addScaledVector(up, std::cos(polar));
+                dir.addScaledVector(radial(a), tilt).normalize();
+                if (cabbageR)
+                    dir.addScaledVector(up, -0.81 * std::pow(age, 1.7))
+                        .normalize();
+                if (dry)
+                    dir.addScaledVector(up, -1.04 - 1.7 * age).normalize();
+                const uint32_t first = foliage.count;
+                const double size =
+                    scale * p.leafSize *
+                    ((quiver ? 1.98 : cabbageR ? 3.51 : 2.15) +
+                     0.42 * j()) *
+                    (dry ? (cabbageR ? 1.11 : 0.8) : 1.0);
+                blade(origin, dir, side, size, origin,
+                      1.29 - (0.63 * static_cast<double>(k)) / amount,
+                      width);
+                if (dry && !extra && p.shape == Shape::Sword) {
+                    for (uint32_t b = first; b < foliage.count; b++) {
+                        foliage.tint[3u * b] *= 1.86f;
+                        foliage.tint[3u * b + 1u] *= 0.86f;
+                        foliage.tint[3u * b + 2u] *= 0.66f;
+                    }
+                }
+            }
+        };
+        auto yuccaArm = [&](const math::Vec3& base, double a, double u) {
+            const math::Vec3 up{0.0, 1.0, 0.0};
+            const double span =
+                h * p.spread * (1.15 - 0.82 * u) * (0.88 + 0.33 * r());
+            math::Vec3 delta = radial(a);
+            delta.multiplyScalar(span);
+            delta.y = h * ((cabbage ? 0.15 : 0.053) + p.lift * 0.19 +
+                           0.089 * r());
+            if (swept) delta.x += span * 0.43;
+            const Path arm = limb(base, delta,
+                                  p.radius * (cabbage ? 0.497 : 0.655), 9, 9,
+                                  1, cabbage ? -0.093 : -0.17, 0.78);
+            const int count =
+                1 + static_cast<int>(std::floor(
+                        rng() * p.forks * 0.72));
+            for (int k = 0; k < count; k++) {
+                const math::Vec3 start =
+                    at(arm, 1.0 - (static_cast<double>(k) / count) * 0.73);
+                const double angle = a + k * 2.4;
+                math::Vec3 step = radial(angle);
+                step.multiplyScalar(h * (0.044 + 0.1 * rng()));
+                step.y = h * (0.098 + (cabbage ? 0.109 : 0.17) * rng());
+                const Path tip = limb(start, step,
+                                      p.radius * (cabbage ? 0.298 : 0.417), 6,
+                                      7, 2, -0.09, 0.77);
+                rosette(tip.pts.back(), 0.29, angle);
+            }
+            (void)up;
+        };
+        std::function<void(const math::Vec3&, double, double, double, int)>
+            aloeFork;
+        aloeFork = [&](const math::Vec3& start, double a, double span,
+                       double radius, int depth) {
+            const math::Vec3 up{0.0, 1.0, 0.0};
+            math::Vec3 step = radial(a);
+            step.multiplyScalar(h * p.spread * span);
+            step.y = h * (0.101 + 0.022 * r() + 0.07 * p.lift) *
+                     (0.814 + 0.16 * depth);
+            const Path endPath = limb(start, step, radius, 5, 7, 1, -0.074, 0.67);
+            if (depth > 0) {
+                for (double sign : {-1.0, 1.0}) {
+                    const double ang = a + sign * (0.97 + 0.27 * r());
+                    aloeFork(endPath.pts.back(), ang, span * 0.612,
+                             radius * 0.72, depth - 1);
+                }
+            } else {
+                rosette(endPath.pts.back(), 0.24, a);
+            }
+            (void)up;
+        };
+        auto whorlBranch = [&](int i, double u, double offsetArg) {
+            const int tier = i / 5;
+            const double tiersCount = std::ceil(p.branches / 5.0);
+            const double t =
+                (static_cast<double>(tier) + 0.32) / tiersCount;
+            const double a =
+                offsetArg + (static_cast<double>(i) * 2.0 * math::kPi) / 5.0 +
+                static_cast<double>(tier) * 0.54 +
+                r() * p.irregularity * 0.24;
+            const math::Vec3 base =
+                at(trunkPath, p.start + (0.99 - p.start) * t);
+            const double reach =
+                h * p.spread * (1.0 - std::pow(t, 2.37)) *
+                (0.98 + 0.134 * r());
+            math::Vec3 delta = radial(a);
+            delta.multiplyScalar(reach);
+            delta.y = reach * (p.lift - 0.49 + 0.35 * u - p.droop * 0.4);
+            if (swept) delta.x += reach * 0.51;
+            const Path main = limb(base, delta,
+                                   p.radius * (0.19 - 0.11 * u), 21, 8, 1,
+                                   -0.22);
+            scales(main, 0.93);
+            const math::Vec3 up{0.0, 1.0, 0.0};
+            for (int k = 0; k < static_cast<int>(p.forks); k++) {
+                const math::Vec3 start =
+                    at(main, 0.23 + (0.72 * k) / p.forks);
+                const double stepAngle =
+                    a + (k % 2 ? -1.0 : 1.0) * (0.993 + 0.27 * r());
+                math::Vec3 step = radial(stepAngle);
+                step.addScaledVector(up, 0.42 + p.lift + 0.34 * r());
+                step.multiplyScalar(h * (0.044 + 0.068 * (1.0 - u)));
+                const bool terminalLine = cards && !sketchAxes;
+                const Path tip = limb(start, step, p.radius * 0.065, 8, 5,
+                                      terminalLine ? 3 : 2, -0.19,
+                                      0.0, false, nullptr, nullptr, nullptr,
+                                      terminalLine);
+                scales(tip, 0.93 + 0.17 * rng());
+            }
+        };
+        auto dragonBranch = [&](const math::Vec3& base, double a, double u) {
+            const math::Vec3 up{0.0, 1.0, 0.0};
+            const double reach =
+                h * p.spread * (1.0 - 0.794 * u) *
+                (0.704 + 0.094 * r() * p.irregularity);
+            const double rise =
+                crownRosette != 0.0
+                    ? h * (0.58 + 0.22 * u) - base.y
+                    : h * (0.418 + 0.384 * std::pow(u, 0.913) +
+                           (p.lift - 0.5) * 0.24) - base.y;
+            math::Vec3 delta = radial(a);
+            delta.multiplyScalar(reach);
+            delta.y = rise;
+            if (swept) delta.x += reach * 0.52;
+            const Path stem = limb(base, delta,
+                                   p.radius * (0.49 - 0.24 * u), 9, 10, 1,
+                                   -0.084, 0.64);
+            std::function<void(const math::Vec3&, double, int, int, double)>
+                fork;
+            fork = [&](const math::Vec3& origin, double angle, int depth,
+                       int count, double radius) {
+                math::Vec3 dir = radial(angle);
+                dir.multiplyScalar(h * p.spread *
+                                   (depth == 0 ? 0.21 : 0.095));
+                dir.y = h * (0.057 + 0.016 * r() + 0.009 * u);
+                const Path tipPath = limb(origin, dir, radius, 4, 6, 2,
+                                          -0.065, 0.68);
+                const math::Vec3 tip = tipPath.pts.back();
+                if (count > 1) {
+                    const int left = count / 2;
+                    fork(tip, angle - 0.99 + r() * 0.55, depth + 1, left,
+                         radius * 0.68);
+                    fork(tip, angle + 0.99 + r() * 0.55, depth + 1,
+                         count - left, radius * 0.68);
+                    return;
+                }
+                const double rosetteN =
+                    crownRosette != 0.0 ? crownRosette : 38.0;
+                const int blades = static_cast<int>(math::jsRound(
+                    rosetteN * p.density));
+                const double phase = leafRand() * 2.0 * math::kPi;
+                for (int k = 0; k < blades; k++) {
+                    const double v = static_cast<double>(k) / blades;
+                    const double az = k * 2.4 + phase;
+                    const double tilt =
+                        (1.0 - v) * 1.837 + p.droop + 0.16 * j();
+                    math::Vec3 direction = radial(az);
+                    direction.multiplyScalar(std::sin(tilt));
+                    direction.addScaledVector(up, std::cos(tilt));
+                    const double size =
+                        scale * p.leafSize * (2.12 + 0.46 * j());
+                    blade(tip, direction, radial(az + math::kPi / 2.0),
+                          size, tip, 0.72 + v * 0.54, width);
+                }
+            };
+            for (double sign : {-1.0, 1.0})
+                fork(stem.pts.back(), a + sign * 1.12, 0,
+                     static_cast<int>(p.forks), p.radius * 0.21);
+        };
+        if (!drawnTrunk && (joshua || tuft))
+            rosette(at(trunkPath, 1.0), 0.0, 0.0);
+
+        // ── drawn crowns ────────────────────────────────────────────────
+        drawn = false;
+        if (!drawnTrunk && crownDraw != nullptr) {
+            if (strIs(crownDraw, "ferox")) {
+                drawn = true;
+                drawFerox();
+            } else if (strIs(crownDraw, "kanuka")) {
+                drawn = true;
+                drawKanuka(leaders);
+            } else if (strIs(crownDraw, "neinei")) {
+                drawn = true;
+                drawNeinei();
+            }
+        }
         // ── branch loop ──────────────────────────────────────────────────
-        for (int i = 0; i < static_cast<int>(p.branches); i++) {
+        for (int i = 0; !drawn && i < static_cast<int>(p.branches); i++) {
             const double u = (i + 0.5 + r() * 0.32) / p.branches;
             double a = hasTiers
                            ? tiers[static_cast<size_t>(i)].angle + offset + r() * 0.22
@@ -5361,13 +6782,113 @@ namespace engine::proctree::detail {
                 montereyBranch(a, u);
                 continue;
             }
-            if (parana) {
+            if (traveller) {
+                const double sign = (i % 2 == 0) ? 1.0 : -1.0;
+                const double angle =
+                    sign * (0.025 + 1.41 * u + 0.043 * r());
+                const math::Vec3 base =
+                    at(trunkPath, 0.992 - 0.083 * u);
+                math::Vec3 dir{std::sin(angle), std::cos(angle), r() * 0.14};
+                dir.normalize();
+                const double length =
+                    (h * (0.359 - 0.147 * u + 0.019 * r()) * p.spread) /
+                    0.568;
+                const math::Vec3 step = dir.clone().multiplyScalar(length);
+                const Path line =
+                    limb(base, step, p.radius * (0.47 - 0.12 * u), 10, 7, 1,
+                         0.041, 0.2);
+                const math::Vec3 tip = line.pts.back();
+                const double bend =
+                    angle + sign * (u * p.droop + 0.15 * r());
+                math::Vec3 bladeDir{std::sin(bend), std::cos(bend),
+                                    r() * 0.21};
+                bladeDir.normalize();
+                math::Vec3 side{std::cos(bend), -std::sin(bend), 0.85 * r()};
+                side.normalize();
+                if (i < static_cast<int>(math::jsRound(
+                             p.branches * math::jsMin(1.0, p.density / 1.45)))) {
+                    const double size = scale * p.leafSize *
+                                        (10.54 - 2.56 * u + 1.18 * j());
+                    const double tint = 1.06 + 0.18 * j();
+                    blade(tip, bladeDir, side, size, base, tint, width);
+                }
+                continue;
+            }
+            if (tuft) {
+                if (i)
+                    yuccaArm(at(trunkPath, 0.62 + 0.2 * u), a, 0.7 * u);
+                continue;
+            }
+            if (quiver) {
+                aloeFork(at(trunkPath, p.start + (1.0 - p.start) * u), a,
+                         0.503 * (1.0 - 0.75 * u),
+                         p.radius * (0.41 - 0.12 * u),
+                         p.forks >= 6.0 ? 3 : 2);
+                continue;
+            }
+            if (norfolk || parana) {
                 araucaria(i, offset);
                 continue;
             }
-            if (traveller || tuft || quiver || norfolk || joshua ||
-                puzzle || dragon || waxPalm || featherBole || canes)
+            if (joshua) {
+                yuccaArm(at(trunkPath,
+                            p.start + (0.994 - p.start) * u), a, u);
                 continue;
+            }
+            if (puzzle) {
+                whorlBranch(i, u, offset);
+                continue;
+            }
+            if (dragon) {
+                dragonBranch(at(trunkPath,
+                                p.start + (0.986 - p.start) * u), a, u);
+                continue;
+            }
+            if (waxPalm) {
+                const math::Vec3 origin =
+                    at(trunkPath, 0.976 + 0.024 * u);
+                const double elevation =
+                    (u - 0.38) * 2.25 + (p.lift - 0.5) * 0.9 + r() * 0.12;
+                const double reach =
+                    h * p.spread * (1.02 + 0.08 * r() - 0.18 * u);
+                math::Vec3 step =
+                    radial(a).multiplyScalar(reach * std::cos(elevation));
+                step.y = reach * std::sin(elevation);
+                const Path rachis =
+                    limb(origin, step, p.radius * 0.24, 22, 7, 1,
+                         (0.1 + 0.32 * p.droop) * (1.0 - 0.75 * u));
+                const int pairs = static_cast<int>(math::jsRound(
+                    p.density * (42.0 + 3.0 * p.forks)));
+                for (int m = 0; m < pairs; m++) {
+                    for (double sideSign : {-1.0, 1.0}) {
+                        const double t =
+                            0.105 + (0.89 *
+                                     (static_cast<double>(m) + leafRand())) /
+                                        pairs;
+                        const math::Vec3 base = at(rachis, t);
+                        math::Vec3 dir =
+                            radial(a + sideSign * (1.49 - 0.91 * t));
+                        dir.addScaledVector(
+                            math::Vec3(0.0, 1.0, 0.0),
+                            u * 1.1 - 1.72 * p.droop - t * 0.3 + j() * 0.19);
+                        dir.normalize();
+                        const double len =
+                            scale * p.leafSize *
+                            (0.63 + 2.67 * std::pow(
+                                          std::sin(math::kPi * t), 0.63)) *
+                            (1.0 + j() * 0.13);
+                        blade(base, dir,
+                              radial(a).addScaledVector(
+                                  math::Vec3(0.0, 1.0, 0.0), 0.19),
+                              len, origin, 0.77 + 0.35 * u, width);
+                    }
+                }
+                continue;
+            }
+            if (featherBole) {
+                growTreeFern(i, a, leaders);
+                continue;
+            }
             if (fanPalm) {
                 const Path& leader = leaders[static_cast<size_t>(i) % leaders.size()];
                 const double rankSample = std::fmod(i * 0.754877666, 1.0);
@@ -5410,7 +6931,13 @@ namespace engine::proctree::detail {
                 continue;
             }
             if (feather) {
-                const math::Vec3 origin = at(trunkPath, 0.96 + 0.039 * u);
+                const bool featherCanes =
+                    frondRec != nullptr && frondRec->num("canes", 0.0) > 0.0;
+                const math::Vec3 origin =
+                    at(featherCanes
+                           ? leaders[static_cast<size_t>(i) % leaders.size()]
+                           : trunkPath,
+                       0.96 + 0.039 * u);
                 featherFrond(origin, a, u);
                 continue;
             }
@@ -5686,6 +7213,17 @@ namespace engine::proctree::detail {
                 lim.sub(base);
                 d.lerp(lim, dome);
             }
+            if (quadrijuga && highest) {
+                // This bough carries its stem on, so it must not double back over
+                // the crown.
+                const Path& lead =
+                    leaders[static_cast<size_t>(i) % leaders.size()];
+                const math::Vec3 heading =
+                    lead.pts.back().clone().sub(lead.pts[lead.pts.size() - 4u]).normalize();
+                d.addScaledVector(
+                    heading,
+                    math::jsMax(0.0, 0.75 * d.length() - d.dot(heading)));
+            }
             if (hasShell && !hasFork) {
                 math::Vec3 world = d.clone().add(base);
                 world = shell.trim(world, 1.0);
@@ -5702,7 +7240,9 @@ namespace engine::proctree::detail {
             }
 
             double arch;
-            if (hasFork)
+            if (hasFork && forkResult.gum)
+                arch = 0.062 + 0.027 * r() - 0.021 * formBend;
+            else if (hasFork)
                 arch = formBend * (0.112 * r() + (formFill ? 0.073 : -0.026));
             else if (silverBirch)
                 arch = 0.13 + 0.16 * (1.0 - u) * p.droop;
@@ -5748,7 +7288,94 @@ namespace engine::proctree::detail {
                 }
             }
 
-            const int forks = static_cast<int>(p.forks);
+            if (organShape == Shape::Redbud)
+                flowers(main, base, 1.19);
+            if (blossoms && profile.flower.wood != 0.0) {
+                std::function<double(double)> radiusAt = [&](double tt) {
+                    return 0.9 * taperRadius(radius, tt, 1);
+                };
+                inflorescences(main, profile.flower.wood, 0.16, 0.9, base,
+                               &radiusAt);
+            }
+
+            if (pillared && u < 0.5) {
+                for (int k = 0; k < 2; k++) {
+                    const math::Vec3 top =
+                        at(main, 0.16 + 0.34 * (k + propsRand()));
+                    const double footAngle = propsRand();
+                    math::Vec3 foot = radial(6.3 * footAngle)
+                                          .multiplyScalar(0.03 * h * propsRand());
+                    foot.add(top);
+                    foot.y = 0.0;
+                    const double girthV = propsRand();
+                    pillar(top, foot,
+                           p.radius * (0.08 + 0.3 * girthV * girthV));
+                }
+            }
+            if (banyan && u < 0.67) {
+                // Separate pendant roots from mature props that have reached
+                // the ground.
+                const math::Vec3 anchor = at(main, 0.44 + 0.43 * rng());
+                for (int k = 0; k < 4; k++) {
+                    const math::Vec3 top =
+                        k == 0 ? anchor : at(main, 0.42 + 0.57 * rng());
+                    const double drop =
+                        k == 0 ? top.y : top.y * (0.23 + rng() * 0.68);
+                    math::Vec3 foot = top.clone();
+                    foot.x += h * r() * 0.012;
+                    foot.y -= drop;
+                    foot.z += h * r() * 0.012;
+                    if (k == 0) {
+                        const double age = propsRand();
+                        const double girth = p.radius * (0.12 + 0.24 * age * age);
+                        limb(foot, top.clone().sub(foot), girth, 10, 10, 1, 0.0,
+                             0.55, false, nullptr, nullptr, "base", false);
+                        const JsRandom kept = rng;
+                        rng = propsRand;
+                        for (int q = 0; static_cast<double>(q) < 1.0 + 2.0 * age;
+                             q++) {
+                            const double sideAngle = 6.3 * propsRand();
+                            const double sideReach =
+                                girth * (1.0 + 0.7 * propsRand());
+                            const math::Vec3 side = foot.clone().addScaledVector(
+                                radial(sideAngle), sideReach);
+                            const double sideGirth =
+                                girth * (0.42 + 0.3 * propsRand());
+                            rng = propsRand;
+                            limb(side, top.clone().sub(side), sideGirth, 10, 7,
+                                 1, 0.0, 0.5, false, nullptr, nullptr, "base",
+                                 false);
+                            propsRand = rng;
+                        }
+                        if (!site) {
+                            for (int q = 0; q < 3; q++) {
+                                const math::Vec3 way =
+                                    radial(2.1 * q + 1.5 * propsRand());
+                                math::Vec3 start = foot.clone().addScaledVector(
+                                    way, 0.6 * girth);
+                                start.y = girth * (0.25 + 0.35 * propsRand());
+                                math::Vec3 reach = way.clone().multiplyScalar(
+                                    girth * (1.5 + 1.9 * propsRand()));
+                                reach.y = -1.1 * start.y;
+                                const double rootGirth =
+                                    girth * (0.13 + 0.1 * propsRand());
+                                rng = propsRand;
+                                limb(start, reach, rootGirth, 5, 6, 2, -0.12, 0.3);
+                                propsRand = rng;
+                            }
+                        }
+                        rng = kept;
+                    } else {
+                        limb(top, foot.sub(top), p.radius * 0.035, 10, 6, 1);
+                    }
+                }
+            }
+
+            const int forks = hasFork && forkResult.gum
+                                  ? std::max(1, static_cast<int>(math::jsRound(
+                                                    p.forks * (0.69 + 0.12 * r()))))
+                                  : static_cast<int>(p.forks);
+            const bool gumFork = hasFork && forkResult.gum;
             for (int f = 0; f < forks; f++) {
                 const double v = (f + 0.6 + r() * 0.31) / forks;
                 const double begin =
@@ -5759,7 +7386,8 @@ namespace engine::proctree::detail {
                     : (oak || gum || olive || banyan) ? 0.35
                                                      : 0.17;
                 const double forkStart =
-                    hasFork ? (formFill ? 0.19 : 0.43)
+                    gumFork ? (forkResult.last ? 0.04 : formFill ? 0.3 : 0.36)
+                    : hasFork ? (formFill ? 0.19 : 0.43)
                     : strIs(p.species, "Black Cherry") ? 0.66
                     : strIs(p.species, "Sassafras") ? 0.57
                     : crownHasForkStart ? crownForkStart
@@ -5770,11 +7398,14 @@ namespace engine::proctree::detail {
                 const math::Vec3 anchor = at(main, tAttach);
                 const double phi =
                     a + (f % 2 == 0 ? -1.0 : 1.0) *
-                            (nativeBoughs
-                                 ? (f == static_cast<int>(p.forks) - 1
-                                        ? r() * 0.12
-                                        : 0.48 + (1.0 - v) * 0.82 + r() * 0.21)
-                                 : 0.32 + (1.0 - v) * 1.19 + r() * 0.35);
+                            (gumFork
+                                 ? (f == forks - 1 ? 0.18 + 0.22 * r()
+                                                   : 0.52 + (1.0 - v) * 0.9 + 0.37 * r())
+                                 : nativeBoughs
+                                       ? (f == static_cast<int>(p.forks) - 1
+                                              ? r() * 0.12
+                                              : 0.48 + (1.0 - v) * 0.82 + r() * 0.21)
+                                       : 0.32 + (1.0 - v) * 1.19 + r() * 0.35);
                 double extension;
                 if (spruce)
                     extension = lateralHeight * (0.012 + 0.096 * (1.0 - u));
@@ -5843,7 +7474,11 @@ namespace engine::proctree::detail {
                 if (baobab) forkDir.y *= 1.37;
                 if (umbrella) forkDir.y = h * (0.93 + 0.026 * r()) - anchor.y;
                 if (willow) forkDir.y = extension * (0.33 + r() * 0.54);
-                if (hasFork)
+                if (gumFork)
+                    forkDir.y = extension *
+                                (0.3 + 0.6 * p.lift + 0.42 * r() +
+                                 (f == forks - 1 ? 0.1 : f % 2 ? 0.42 : -0.5));
+                else if (hasFork)
                     forkDir.y = extension *
                                 (0.68 + 0.63 * p.lift + 0.65 * r() -
                                  forkResult.edge * (0.47 + 0.41 * v));
@@ -5860,11 +7495,36 @@ namespace engine::proctree::detail {
                 if (hasShell && crownParasol != 0.0)
                     forkDir.y = math::jsMax(forkDir.y, 0.15 * extension);
                 const double forkWant = radius * (0.46 - 0.26 * v);
-                const double forkRad = math::jsMin(
-                    forkWant, childOriginCap(taperRadius(radius, tAttach, 1, p.tipRadius)));
+                const double forkRad = gumFork
+                                           ? childOriginCap(
+                                                 gumTipRadius(p, radius, tAttach, 1, 0.0),
+                                                 f == forks - 1 ? 0.66 : 0.42)
+                                           : math::jsMin(
+                                                 forkWant,
+                                                 childOriginCap(
+                                                     taperRadius(radius, tAttach, 1,
+                                                                 p.tipRadius)));
                 const double branchArch =
                     willow ? 0.23 : -0.047 + r() * 0.13;
                 const Path branch = limb(anchor, forkDir, forkRad, 6, 7, 2, branchArch);
+                if (babul || hingot || jujube) {
+                    const double len =
+                        h * (babul ? 0.009 : hingot ? 0.013 : 0.006);
+                    for (int n = 0; n < 3; n++) {
+                        const math::Vec3 node =
+                            at(branch, 0.33 + n * 0.24);
+                        for (double sign :
+                             (babul ? std::initializer_list<double>{-1.0, 1.0}
+                                    : std::initializer_list<double>{1.0})) {
+                            math::Vec3 spine =
+                                radial(phi + sign * (1.15 + 0.16 * r()));
+                            spine.y = 0.3 + 0.5 * r();
+                            limb(node, spine.multiplyScalar(len), len * 0.052,
+                                 2, 4, 3, 0.0, 0.0, babul, nullptr, nullptr,
+                                 nullptr, false);
+                        }
+                    }
+                }
                 const math::Vec3 cluster = at(branch, 0.59);
                 const double light = 0.68 + 0.39 * rng() + 0.27 * u;
                 if (spired && spruce && f >= forks - 2 &&
@@ -5879,17 +7539,20 @@ namespace engine::proctree::detail {
                     rng = savedRng;
                     leafRand = savedLeaf;
                 }
+                if (!cards && mixedFlowers && !fruit)
+                    flowers(branch, cluster, light + 0.18);
                 for (int m = 0; m < static_cast<int>(shoots); m++) {
                     const double slot = m;
                     const double along = (slot + 0.88 + r() * 0.115) / shoots;
                     const double location =
-                        (nativeBoughs && pineShoots)
-                            ? (m == static_cast<int>(shoots) - 1
-                                   ? 1.0
-                                   : 0.38 * along +
-                                         (0.62 * (std::floor(slot / 2.0) + 0.76)) /
-                                             std::ceil(shoots / 2.0))
-                            : along;
+                        gumFork ? 0.43 + 0.56 * along
+                                : (nativeBoughs && pineShoots)
+                                      ? (m == static_cast<int>(shoots) - 1
+                                             ? 1.0
+                                             : 0.38 * along +
+                                                   (0.62 * (std::floor(slot / 2.0) + 0.76)) /
+                                                       std::ceil(shoots / 2.0))
+                                      : along;
                     const double q = location;
                     const math::Vec3 origin = at(branch, q);
                     const double heading =
@@ -5900,12 +7563,15 @@ namespace engine::proctree::detail {
                                               : 0.62 + 0.46 * (1.0 - q) + r() * 0.25)
                                        : 1.2 + r() * 0.95);
                     const double len =
-                        (0.029 * lateralHeight + 0.28 * extension) *
-                        (1.0 + 0.42 * r()) *
-                        (spruce ? 0.18 + 0.69 * (1.0 - u)
-                         : cypress ? 0.44
-                         : redwood || bald || larch ? 0.21 + 0.71 * (1.0 - u)
-                                                    : tipScale);
+                        gumFork
+                            ? std::min(0.3 + 0.032 * h, 0.16 + 0.42 * extension) *
+                                  (0.82 + 0.33 * r())
+                            : (0.029 * lateralHeight + 0.28 * extension) *
+                                  (1.0 + 0.42 * r()) *
+                                  (spruce ? 0.18 + 0.69 * (1.0 - u)
+                                   : cypress ? 0.44
+                                   : redwood || bald || larch ? 0.21 + 0.71 * (1.0 - u)
+                                                              : tipScale);
                     math::Vec3 step =
                         radial(heading).multiplyScalar(len * (narrow ? 0.56 : 1.0));
                     step.y = len * (0.48 + 0.8 * r() - p.droop * 1.8) *
@@ -5913,6 +7579,17 @@ namespace engine::proctree::detail {
                     if (nativeBoughs) {
                         step.y *= 0.73;
                         step.y += len * (0.21 * q - (pineShoots ? 0.0 : 0.19));
+                    }
+                    if (nativeBoughs && strIs(p.species, "Rimu")) {
+                        step.multiplyScalar(0.62);
+                        step.y = -len * p.droop * (0.72 + 0.83 * q + 0.32 * v);
+                    }
+                    if (nativeBoughs && strIs(p.species, "Western Redcedar"))
+                        step.y -= len * p.droop * (0.87 - 0.54 * v);
+                    if (nativeBoughs && strIs(p.species, "Alaska Yellow Cedar")) {
+                        // Limp sprays hang from the boughs like a curtain.
+                        step.multiplyScalar(0.7);
+                        step.y = -len * (0.9 + 0.5 * v);
                     }
                     if (patula)
                         step.y = -h * p.droop * (0.026 + 0.134 * rng()) * (1.0 - 0.77 * u);
@@ -5946,12 +7623,20 @@ namespace engine::proctree::detail {
                     if (crownPlates != 0.0)
                         step.y =
                             len * (crownPlates * (0.4 + 1.6 * r()) + 0.6 * std::pow(u, 5.0));
+                    if (gumFork)
+                        step.y = -len * (0.25 + 0.83 * p.droop +
+                                         0.29 * (2.0 * rng() - 1.0));
                     if (chain) step.y -= 0.3 * len;
                     if (bald || redwood) step.y -= len * (0.31 - 0.21 * q);
                     if (dawn)
                         step.y = len * (0.56 * q - 0.9 * p.droop + 0.17 * u + 0.68 * r());
                     if (giant) step.y += len * (0.48 * q - 0.55 * (1.0 - u));
                     if (oak) step.y += len * (u * 0.39 - 0.175);
+                    if (jujube || hingot)
+                        step.y -= math::jsMin(
+                            origin.y * 0.6,
+                            h * p.droop * (0.035 + rng() * 0.15) * (1.0 - u)) *
+                                  (hingot ? 0.35 : 1.0);
                     if (swept) step.x += len * 0.64;
                     if (willow) {
                         step.y = -math::jsMin(
@@ -5975,8 +7660,13 @@ namespace engine::proctree::detail {
                         conifer ? 0.009 * math::jsMin(1.0, h / 13.0)
                                 : 0.0011 * scale,
                         radius * 0.061);
-                    const double shootRad = math::jsMin(
-                        shootWant, childOriginCap(taperRadius(forkRad, q, 2, p.tipRadius)));
+                    const double shootRad =
+                        gumFork
+                            ? math::jsMin(0.002 + 0.005 * math::jsMin(1.0, len),
+                                          gumTipRadius(p, forkRad, q, 2, 0.0) * 0.36)
+                            : math::jsMin(
+                                  shootWant,
+                                  childOriginCap(taperRadius(forkRad, q, 2, p.tipRadius)));
                     const Path shoot = limb(
                         origin, step, shootRad, willow || silverBirch ? 8 : 3, 3, 3,
                         willow ? 0.024
@@ -6005,6 +7695,9 @@ namespace engine::proctree::detail {
                             const double bs = scale * p.leafSize * (1.69 + 0.28 * j());
                             blade(point, axis, side, bs, cluster, light, width);
                         }
+                    } else if (gumFork) {
+                        spray(shoot, cluster, light, 1.22,
+                              sprayScale != 0.0 && !gumFlowers ? 0.24 : 0.61);
                     } else {
                         spray(shoot, cluster, light,
                               (tipSpray ? 0.59
@@ -6014,11 +7707,63 @@ namespace engine::proctree::detail {
                                   (0.4 + 0.6 * tipScale),
                               0.0, false, tipScale);
                     }
+                    if (fruit && !strIs(p.species, "Cannonball Tree")) {
+                        const double rate =
+                            strIs(p.species, "Annona crassiflora")
+                                ? 0.09
+                                : strIs(p.species, "Sweet Cherry Tree")
+                                      ? 0.3
+                                      : (p.shape == Shape::Citrus ? 0.26 : 0.19);
+                        if (leafRand() < p.density * rate) {
+                            const math::Vec3 top =
+                                at(shoot,
+                                   0.63 + 0.3 * leafRand());
+                            const double sz = p.leafSize * scale *
+                                              (1.04 + 0.14 * j());
+                            math::Vec3 dir{0.1 * j(), -1.0, 0.12 * j()};
+                            dir.normalize();
+                            const double az = leafRand() * math::kPi;
+                            for (double angle : {az, az + math::kPi / 2.0})
+                                blade(top, dir, radial(angle), sz, cluster,
+                                      light + 0.42, 0.49, true);
+                        }
+                    }
                     if (blossoms)
                         inflorescences(shoot, profile.flower.per,
                                        profile.flower.hasAlong ? profile.flower.along[0] : 0.88,
                                        profile.flower.hasAlong ? profile.flower.along[1] : 1.0,
                                        cluster, nullptr);
+                    if (babul && p.shape == Shape::Wattle && plumes) {
+                        if (p.density > 0.0 &&
+                            leafRand() < 0.38 * p.density) {
+                            const math::Vec3 tip = shoot.pts.back();
+                            const double size =
+                                h * responseBlade * 0.0065 *
+                                (1.0 + 0.24 * j());
+                            math::Vec3 direction = radial(heading);
+                            direction.addScaledVector(
+                                math::Vec3(0.0, 1.0, 0.0), 0.75).normalize();
+                            const int tiles = detail ? 1 : 2;
+                            for (int k = 0; k < tiles; k++) {
+                                const math::Vec3 side =
+                                    radial(heading + math::kPi / 2.0)
+                                        .applyAxisAngle(
+                                            direction,
+                                            (static_cast<double>(k) *
+                                             math::kPi) /
+                                                2.0);
+                                blade(tip, direction, side, size, cluster,
+                                      light + 0.42, 0.34, true);
+                            }
+                        }
+                    } else if (plumes &&
+                               leafRand() <
+                                   (p.shape == Shape::Silk ? 0.72 : 0.95)) {
+                        plume(shoot.pts.back(), cluster, light + 0.42);
+                    }
+                    if (organShape == Shape::Redbud ||
+                        (organShape == Shape::Raceme && (m % 2) == 0))
+                        flowers(shoot, cluster, light + 0.2);
                 }
             }
         }
@@ -6072,6 +7817,8 @@ namespace engine::proctree::detail {
             leafRand = savedLeaf;
         }
 
+        if (!crownShoots.empty()) openShoots();
+
         // ── blossoms at the apex ────────────────────────────────────────
         if (blossoms && profile.flower.apex != 0.0) {
             const double from = profile.flower.hasApexAt ? profile.flower.apexAt[0]
@@ -6079,11 +7826,49 @@ namespace engine::proctree::detail {
             const double to = profile.flower.hasApexAt ? profile.flower.apexAt[1]
                                                        : 0.965;
             std::function<double(double)> radiusAt = [&](double tt) {
-                return 0.8 * taperRadius(p.radius, tt, 0, p.tipRadius);
+                return 0.8 * taperRadius(p.radius, tt, 0);
             };
             for (const Path& line : leaders)
                 inflorescences(line, profile.flower.apex, from, to, line.pts.front(),
                                &radiusAt);
+        }
+        if (blossoms && profile.flower.trunk != 0.0) {
+            std::function<double(double)> radiusAt = [&](double tt) {
+                return 0.94 * taperRadius(p.radius, tt, 0);
+            };
+            inflorescences(trunkPath, profile.flower.trunk, 0.03, 0.62,
+                           trunkPath.pts.front(), &radiusAt);
+        }
+        if (!drawnTrunk && fruit && strIs(p.species, "Cannonball Tree") &&
+            reproductive) {
+            const int stalks = 30;
+            for (int i = 0; i < stalks; i++) {
+                const double angle = i * 2.4;
+                const math::Vec3 foot = at(
+                    trunkPath, 0.15 + (0.49 * (i + 0.5)) / stalks);
+                math::Vec3 offset = radial(angle);
+                offset.multiplyScalar(
+                    p.radius * (1.52 + 0.14 * (i % 3)));
+                offset.y = -p.radius * (0.71 + 0.76 * (i % 4));
+                const Path stalkPath = limb(foot, offset,
+                                            p.radius * 0.062, 6, 4, 1,
+                                            0.22, 0.76);
+                const math::Vec3 tip = stalkPath.pts.back();
+                if (static_cast<double>((i * 17) % stalks) >=
+                    p.density * 24.0)
+                    continue;
+                const int planes = detail ? 1 : 2;
+                for (int plane = 0; plane < planes; plane++) {
+                    const math::Vec3 dir{0.0, -1.0, 0.0};
+                    const double size =
+                        p.radius * (0.692 + 0.118 * j());
+                    const math::Vec3 side =
+                        radial(angle +
+                               (static_cast<double>(plane) * math::kPi) /
+                                   2.0);
+                    blade(tip, dir, side, size, foot, 1.1, 0.49, true);
+                }
+            }
         }
 
         // ── canopy shading ──────────────────────────────────────────────
@@ -6093,6 +7878,211 @@ namespace engine::proctree::detail {
             foliage.pos, static_cast<size_t>(foliage.count) * 3u,
             static_cast<size_t>(bladeStride), h, canopyLeafScale * canopyLeafScale * 0.48);
         peelBark();
+        {
+            struct Armour {
+                const char* species;
+                double count;
+                double needles;
+                double width;
+                double length;
+                double top;
+                double tone[3];
+            };
+            static const Armour kArmour[] = {
+                {"Knob Thorn", 74, 0, 0.036, 0.06, 0.62, {0.92, 0.86, 0.8}},
+                {"Small Knobwood", 64, 0, 0.026, 0.046, 0.66, {1.02, 0.98, 0.93}},
+                {"Sacred Coral Tree", 34, 0, 0.018, 0.026, 0.7, {0.72, 0.68, 0.64}},
+                {"Ceiba insignis", 120, 0, 0.021, 0.037, 0.8, {0.75, 0.72, 0.68}},
+                {"Peach Palm", 560, 28, 0.0035, 0.062, 0.94, {0.2, 0.18, 0.17}},
+                {"Bactris major", 330, 15, 0.0028, 0.05, 0.93, {0.24, 0.2, 0.18}},
+            };
+            const Armour* armour = nullptr;
+            for (const Armour& entry : kArmour)
+                if (strIs(p.species, entry.species)) {
+                    armour = &entry;
+                    break;
+                }
+            const double barkDev =
+                p.barkDevelopment != 0.0 ? p.barkDevelopment : 1.0;
+            if (armour != nullptr && p.asset == Asset::None &&
+                !grids.empty() && grids[0].rows >= 10u && barkDev >= 0.3) {
+                JsRandom thornRng(seed + 50311u);
+                const double segments = static_cast<double>(grids[0].rows);
+                const double sides = static_cast<double>(grids[0].cols);
+                const double amount = math::jsRound(
+                    armour->count *
+                    (p.detail == Detail::Closeup ? 1.0 : 0.6));
+                math::Color shade;
+                shade.setRGB(armour->tone[0], armour->tone[1], armour->tone[2]);
+                auto readArr = [&](const std::vector<float>& arr,
+                                   uint32_t idx) {
+                    math::Vec3 v;
+                    v.fromArray(arr.data(), 3u * idx);
+                    return v;
+                };
+                const double reach = trunk.reach;
+                for (int i = 0; i < static_cast<int>(amount); i++) {
+                    const double tIdent =
+                        armour->needles != 0.0
+                            ? (std::floor(static_cast<double>(i) /
+                                          armour->needles) +
+                               0.5 + 0.1 * thornRng()) /
+                                  std::ceil(amount / armour->needles)
+                            : (static_cast<double>(i) + thornRng()) / amount;
+                    const double along =
+                        (segments / reach) * armour->top *
+                        (0.02 + 0.98 * tIdent);
+                    const int row = static_cast<int>(std::min(
+                        segments - 1.0, std::floor(along)));
+                    const int side = static_cast<int>(
+                        std::floor(thornRng() * sides));
+                    const uint32_t a = static_cast<uint32_t>(
+                        row * (static_cast<int>(sides) + 1) + side);
+                    const double f = along - static_cast<double>(row);
+                    const double g = thornRng();
+                    if (along > segments) continue;
+                    auto mixArr = [&](const std::vector<float>& arr) {
+                        math::Vec3 low = readArr(arr, a);
+                        low.lerp(readArr(arr, a + 1u), g);
+                        math::Vec3 high =
+                            readArr(arr, a + static_cast<uint32_t>(sides) + 1u);
+                        high.lerp(readArr(arr,
+                                          a + static_cast<uint32_t>(sides) + 2u),
+                                  g);
+                        low.lerp(high, f);
+                        return low;
+                    };
+                    const math::Vec3 point = mixArr(wood.pos);
+                    const math::Vec3 normal = mixArr(wood.nor).normalize();
+                    math::Vec3 axis = readArr(
+                        wood.pos, a + static_cast<uint32_t>(sides) + 1u);
+                    axis.sub(readArr(wood.pos, a)).normalize();
+                    math::Vec3 across;
+                    across.crossVectors(axis, normal);
+                    across.normalize();
+                    const double size = 0.6 + 0.7 * thornRng();
+                    const double uu = static_cast<double>(wood.uv[2u * a]);
+                    const double vv =
+                        static_cast<double>(wood.uv[2u * a + 1u]);
+                    const bool needles = armour->needles != 0.0;
+                    const int cols = needles ? 2 : 6;
+                    const int rows = needles ? 1 : 2;
+                    const double lean = needles
+                                            ? 0.55 * (thornRng() - 0.6)
+                                            : 0.12 * thornRng();
+                    math::Vec3 tip = normal;
+                    tip.addScaledVector(axis, lean);
+                    tip.addScaledVector(across,
+                                         needles ? 0.5 * (thornRng() - 0.5)
+                                                 : 0.0);
+                    grids.push_back(LodGrid{
+                        static_cast<uint32_t>(rows),
+                        static_cast<uint32_t>(cols), 4u});
+                    branches.push_back(0.0f);
+                    branches.push_back(static_cast<float>(along / segments));
+                    branches.push_back(0.0f);
+                    for (int j = 0; j <= rows; j++) {
+                        const double q =
+                            static_cast<double>(j) / static_cast<double>(rows);
+                        const double girth =
+                            armour->width * size *
+                            (needles
+                                 ? 1.0 - 0.9 * q
+                                 : (j == 0 ? 1.15
+                                    : j == 1 ? 0.62
+                                             : 0.05));
+                        const double reachF =
+                            armour->length * size *
+                            (needles ? q
+                                     : (j == 0 ? -0.1
+                                        : j == 1 ? 0.34
+                                                 : 1.0));
+                        for (int k = 0; k <= cols; k++) {
+                            const double angle =
+                                (static_cast<double>(k) * 2.0 * math::kPi) /
+                                static_cast<double>(cols);
+                            math::Vec3 out = across;
+                            out.multiplyScalar(std::cos(angle));
+                            out.addScaledVector(axis, std::sin(angle));
+                            math::Vec3 n = out;
+                            n.addScaledVector(normal, 0.6).normalize();
+                            math::Vec3 at = point;
+                            at.addScaledVector(tip, reachF);
+                            at.addScaledVector(out, girth);
+                            wood.vertex(at, n, uu + 0.03 * k, vv + 0.04 * j,
+                                        shade);
+                            const uint32_t cur = wood.count - 1u;
+                            if (j && k)
+                                wood.quad(
+                                    cur - static_cast<uint32_t>(cols) - 2u,
+                                    cur - static_cast<uint32_t>(cols) - 1u, cur,
+                                    cur - 1u);
+                        }
+                    }
+                }
+            }
+            if (strIs(p.species, "Sandbox Tree") && p.asset == Asset::None &&
+                p.habit != Habit::Sapling) {
+                const double amount = math::jsRound(
+                    1500.0 * (p.detail == Detail::Closeup ? 1.0 : 0.5));
+                if (amount > 0.0) {
+                    JsRandom spikeRng(seed + 90127u);
+                    const math::Vec3 up{0.0, 1.0, 0.0};
+                    const double rows =
+                        static_cast<double>(trunk.path.size()) - 1.0;
+                    const double sides = static_cast<double>(trunk.sides);
+                    math::Color shade;
+                    shade.setRGB(0.3, 0.27, 0.25);
+                    for (int i = 0; i < static_cast<int>(amount); i++) {
+                        const double place =
+                            1.0 + (rows / trunk.reach) * 0.8 *
+                                      std::pow(spikeRng(), 1.2);
+                        const double row = std::min(rows - 2.0, place);
+                        SurfaceSample ss;
+                        surface(trunk, row, spikeRng() * (sides - 0.01), false,
+                                ss);
+                        const math::Vec3 out = ss.normal.clone().normalize();
+                        math::Vec3 side{-out.z, 0.0, out.x};
+                        side.normalize();
+                        math::Vec3 rise;
+                        rise.crossVectors(out, side);
+                        const double size =
+                            p.radius * (0.036 + 0.036 * spikeRng());
+                        if (trunk.reach < 1.0 && place > row) continue;
+                        grids.push_back(LodGrid{1u, 3u, 4u});
+                        branches.push_back(0.0f);
+                        branches.push_back(
+                            static_cast<float>(row / rows));
+                        branches.push_back(0.0f);
+                        (void)up;
+                        for (int j = 0; j < 2; j++) {
+                            for (int k = 0; k <= 3; k++) {
+                                const double ang =
+                                    (static_cast<double>(k) * 2.0 * math::kPi) /
+                                    3.0;
+                                math::Vec3 normal = side;
+                                normal.multiplyScalar(std::cos(ang));
+                                normal.addScaledVector(rise, std::sin(ang));
+                                math::Vec3 point = ss.pos;
+                                point.addScaledVector(
+                                    normal, j ? 0.04 * size : size);
+                                point.addScaledVector(
+                                    out, j ? 2.6 * size : -0.3 * size);
+                                point.y = math::jsMax(0.001, point.y);
+                                normal.addScaledVector(out, 0.45).normalize();
+                                wood.vertex(point, normal,
+                                            static_cast<double>(k) / 24.0,
+                                            static_cast<double>(j) / 12.0,
+                                            shade);
+                                const uint32_t id = wood.count - 1u;
+                                if (j && k)
+                                    wood.quad(id - 5u, id - 4u, id, id - 1u);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         /* Tip faces after every grid: planar UV / tip normals, side ring untouched. */
         for (const TipPending& tip : tipPending) {
             const uint32_t tipStart = wood.count;
@@ -6173,7 +8163,7 @@ namespace engine::proctree::detail {
             (g.shrubProfileRec != nullptr &&
              RecView{g.shrubProfileRec, ""}.flag("anchorShoots"));
         model.bladeStride = 0;
-        model.bladeCols = 0;
+        model.bladeCols = g.paddle ? static_cast<uint32_t>(g.bladeCols) : 0u;
         if (g.fruitClusters.present) {
             model.clusterGrids = &g.fruitClusters.grids;
             model.clusterMounts = &g.fruitClusters.mounts;

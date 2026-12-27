@@ -26,7 +26,34 @@ typedef struct PropPushConstants {
     float swayFactor;   // 0..1, how much this species sways in wind
     float lodRole;      // 0 near, 1 far, 2 always, 3 far2, 4 far-only
     float playerPush;   // 0..1, reaction to the player brushing past (0 = trees)
+    // Mineral / crystal material (see PROPS_VARIANT_FLAG_MINERAL).
+    float mineralClarity; // 0..1 crystal clarity
+    float mineralMetal;   // 0..1 metalness factor
+    float mineralRough;   // 0..1 roughness factor
+    u32   flags;          // PROPS_VARIANT_FLAG_* bits (fragment material branch)
+    u32   pad;            // std430 block rounds up to 16-byte alignment
 } PropPushConstants;
+static_assert(sizeof(PropPushConstants) == 64, "PropPushConstants must be 64 bytes");
+
+static PropPushConstants propsPushFromVariant(const PropVariantRange* v) {
+    PropPushConstants pc = {};
+    pc.boundsMin[0]       = v->boundsMin[0];
+    pc.boundsMin[1]       = v->boundsMin[1];
+    pc.boundsMin[2]       = v->boundsMin[2];
+    pc.boundsMin[3]       = 0.0f;
+    pc.boundsMax[0]       = v->boundsMax[0];
+    pc.boundsMax[1]       = v->boundsMax[1];
+    pc.boundsMax[2]       = v->boundsMax[2];
+    pc.boundsMax[3]       = 0.0f;
+    pc.swayFactor         = v->swayFactor;
+    pc.lodRole            = (float)v->lodRole;
+    pc.playerPush         = v->playerPush;
+    pc.mineralClarity     = v->mineralClarity;
+    pc.mineralMetal       = v->mineralMetal;
+    pc.mineralRough       = v->mineralRough;
+    pc.flags              = v->flags;
+    return pc;
+}
 
 // Same data as PropPushConstants plus the active cascade index, for the CSM
 // shadow pipe.  Must match the GLSL `PropShadowPush` block (std430).
@@ -99,7 +126,7 @@ static std::vector<PropVariantRange> variants;
 // table is replaced.  The render loop resolves one row per range; the linear
 // scan this replaces cost ~86 comparisons per range per pass on a props scene
 // with ~1000 ranges.  32 species * 32 variants covers the game's tables
-// (AZGAAR_PROP_COUNT = 30, kTreeVariants = 32).
+// (AZGAAR_PROP_COUNT = 31, kTreeVariants = 32).
 static const u32 kPropLookupSpecies = 32;
 static const u32 kPropLookupVariants = 32;
 static std::vector<i32> variantLookup;
@@ -1016,13 +1043,7 @@ static void drawGlobalSet(VulkanCommand* cmd, PropGpuGlobal* g, const vec4* cull
 
         if (v != lastVariant) {
             if (!forShadow) {
-                PropPushConstants pc = {
-                    .boundsMin  = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
-                    .boundsMax  = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
-                    .swayFactor = v->swayFactor,
-                    .lodRole    = (float)v->lodRole,
-                    .playerPush = v->playerPush,
-                };
+                PropPushConstants pc = propsPushFromVariant(v);
                 vulkanPush(cmd, pipe, sizeof(pc), &pc);
             } else {
                 PropShadowPushConstants spc = {
@@ -1135,13 +1156,7 @@ void VulkanAzgaarPropsPass::update() {
             if (!v || v->indexCount == 0) continue;
 
             if (v != lastVariant) {
-                PropPushConstants pc = {
-                    .boundsMin  = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
-                    .boundsMax  = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
-                    .swayFactor = v->swayFactor,
-                    .lodRole    = (float)v->lodRole,
-                    .playerPush = v->playerPush,
-                };
+                PropPushConstants pc = propsPushFromVariant(v);
                 vulkanPush(cmd, &pipe, sizeof(pc), &pc);
                 lastVariant = v;
             }
@@ -1352,13 +1367,7 @@ void vulkanAzgaarPropsDrawPrepass(void) {
             if (v->species == 27u || v->species == 28u) continue;
 
             if (v != lastVariant) {
-                PropPushConstants pc = {
-                    .boundsMin  = {v->boundsMin[0], v->boundsMin[1], v->boundsMin[2], 0.0f},
-                    .boundsMax  = {v->boundsMax[0], v->boundsMax[1], v->boundsMax[2], 0.0f},
-                    .swayFactor = v->swayFactor,
-                    .lodRole    = (float)v->lodRole,
-                    .playerPush = v->playerPush,
-                };
+                PropPushConstants pc = propsPushFromVariant(v);
                 vulkanPush(cmd, &prepassPipe, sizeof(pc), &pc);
                 lastVariant = v;
             }

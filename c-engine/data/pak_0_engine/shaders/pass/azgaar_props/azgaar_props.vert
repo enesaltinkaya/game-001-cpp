@@ -34,6 +34,11 @@ layout(push_constant) uniform PropPush {
     float swayFactor; // 0..1, how much this species sways
     float  lodRole;    // 0 near, 1 far, 2 always, 3 far2, 4 far-only
     float playerPush; // 0..1, reaction to the player brushing past (0 = trees)
+    float mineralClarity; // crystal clarity (fragment mineral material)
+    float mineralMetal;   // metalness factor
+    float mineralRough;   // roughness factor
+    uint  flags;          // PROPS_VARIANT_FLAG_* bits
+    uint  pad;            // std430 block alignment
 } pc;
 
 layout(location = 0) out vec3 outWorldPos;

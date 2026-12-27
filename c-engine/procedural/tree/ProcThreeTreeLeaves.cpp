@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -86,15 +89,20 @@ namespace engine::proctree::detail {
                                0.27 * std::exp(-std::pow(f - 0.55, 2.0) * 137.0);
                 }
             } else if (same(form, "lobed")) {
-                const double count = profile.lobes.value_or(2.0);
-                const double dip = std::pow(
-                    0.5 + 0.5 * std::cos((f - 0.175 * x - 0.031 * side) * math::kPi *
-                                             2.0 * count +
-                                         0.54 +
-                                         0.25 * std::sin(18.0 * f + variant)),
-                    2.65);
-                outline = 0.91 * std::pow(arch, 0.51) *
-                          (1.0 - profile.depth.value_or(0.49) * dip);
+                if (same(profile.form, "mixed")) {
+                    outline = 0.61 * std::pow(arch, 0.56) +
+                              0.38 * std::exp(-std::pow(f - 0.46, 2.0) * 98.0) -
+                              0.22 * std::exp(-std::pow(f - 0.57, 2.0) * 111.0);
+                } else {
+                    const double count = profile.lobes.value_or(2.0);
+                    const double dip = std::pow(
+                        0.5 + 0.5 * std::cos((f - 0.175 * x - 0.031 * side) * math::kPi *
+                                                 2.0 * count +
+                                             0.54 + 0.25 * std::sin(18.0 * f + variant)),
+                        2.65);
+                    outline = 0.91 * std::pow(arch, 0.51) *
+                              (1.0 - profile.depth.value_or(0.49) * dip);
+                }
             }
 
             const char* blade = profile.blade;
@@ -172,6 +180,53 @@ namespace engine::proctree::detail {
             } else if (same(blade, "Quaking Aspen")) {
                 outline = 0.91 * std::pow(arch, 0.45) * (1.16 - 0.38 * f) *
                           (1.0 - 0.49 * std::pow(f, 6.0));
+            }
+
+            /* plants/countries/new-zealand/giants-models.js giantForms. */
+            auto saw = [](double v) { return v - std::floor(v); };
+            if (same(form, "redBeech")) {
+                const double body =
+                    0.93 * std::pow(std::sin(math::kPi * sat(f)), 0.5) * (1.12 - 0.26 * f);
+                const double tooth =
+                    saw((f - 0.09 * x) * 6.6 + 0.21 * side + 0.13 * variant);
+                outline = body *
+                          (1.0 - (0.24 + 0.05 * std::sin(5.0 * f + variant)) * tooth *
+                                     sat(6.0 * f) * (1.05 - 0.3 * f));
+            } else if (same(form, "hardBeech")) {
+                const double body =
+                    0.92 * std::pow(std::sin(math::kPi * sat(0.02 + 0.93 * f)), 0.44) *
+                    (0.95 + 0.12 * f);
+                const double wave =
+                    std::pow(std::sin(math::kPi * saw(f * 9.0 + 0.18 * side + 0.1 * variant)),
+                             0.7);
+                outline = body * (1.0 - 0.105 * (1.0 - wave) * sat(5.0 * f));
+            } else if (same(form, "mountainBeech")) {
+                outline = 0.94 * std::pow(std::min(1.0, f / 0.16), 0.5) *
+                          std::pow(1.0 - std::pow(sat((f - 0.12) / 0.88), 1.45), 0.92);
+            } else if (same(form, "blackBeech")) {
+                outline = 0.93 * std::pow(std::sin(math::kPi * sat(f)), 0.37);
+            } else if (same(form, "celery")) {
+                const double wedge =
+                    0.97 * std::pow(std::min(1.0, f / (0.66 + 0.04 * side)), 1.12);
+                const double top = std::pow(sat((1.0 - f) / 0.3), 0.55);
+                const double lobe = saw(f * 4.4 + 0.24 * side + 0.17 * variant);
+                outline = std::min(wedge, 0.97 * top) *
+                          (1.0 - 0.46 * std::pow(lobe, 1.3) * sat((f - 0.24) * 4.0));
+            } else if (same(form, "toatoa")) {
+                const double body =
+                    0.95 * std::pow(std::min(1.0, f / 0.64), 0.95) *
+                    std::pow(sat((1.0 - f) / 0.36), 0.42);
+                const double lobe =
+                    0.5 - 0.5 * std::cos(2.0 * math::kPi *
+                                        (f * 4.2 + 0.2 * side + 0.21 * variant));
+                outline = body * (1.0 - 0.24 * lobe * lobe * sat((f - 0.34) * 5.0));
+            } else if (same(form, "rewarewa")) {
+                const double body =
+                    0.94 * std::pow(std::min(1.0, f / 0.2), 0.75) *
+                    std::pow(sat((1.0 - f) / 0.17), 0.52);
+                outline = body *
+                          (1.0 - 0.25 * saw(f * 12.0 + 0.31 * side + 0.13 * variant) *
+                                     sat((f - 0.08) * 7.0));
             }
 
             if (blade != nullptr && same(form, "lance")) {
@@ -494,6 +549,37 @@ namespace engine::proctree::detail {
         /* foliage.js needles2(). */
         void needles2(const Profile& profile, double x, double v, double side,
                       double variant, LeafSample& out) {
+            if (profile.jointed.value_or(false)) {
+                /* Jointed branchlets diverge at successive nodes along the central shoot. */
+                const double phase =
+                    profile.joints.value_or(11.0) * v * 2.0 * math::kPi;
+                double distance = x;
+                double node = phase;
+                for (int twig = 0; twig < 6; twig++) {
+                    const double seed =
+                        4.83 * twig + side * 1.21 + variant;
+                    const double start =
+                        0.066 + 0.106 * twig + 0.031 * std::sin(seed);
+                    const double t =
+                        (v - start) / (0.664 - 0.062 * twig + 0.11 * std::sin(2.0 * seed));
+                    if (t <= 0.0 || t >= 1.0) continue;
+                    const double spread =
+                        0.861 - 0.088 * twig + 0.085 * std::cos(seed);
+                    const double axis =
+                        t * (spread + 0.187 * (1.0 - t) +
+                             0.047 * std::sin(4.0 * t + seed));
+                    if (std::fabs(x - axis) < distance) {
+                        distance = std::fabs(x - axis);
+                        node = phase + seed;
+                    }
+                }
+                const double joint =
+                    std::pow(0.5 + 0.5 * std::cos(node), 7.0);
+                out.alpha = v > 0.0 &&
+                            distance < (0.023 + 0.014 * joint) * sat((1.0 - v) * 23.0);
+                out.vein = 0.29 + 0.61 * joint;
+                return;
+            }
             if (profile.scales.value_or(false)) {
                 const double rows = profile.rows.value_or(7.0);
                 const double phase =
@@ -545,13 +631,17 @@ namespace engine::proctree::detail {
                 if (id < 0.0 || id >= pairs) continue;
                 const double jitter =
                     std::sin(13.53 * id + 22.7 * static_cast<double>(j) + variant + side);
+                const bool blunt = profile.blunt.value_or(false);
                 const double length =
-                    (0.792 + 0.158 * jitter) *
+                    (0.792 + (blunt ? 0.2 : 0.158) * jitter) *
                     (0.66 + 0.34 * std::sin(math::kPi * (id + 0.5) / pairs));
                 if (x > length) continue;
                 const double d = std::fabs(local - id + 0.26 * jitter * x +
                                            0.105 * std::sin(5.7 * id + variant));
-                const double endWidth = sat((length - x) * 8.0 + 0.03);
+                const double endWidth =
+                    profile.blunt.value_or(false)
+                        ? std::sqrt(sat((length - x) * 26.0))
+                        : sat((length - x) * 8.0 + 0.03);
                 const double width =
                     profile.thin.value_or(1.0) *
                     (tuft == 1.0 ? 0.37 : tuft == 2.0 ? 0.237 : 0.12) * endWidth;
@@ -592,6 +682,12 @@ namespace engine::proctree::detail {
         inline LeafMark markLeaf(const char* kind, double x, double side, double f,
                                  double outline, int variant, double alpha) {
             LeafMark m;
+            auto tinted = [&](double amount, double r, double g, double b) {
+                m.amount = amount;
+                m.tint[0] = r;
+                m.tint[1] = g;
+                m.tint[2] = b;
+            };
             if (same(kind, "horopito")) {
                 const double s = x * side;
                 const double wave =
@@ -599,10 +695,8 @@ namespace engine::proctree::detail {
                     0.38 * markBlotches(s * 8.0, f * 13.0, 5.0 + variant);
                 const double rim = sat((x / math::jsMax(0.05, outline) - 0.62) * 2.4);
                 const double share = variant % 2 ? 0.11 : -0.12;
-                m.amount = 0.92 * sat((wave + 0.36 * rim + share - 0.68) * 7.0);
-                m.tint[0] = 0.72;
-                m.tint[1] = 0.13;
-                m.tint[2] = 0.17;
+                tinted(0.92 * sat((wave + 0.36 * rim + share - 0.68) * 7.0), 0.72,
+                       0.13, 0.17);
             } else if (same(kind, "kawakawa")) {
                 static const double bites[2][9][3] = {
                     {{-0.5, 0.34, 0.085}, {0.42, 0.27, 0.06}, {0.58, 0.47, 0.1},
@@ -631,21 +725,17 @@ namespace engine::proctree::detail {
                                 std::fabs(angle - 0.42 - 0.12 * reach)),
                     math::jsMin(std::fabs(angle - 0.92 - 0.2 * reach),
                                 std::fabs(angle - 1.55)));
-                m.amount = 0.55 * std::exp(-rib * reach * 46.0) * sat(1.3 - reach);
-                m.tint[0] = 0.76;
-                m.tint[1] = 0.82;
-                m.tint[2] = 0.44;
+                tinted(0.55 * std::exp(-rib * reach * 46.0) * sat(1.3 - reach), 0.76,
+                       0.82, 0.44);
             } else if (same(kind, "slim")) {
                 const double edge =
                     0.5 * std::pow(std::sin(math::kPi * math::jsMin(1.0, 0.04 + 0.96 * f)),
                                    0.62) *
                     (0.8 + 0.36 * f);
                 m.alpha = (f > 0.0 && f < 1.0 && x < math::jsMax(edge, 0.03)) ? 1.0 : 0.0;
-                m.amount = math::jsMax(0.5 * std::exp(-x * 60.0),
-                                       variant == 3 ? 0.4 * sat(1.6 * f - 0.7) : 0.0);
-                m.tint[0] = 0.78;
-                m.tint[1] = 0.68;
-                m.tint[2] = 0.34;
+                tinted(math::jsMax(0.5 * std::exp(-x * 60.0),
+                                   variant == 3 ? 0.4 * sat(1.6 * f - 0.7) : 0.0),
+                       0.78, 0.68, 0.34);
             } else if (same(kind, "rangiora")) {
                 const double q =
                     f * 3.3 + 0.24 * side + 0.31 * variant - 0.35 * x;
@@ -660,12 +750,182 @@ namespace engine::proctree::detail {
                      (x < 0.026 && f < 0.4))
                         ? 1.0
                         : 0.0;
-                m.amount = 0.5 * std::exp(-x * 34.0);
-                m.tint[0] = 0.78;
-                m.tint[1] = 0.82;
-                m.tint[2] = 0.62;
+                tinted(0.5 * std::exp(-x * 34.0), 0.78, 0.82, 0.62);
+            } else if (same(kind, "ferox")) {
+                const double count = 9.0;
+                const double along =
+                    f * count + (side > 0.0 ? 0.42 : 0.0) + 0.13 * variant;
+                const double step = along - std::floor(along);
+                const double hook =
+                    f > 0.07 && f < 0.95
+                        ? std::max(0.0, 1.0 - step * 2.5) * (0.55 + 0.45 * f)
+                        : 0.0;
+                const double club = 0.2 * std::exp(-std::pow((f - 0.9) / 0.09, 2.0));
+                const double body = (0.32 + 0.1 * f + club) *
+                                    std::pow(sat(f * 14.0), 0.5) *
+                                    std::pow(sat((1.0 - f) * 16.0), 0.6);
+                m.alpha = x < body + std::min(0.36, 0.52 * hook) ? 1.0 : 0.0;
+                const double rib = sat((0.135 - x) * 14.0);
+                const double spot =
+                    sat((0.36 - std::fabs(step - 0.72) * 6.0) * 4.0) *
+                    sat((x - body * 0.45) * 9.0);
+                if (rib > 0.0) tinted(0.9 * rib, 0.72, 0.42, 0.13);
+                else tinted(0.75 * spot, 0.63, 0.6, 0.42);
+            } else if (same(kind, "akiraho")) {
+                const double wave =
+                    std::sin(22.0 * f + 1.6 * variant + (side > 0.0 ? 0.0 : 1.9));
+                m.alpha =
+                    x < 0.95 * std::pow(std::sin(math::kPi * math::jsMin(1.0, 0.03 + 0.97 * f)),
+                                        0.42) *
+                            (1.0 + 0.02 * wave)
+                        ? 1.0
+                        : 0.0;
+                m.light = 1.0 + 0.2 * wave * std::pow(x, 1.6);
+                tinted(0.5 * std::exp(-x * 26.0), 0.8, 0.82, 0.5);
+            } else if (same(kind, "holly")) {
+                const double q =
+                    9.0 * f + 0.45 * (side > 0.0 ? 1.0 : 0.0) + 0.2 * variant;
+                const double cusp = std::fabs(2.0 * (q - std::floor(q)) - 1.0);
+                const double body =
+                    std::pow(std::sin(math::kPi * math::jsMin(1.0, 0.05 + 0.95 * f)),
+                             0.55) *
+                    (1.1 - 0.42 * f);
+                m.alpha = x < 0.9 * body * (0.72 + 0.34 * std::pow(cusp, 2.6)) ? 1.0 : 0.0;
+                m.light = 1.0 + 0.26 * (cusp - 0.45) * x;
+                const double rib = q - x * 1.4;
+                tinted(std::max(0.6 * std::exp(-x * 30.0),
+                                0.2 * std::exp(-std::fabs(rib - math::jsRound(rib)) * 16.0)),
+                       0.82, 0.86, 0.68);
+            } else if (same(kind, "kaikomako")) {
+                const double q = (f - 0.5) / 0.145 + (side > 0.0 ? 0.35 : 0.0);
+                const double notch =
+                    f > 0.52 && f < 0.95
+                        ? std::pow(std::fabs(std::cos(math::kPi * q)), 7.0)
+                        : 0.0;
+                m.alpha =
+                    x < 0.95 *
+                            std::pow(std::sin(math::kPi * math::jsMin(1.0, 0.03 + 0.95 * std::pow(f, 1.35))),
+                                     0.62) *
+                            (1.0 - 0.2 * notch)
+                        ? 1.0
+                        : 0.0;
+                tinted(0.6 * std::exp(-x * 30.0), 0.78, 0.84, 0.42);
+            } else if (same(kind, "kowhai")) {
+                const double pairs = 14.0, pitch = 0.062;
+                const double q =
+                    (f - 0.07 - 0.03 * x) / pitch - (side > 0.0 ? 0.3 : 0.0);
+                const double row =
+                    std::min(pairs - 1.0, std::max(0.0, math::jsRound(q)));
+                const double reach =
+                    0.96 - 0.34 * std::pow(std::fabs(row / (pairs - 1.0) - 0.42), 1.5) * 2.0 +
+                    0.04 * std::sin(row * 5.0 + variant);
+                const double t = (x - 0.05) / (reach - 0.05);
+                const double d = std::fabs(q - row);
+                const bool bladeShape =
+                    t > 0.0 && t < 1.0 &&
+                    d < 0.33 * std::pow(
+                                  std::sin(math::kPi * math::jsMin(1.0, 0.04 + 0.96 * t)),
+                                  0.42);
+                const double apex = (f - 0.9) / 0.09;
+                const bool tip =
+                    apex > 0.0 && apex < 1.0 &&
+                    x < 0.17 * std::pow(std::sin(math::kPi * apex), 0.6);
+                const bool axis = x < 0.028 && f < 0.91;
+                m.alpha = bladeShape || tip || axis ||
+                                  (t > -1.0 && t <= 0.0 && d < 0.07)
+                              ? 1.0
+                              : 0.0;
+                m.light = 1.04 - 0.16 * t;
+                tinted(axis ? 0.6 : 0.4 * std::exp(-d * 26.0), 0.8, 0.78, 0.4);
+            } else if (same(kind, "kanuka")) {
+                const double u = x * side * 0.34;
+                double a = 0.0;
+                bool wood = false, white = false, eye = false;
+                double tone = 1.0;
+                for (int i = 0; i < 13; i++) {
+                    double along = 0.0, across = 0.0, length = 0.0;
+                    const double sign = i % 2 ? 1.0 : -1.0;
+                    if (i == 0) {
+                        along = f;
+                        across = u;
+                        length = 0.985;
+                    } else {
+                        const double y0 =
+                            0.02 + 0.066 * i + 0.02 * markCell(i, variant, 3.0);
+                        length =
+                            (0.4 - 0.021 * i) * (0.86 + 0.24 * markCell(i, variant, 5.0));
+                        const double s = u * sign, v = f - y0;
+                        if (s < -0.04 || v < -0.05 || v > length + 0.03) continue;
+                        const double bow = 0.74 * v - 0.62 * v * v / length;
+                        along = v * 1.18;
+                        across = (s - bow) * 0.85;
+                        length *= 1.1;
+                    }
+                    if (along < 0.0 || along > length) continue;
+                    const double near = std::fabs(across);
+                    if (near < 0.0026) {
+                        wood = true;
+                        a = 1.0;
+                    }
+                    if (near < 0.03) {
+                        const int hand = across > 0.0 ? 1 : 0;
+                        const double c =
+                            along / 0.0135 - near * 74.0 + 0.5 * hand;
+                        const double k = math::jsRound(c);
+                        const double h = markCell(k, i + 20 * hand, variant);
+                        const double reach =
+                            std::min(0.029 * (0.7 + 0.4 * h),
+                                     0.006 + 0.6 * (length - along) + 0.012);
+                        if (near < reach &&
+                            std::fabs(c - k) <
+                                0.3 * std::pow(
+                                          std::sin(math::kPi *
+                                                   math::jsMin(1.0,
+                                                               0.12 + 0.88 * near / reach)),
+                                          0.7)) {
+                            if (!wood) tone = 0.82 + 0.4 * h;
+                            a = 1.0;
+                        }
+                    }
+                    if (near < 0.04 && along > 0.05) {
+                        const double step = 0.03;
+                        for (double j = std::floor(along / step);
+                             j <= std::floor(along / step) + 1.0; j += 1.0) {
+                            const double k = markCell(j, i, 11.0 + variant);
+                            if (k > (variant % 2 ? 0.8 : 0.3)) continue;
+                            const double dx =
+                                across - 0.03 * (markCell(j, i, 7.0) - 0.5);
+                            const double dy = along - (j + 0.4 * k) * step;
+                            const double ang = std::atan2(dy, dx) + 9.0 * k;
+                            const double r = std::hypot(dx, dy) / 0.0148;
+                            if (r < 0.66 +
+                                        0.34 * std::pow(std::fabs(std::cos(2.5 * ang)), 0.7)) {
+                                white = true;
+                                eye = r < 0.25;
+                                tone = 1.14 - 0.2 * std::exp(-std::fabs(r - 0.42) * 9.0);
+                                a = 1.0;
+                            }
+                        }
+                    }
+                }
+                m.alpha = a;
+                m.light = tone;
+                if (eye) tinted(0.9, 0.5, 0.14, 0.16);
+                else if (white) tinted(0.97, 1.0, 0.99, 0.95);
+                else if (wood) tinted(0.8, 0.5, 0.42, 0.28);
+                else tinted(0.0, 0.0, 0.0, 0.0);
+            } else if (same(kind, "neinei")) {
+                const double edge =
+                    0.94 * std::pow(1.0 - f, 0.86) * (0.86 + 0.42 * f);
+                m.alpha = x < std::max(edge, 0.035) && f > 0.0 ? 1.0 : 0.0;
+                m.light =
+                    1.12 - 0.2 * std::fabs(std::sin(x * 17.0)) * (1.0 - f);
+                tinted(0.6 * sat((f - 0.62) * 2.2) + (variant == 1 ? 0.24 : 0.0), 0.52,
+                       0.2, 0.13);
             }
-            if (f <= 0.01 && !same(kind, "slim")) m.alpha = alpha;
+            if (f <= 0.01 && !same(kind, "kanuka") && !same(kind, "ferox") &&
+                !same(kind, "neinei") && !same(kind, "slim"))
+                m.alpha = alpha;
             if (same(kind, "horopito") || same(kind, "kawakawa")) m.alpha *= alpha;
             return m;
         }
@@ -677,12 +937,21 @@ namespace engine::proctree::detail {
             JsRandom& rand;
             uint32_t n = 0, side = 0, offset = 0;
             double span = 0.84;
+            double bark[3] = {0.0, 0.0, 0.0};
+            bool hasBark = false;
+            double thickness = 1.0;
 
             SprayStamp(MapBuffers& o, double w, double len, JsRandom& r,
-                       double li, double so)
+                       double li, double so, const double* barkColor = nullptr,
+                       double thicknessVal = 1.0)
                 : out(o), width(w), length(len), light(li), soft(so), rand(r),
                   n(o.n), side(o.n / 2u), offset(o.n / 2u),
                   span(2.0 * 0.42) {
+                thickness = thicknessVal;
+                if (barkColor != nullptr) {
+                    hasBark = true;
+                    for (int c = 0; c < 3; c++) bark[c] = barkColor[c];
+                }
                 for (uint32_t y = 0; y < side; y++) {
                     const uint32_t start = y * n + offset;
                     for (uint32_t i = start; i < start + side; i++) {
@@ -790,9 +1059,11 @@ namespace engine::proctree::detail {
                 if (!len) return;
                 const bool stem = stemVal != 0.0;
                 const double radius =
-                    stem ? std::max(0.6 / side, length * 0.018 * 1.0 * stemVal)
+                    stem ? std::max(0.6 / side,
+                                    length * 0.018 * thickness * stemVal)
                          : len * (tile ? 0.5 : width);
-                const double shade = stem ? 0.68 : light + 0.36 * rand();
+                const double shade = stem ? (hasBark ? 1.0 : 0.68)
+                                          : light + 0.36 * rand();
                 const double sag = std::fabs(bow) * len;
                 const bool fine = soft != 0.0 && !stem && tile == 0;
                 if (fine) shadeAround(x, y, dx, dy, bow, len, radius);
@@ -804,8 +1075,9 @@ namespace engine::proctree::detail {
                     static_cast<int>(side) - 2,
                     column(x + std::max(0.0, dx) + radius + sag));
                 const int low = std::max(
-                    1, static_cast<int>(std::floor((y + std::min(0.0, dy) - radius - sag) *
-                                                   side)));
+                    (hasBark && stem) ? 0 : 1,
+                    static_cast<int>(std::floor((y + std::min(0.0, dy) - radius - sag) *
+                                                side)));
                 const int high = std::min(
                     static_cast<int>(side) - 2,
                     static_cast<int>(std::ceil((y + std::max(0.0, dy) + radius + sag) *
@@ -820,6 +1092,10 @@ namespace engine::proctree::detail {
                                    bow * len * 4.0 * along * (1.0 - along)) /
                                       (2.0 * radius);
                         if (along < 0.0 || along >= 1.0 || across < 0.0 || across >= 1.0)
+                            continue;
+                        if (stem && hasBark &&
+                            radius * (1.0 - 0.46 * along) > 0.6 / side &&
+                            std::fabs(across - 0.5) > 0.5 - 0.23 * along)
                             continue;
                         if (fine) {
                             blend(static_cast<uint32_t>(row) * n + offset +
@@ -840,11 +1116,14 @@ namespace engine::proctree::detail {
                                              static_cast<uint32_t>(col);
                         for (int c = 0; c < 3; c++) {
                             const double base =
-                                stem ? static_cast<double>(out.albedo[static_cast<size_t>(src) * 4u + c])
-                                     : static_cast<double>(out.albedo[static_cast<size_t>(src) * 4u + c]);
+                                stem && hasBark
+                                    ? bark[c]
+                                    : static_cast<double>(out.albedo[static_cast<size_t>(src) * 4u + c]);
                             out.albedo[static_cast<size_t>(dst) * 4u + c] = clamp8(base * shade);
                             out.orm[static_cast<size_t>(dst) * 4u + c] =
-                                out.orm[static_cast<size_t>(src) * 4u + c];
+                                stem && hasBark
+                                    ? (c == 0 ? 230.0 : c == 1 ? 190.0 : 0.0)
+                                    : out.orm[static_cast<size_t>(src) * 4u + c];
                         }
                         out.albedo[static_cast<size_t>(dst) * 4u + 3u] =
                             static_cast<uint8_t>(alpha);
@@ -855,6 +1134,317 @@ namespace engine::proctree::detail {
             }
         };
 
+        struct GumSegment {
+            double x, y, dx, dy;
+        };
+        struct GumLine {
+            double x, y, dx, dy, kink, size;
+            std::array<double, 2> at(double t) const {
+                if (t < 0.5) {
+                    return {x + 2.0 * t * (dx * 0.52 + kink), y + dy * t};
+                }
+                return {x + dx * 0.52 + kink +
+                            (2.0 * t - 1.0) * (dx * 0.48 - kink),
+                        y + dy * t};
+            }
+        };
+        struct GumLeaf {
+            double x, y, dx, dy, bow;
+        };
+        struct GumBranchlet {
+            std::vector<GumSegment> stems;
+            std::vector<GumLeaf> leaves;
+        };
+
+        GumBranchlet gumBranchlet(double width, double length, JsRandom& rand,
+                                  int total, double fan = 1.0, double mirror = 1.0) {
+            auto sign = [](double v) { return v > 0.0 ? 1.0 : v < 0.0 ? -1.0 : 0.0; };
+            const double wide = std::max(0.1, width);
+            GumBranchlet out;
+            std::vector<GumLine> lines;
+            auto twig = [&](double x, double y, double dx, double dy) {
+                const double kink = (rand() - 0.5) * 0.16 * std::hypot(dx, dy);
+                out.stems.push_back({x, y, dx * 0.52 + kink, dy * 0.5});
+                out.stems.push_back({x + dx * 0.52 + kink, y + dy * 0.5,
+                                     dx * 0.48 - kink, dy * 0.5});
+                return GumLine{x, y, dx, dy, kink, std::hypot(dx, dy)};
+            };
+            const double top = 1.0 - length * 0.92;
+            const double lean = (rand() - 0.5) * 0.16;
+            GumLine leader = twig(0.0, 0.0, lean, top);
+            leader.size = top;
+            lines.push_back(leader);
+            const int forks = static_cast<int>(
+                std::max(2.0, math::jsRound(1.0 + 0.8 / length)));
+            const double first = (rand() < 0.5 ? 1.0 : -1.0) * mirror;
+            for (int i = 0; i < forks; i++) {
+                const double t =
+                    0.04 + 0.62 * (static_cast<double>(i) + 0.7 * rand()) / forks;
+                const std::array<double, 2> at = lines[0].at(t);
+                const double side = i % 2 ? -first : first;
+                const double dx = side * std::min(1.0, fan) *
+                                  (0.42 - length * 0.2) * (0.62 + 0.32 * rand()) *
+                                  (1.0 - 0.3 * t);
+                const double dy = std::min(top - at[1], std::fabs(dx) *
+                                                                  (0.3 + 0.62 * rand()));
+                GumLine line = twig(at[0], at[1], dx, dy);
+                lines.push_back(line);
+            }
+            double span = 0.0;
+            for (const GumLine& line : lines) span += line.size;
+            struct Site {
+                double x, y, side, drift;
+            };
+            std::vector<Site> sites;
+            for (size_t k = 0; k < lines.size(); k++) {
+                const GumLine& line = lines[k];
+                const int count = static_cast<int>(std::max(
+                    2.0, math::jsRound(total * line.size / span)));
+                for (int i = 0; i < count; i++) {
+                    const double t = i == 0
+                                         ? 1.0
+                                         : 1.0 - 0.9 *
+                                                   (static_cast<double>(i) - 0.25 +
+                                                    0.5 * rand()) /
+                                                       count;
+                    const std::array<double, 2> at = line.at(t);
+                    sites.push_back({at[0], at[1],
+                                     i == 0 ? 0.0 : (i % 2 ? 1.0 : -1.0),
+                                     sign(line.dx) * (k != 0 ? 0.1 : 0.0)});
+                }
+            }
+            std::vector<std::array<double, 2>> points;
+            for (const Site& site : sites) {
+                bool hasBest = false;
+                GumLeaf best{};
+                std::array<std::array<double, 2>, 4> bestOwn{};
+                double least = std::numeric_limits<double>::infinity();
+                for (int i = 0; i < 9; i++) {
+                    const double angle =
+                        site.drift +
+                        (site.side != 0.0
+                             ? site.side * (0.62 * rand() - 0.06)
+                             : (rand() - 0.5) * 0.3);
+                    const double size = length * (0.74 + 0.27 * rand());
+                    const double dx = size * std::sin(angle);
+                    const double dy = size * std::cos(angle);
+                    const double reach = std::fabs(site.x + dx) + size * wide * 0.6;
+                    if (reach > 0.42 || site.y + dy > 0.995) continue;
+                    const double bow = -sign(angle == 0.0 ? 1.0 : angle) *
+                                       (0.04 + 0.09 * rand());
+                    std::array<std::array<double, 2>, 4> own{};
+                    for (int q = 0; q < 4; q++) {
+                        const double t = q == 0 ? 0.24 : q == 1 ? 0.45 : q == 2 ? 0.66 : 0.88;
+                        const double b = bow * 4.0 * t * (1.0 - t);
+                        own[q] = {site.x + dx * t + dy * b, site.y + dy * t - dx * b};
+                    }
+                    double cost = 0.0;
+                    for (const auto& a : own) {
+                        for (const auto& b : points) {
+                            cost += std::pow(
+                                std::max(0.0, 1.0 - std::hypot(a[0] - b[0], a[1] - b[1]) /
+                                                               (size * wide * 1.9)),
+                                2.0);
+                        }
+                    }
+                    if (cost < least) {
+                        least = cost;
+                        hasBest = true;
+                        best = {site.x, site.y, dx, dy, bow};
+                        bestOwn = own;
+                    }
+                }
+                if (!hasBest || least > 3.4) continue;
+                out.leaves.push_back(best);
+                points.insert(points.end(), bestOwn.begin(), bestOwn.end());
+            }
+            return out;
+        }
+
+        void drawGumBranchlet(SprayStamp& stamp, const GumBranchlet& branchlet) {
+            for (const GumSegment& stem : branchlet.stems)
+                stamp(stem.x, stem.y, stem.dx, stem.dy, 1.0, 0, 0.0);
+            for (const GumLeaf& leaf : branchlet.leaves)
+                stamp(leaf.x, leaf.y, leaf.dx * 0.17, leaf.dy * 0.17, 0.5, 0, 0.0);
+            for (const GumLeaf& leaf : branchlet.leaves)
+                stamp(leaf.x, leaf.y, leaf.dx, leaf.dy, 0.0, 0, leaf.bow);
+        }
+
+        void paintGumSprayAdult(const Profile& profile, uint32_t seed,
+                                MapBuffers& out) {
+            const double scale = profile.gumSprayScale;
+            if (scale == 0.0) return;
+            JsRandom rand(seed + 419u);
+            const double length = 1.0 / scale;
+            const double width = profile.width.value_or(0.0);
+            SprayStamp stamp(out, width, length, rand, 0.84, 0.55);
+            const double broad = sat((width - 0.11) * 14.0);
+            const int total = static_cast<int>(math::jsRound(
+                (0.27 - 0.09 * broad) /
+                (length * length * std::max(0.1, width))));
+            const int count = static_cast<int>(std::max(7, std::min(64, total)));
+            const GumBranchlet branchlet =
+                gumBranchlet(width, length, rand, count, 1.0 - 0.42 * broad);
+            drawGumBranchlet(stamp, branchlet);
+        }
+
+        struct SpraySprigSpec {
+            const char* style = "ranks";
+            double forks = 7.0, angle = 0.95, gap = 0.62, turn = 0.95;
+            bool opposite = false;
+            double rise = 0.12, thick = 1.0, width = 0.0;
+        };
+        struct SprayLeaf {
+            double x, y, dx, dy;
+        };
+        struct SprayStem {
+            double x, y, dx, dy, w;
+        };
+        void spraySprigPlace(std::vector<SprayLeaf>& leaves, double x, double y,
+                             double angle, double size, double width) {
+            const double dx = size * std::sin(angle);
+            const double dy = size * std::cos(angle);
+            const double room = 0.415;
+            const double over =
+                std::fabs(x + dx) +
+                0.6 * width * size * std::fabs(std::cos(angle)) - room;
+            const double k =
+                over > 0.0
+                    ? std::max(0.35,
+                               1.0 - over / std::max(0.001, std::fabs(dx)))
+                    : 1.0;
+            if (y + dy * k > 0.985 || y + dy * k < 0.005) return;
+            leaves.push_back({x, y, dx * k, dy * k});
+        }
+        void paintSpraySprig(SprayStamp& stamp, const SpraySprigSpec& sp,
+                             double length, JsRandom& rand, double foot) {
+            const double width = sp.width;
+            const double thick = sp.thick;
+            auto j = [&]() { return 2.0 * rand() - 1.0; };
+            std::vector<SprayLeaf> leaves;
+            std::vector<SprayStem> stems;
+            const double lean = 0.05 * j();
+            const bool whorlStyle = same(sp.style, "whorl");
+            const double tip = 1.0 - length * (whorlStyle ? 0.75 : 0.9);
+            stems.push_back({0.0, foot, lean, tip - foot, 1.5 * thick});
+            auto row = [&](double x, double y, double dx, double dy,
+                           double from) {
+                const double longLen = std::hypot(dx, dy);
+                const double heading = std::atan2(dx, dy);
+                const double sites = math::jsMax(
+                    1.0, math::jsRound((longLen * (1.0 - from)) /
+                                       (length * sp.gap *
+                                        (sp.opposite ? 1.7 : 1.0))));
+                for (int k = 0; k < static_cast<int>(sites); k++) {
+                    const double t =
+                        from + ((1.0 - from) *
+                                (static_cast<double>(k) + 0.35)) /
+                                   sites;
+                    if (sp.opposite) {
+                        for (double s : {-1.0, 1.0}) {
+                            const double ang =
+                                heading + s * (sp.turn + 0.2 * j()) *
+                                              (1.0 - 0.25 * t);
+                            const double sz =
+                                length * (0.78 + 0.22 * rand()) *
+                                (1.0 - 0.14 * t);
+                            spraySprigPlace(leaves, x + dx * t, y + dy * t,
+                                            ang, sz, width);
+                        }
+                    } else {
+                        const double s = (k % 2) ? 1.0 : -1.0;
+                        const double ang =
+                            heading + s * (sp.turn + 0.2 * j()) *
+                                          (1.0 - 0.25 * t);
+                        const double sz =
+                            length * (0.78 + 0.22 * rand()) *
+                            (1.0 - 0.14 * t);
+                        spraySprigPlace(leaves, x + dx * t, y + dy * t, ang, sz,
+                                        width);
+                    }
+                }
+                const double ang = heading + 0.12 * j();
+                const double sz = length * (0.82 + 0.16 * rand());
+                spraySprigPlace(leaves, x + dx, y + dy, ang, sz, width);
+            };
+            auto whorl = [&](double x, double y, double heading, int count,
+                             double sizeVal) {
+                for (int k = 0; k < count; k++) {
+                    const double t = count > 1
+                                         ? (2.0 * static_cast<double>(k)) /
+                                               (static_cast<double>(count) - 1.0) -
+                                               1.0
+                                         : 0.0;
+                    const double ang = heading + 1.25 * t + 0.16 * j();
+                    const double sz = sizeVal * (1.0 - 0.2 * std::fabs(t)) *
+                                      (0.88 + 0.2 * rand());
+                    spraySprigPlace(leaves, x, y, ang, sz, width);
+                }
+            };
+            if (whorlStyle) {
+                for (int i = 0; i < static_cast<int>(sp.forks); i++) {
+                    const double t =
+                        0.1 + (0.72 * (static_cast<double>(i) + 0.4 * rand())) /
+                                  sp.forks;
+                    const double s = (i % 2) ? 1.0 : -1.0;
+                    const double x = lean * t, y = tip * t;
+                    const double reach =
+                        (0.415 - length * 0.72) * (1.0 - 0.45 * t) *
+                        (0.8 + 0.2 * rand());
+                    const double dy =
+                        std::min(tip - y, reach * (0.75 + 0.35 * rand()));
+                    stems.push_back({x, y, s * reach, dy, thick});
+                    whorl(x + s * reach, y + dy, s * 0.62, 5, length);
+                    whorl(x + s * reach * 0.5, y + dy * 0.5, s * 0.5, 2,
+                          length * 0.82);
+                }
+                whorl(lean, tip, 0.0, 6, length);
+            } else {
+                for (int i = 0; i < static_cast<int>(sp.forks); i++) {
+                    const double t =
+                        0.03 + (0.86 * (static_cast<double>(i) + 0.3 * rand())) /
+                                   sp.forks;
+                    const double s = (i % 2) ? 1.0 : -1.0;
+                    const double x = lean * t, y = tip * t;
+                    const double bend =
+                        sp.angle * (1.0 - 0.28 * t) + 0.09 * j();
+                    const double wide =
+                        (0.415 - length * 0.5) *
+                        std::min(1.0, 0.72 + 1.6 * t) *
+                        std::pow(1.0 - std::pow(t, 1.7), 0.8);
+                    const double reach =
+                        std::max(length * 0.5,
+                                 wide * (0.84 + 0.18 * rand()));
+                    const double dx = s * reach * std::sin(bend) * 1.16;
+                    const double dy = std::min(
+                        std::max(0.0, tip - y),
+                        reach * std::cos(bend) + reach * sp.rise);
+                    if (sp.opposite) {
+                        for (double f : {1.0, -1.0}) {
+                            stems.push_back({x, y, f * dx, dy, thick});
+                            row(x, y, f * dx, dy, 0.12);
+                        }
+                    } else {
+                        stems.push_back({x, y, dx, dy, thick});
+                        row(x, y, dx, dy, 0.12);
+                    }
+                }
+                row(0.0, 0.0, lean, tip, 0.3);
+            }
+            for (const SprayStem& st : stems)
+                stamp(st.x, st.y, st.dx, st.dy, st.w, 0, 0.0);
+            std::stable_sort(
+                leaves.begin(), leaves.end(),
+                [](const SprayLeaf& a, const SprayLeaf& b) {
+                    return a.y + a.dy < b.y + b.dy;
+                });
+            for (const SprayLeaf& lf : leaves) {
+                stamp(lf.x, lf.y, lf.dx * 0.16, lf.dy * 0.16, 0.7 * thick,
+                      0, 0.0);
+                stamp(lf.x, lf.y, lf.dx, lf.dy, 0.0, 0, 0.0);
+            }
+        }
+
         void paintGumSprayTwigs(const Recipe& p, const Profile& profile, uint32_t seed,
                                 MapBuffers& out) {
             if (!profile.twigs.has_value() || *profile.twigs <= 0.0) return;
@@ -862,12 +1452,90 @@ namespace engine::proctree::detail {
             const double scale = *profile.twigs;
             const double width = profile.width.value_or(0.0);
             const double length = 1.0 / scale;
+            const PlantRecord* rec = plantRecordFind("profileExtra", p.species);
+            if (rec != nullptr && rec->has("sprig")) {
+                SpraySprigSpec sp;
+                const char* style = rec->str("sprig.style");
+                sp.style = style != nullptr ? style : "ranks";
+                sp.forks = rec->num("sprig.forks", 7.0);
+                sp.angle = rec->num("sprig.angle", 0.95);
+                sp.gap = rec->num("sprig.gap", 0.62);
+                sp.turn = rec->num("sprig.turn", 0.95);
+                sp.opposite = rec->num("sprig.opposite", 0.0) != 0.0;
+                sp.rise = rec->num("sprig.rise", 0.12);
+                sp.thick = rec->num("sprig.thick", 1.0);
+                sp.width = width;
+                JsRandom rand(seed + 419u);
+                double bark[3] = {0.0, 0.0, 0.0};
+                bool hasBark = false;
+                const char* twig = rec->str("sprig.twig");
+                if (twig != nullptr && twig[0] == '#' && std::strlen(twig) >= 7u) {
+                    auto hex2 = [](const char* s) {
+                        return static_cast<double>((s[0] >= '0' && s[0] <= '9' ? s[0] - '0' : s[0] >= 'a' && s[0] <= 'f' ? s[0] - 'a' + 10 : s[0] - 'A' + 10) * 16 +
+                                                  (s[1] >= '0' && s[1] <= '9' ? s[1] - '0' : s[1] >= 'a' && s[1] <= 'f' ? s[1] - 'a' + 10 : s[1] - 'A' + 10));
+                    };
+                    bark[0] = hex2(twig + 1);
+                    bark[1] = hex2(twig + 3);
+                    bark[2] = hex2(twig + 5);
+                    hasBark = true;
+                }
+                SprayStamp stamp(out, width, length, rand, 0.78, 0.4,
+                                 hasBark ? bark : nullptr, 1.0);
+                paintSpraySprig(stamp, sp, length, rand,
+                                2.0 / static_cast<double>(out.n));
+                return;
+            }
             JsRandom rand(seed + 419u);
             SprayStamp stamp(out, width, length, rand, 0.78, 0.4);
             auto leaf = [&](double x, double y, double dx, double dy) {
                 stamp(x, y, dx * 0.16, dy * 0.16, 0.7, 0, 0.0);
                 stamp(x, y, dx, dy, 0.0, 0, 0.0);
             };
+            if (rec != nullptr && rec->num("brush", 0.0) != 0.0) {
+                // Linear leaves stand clear of every twig of a paperbark, with
+                // daylight between them.
+                struct BrushShoot { double x, y, dx, dy; };
+                const double tipB = 1.0 - length * 0.9;
+                const double leanB = (rand() - 0.5) * 0.12;
+                std::vector<BrushShoot> shoots;
+                shoots.push_back({0.0, 0.0, leanB, tipB});
+                const double first = rand() < 0.5 ? 1.0 : -1.0;
+                for (int i = 0; i < 3; i++) {
+                    const double t = 0.06 + 0.2 * (i + 0.5 * rand());
+                    const double dx = (i % 2 ? first : -first) *
+                                      (0.42 - length * 0.62) *
+                                      (0.72 + 0.28 * rand());
+                    const double dy = std::min(
+                        tipB * (1.0 - t),
+                        std::fabs(dx) * (1.25 + 0.5 * rand()));
+                    shoots.push_back({leanB * t, tipB * t, dx, dy});
+                }
+                for (const BrushShoot& sh : shoots)
+                    stamp(sh.x, sh.y, sh.dx, sh.dy, 1.1, 0, 0.0);
+                for (size_t k = 0; k < shoots.size(); k++) {
+                    const BrushShoot& sh = shoots[k];
+                    const double heading = std::atan2(sh.dx, sh.dy);
+                    const double leavesN = math::jsRound(
+                        std::hypot(sh.dx, sh.dy) / (length * 0.21));
+                    for (int i = k ? 2 : 1; i <= static_cast<int>(leavesN); i++) {
+                        const double t = static_cast<double>(i) / leavesN;
+                        const double sideSign =
+                            i == static_cast<int>(leavesN) ? 0.0 : (i % 2 ? 1.0 : -1.0);
+                        const double angle =
+                            heading +
+                            sideSign * (0.86 - 0.34 * t + 0.34 * (rand() - 0.5));
+                        const double sz = length * (0.74 + 0.26 * rand());
+                        const double bx = sh.x + sh.dx * t;
+                        const double by = sh.y + sh.dy * t;
+                        const double ex = sz * std::sin(angle);
+                        const double ey = sz * std::cos(angle);
+                        if (std::fabs(bx + ex) > 0.42 - 0.01 || by + ey > 0.99) continue;
+                        stamp(bx, by, ex * 0.16, ey * 0.16, 0.8, 0, 0.0);
+                        stamp(bx, by, ex, ey, 0.0, 0, 0.05 * sideSign);
+                    }
+                }
+                return;
+            }
             const double tip = 1.0 - length;
             const double lean = (rand() - 0.5) * 0.12;
             stamp(0.0, 0.0, lean, tip, 1.0, 0, 0.0);
@@ -913,12 +1581,274 @@ namespace engine::proctree::detail {
             }
         }
 
+        /* plants/countries/new-zealand/forest-leaves.js paintSprigs(). */
+        struct SprigSpec {
+            const char* form = nullptr;
+            const char* twig = nullptr;
+            bool hasLength = false;
+            double width = 0.0, pairs = 0.0, count = 0.0, hub = 0.0;
+            double first = 0.0, last = 0.0, length = 0.0, half = 0.0,
+                   angle = 0.0;
+            double belly = 1.0, round = 0.75, stalk = 0.08;
+            double ribs = 9.0, teeth = 0.0, tooth = 0.1;
+            double wave = 0.0, waves = 4.0, veins = 1.0, midrib = 1.0;
+            double twigEnd = 0.7, twigWidth = 0.008;
+        };
+        struct SprigLeaf {
+            double x, y, angle, length, half, roll;
+        };
+        double sprigHash(double i) {
+            const double x = std::sin(i * 127.1 + 11.7) * 43758.5453;
+            return x - std::floor(x);
+        }
+        std::vector<SprigLeaf> sprigLayout(const SprigSpec& sp, int tile) {
+            std::vector<SprigLeaf> leaves;
+            const char* form = sp.form;
+            if (same(form, "single")) {
+                const double len = sp.hasLength ? sp.length : 0.98;
+                leaves.push_back({0.0, 0.0, 0.0, len, sp.half, 0.0});
+            } else if (same(form, "pinnate")) {
+                const int pairs = static_cast<int>(sp.pairs);
+                for (int i = 0; i < pairs; i++) {
+                    for (double sign : {-1.0, 1.0}) {
+                        const double t =
+                            sp.pairs > 1.0
+                                ? static_cast<double>(i) / (sp.pairs - 1.0)
+                                : 0.0;
+                        const double size =
+                            (0.86 + 0.14 * std::sin(math::kPi * (0.25 + 0.6 * t))) *
+                            (0.95 + 0.1 * sprigHash(
+                                              static_cast<double>(i) * 2.0 +
+                                              sign + 9.0 * tile));
+                        leaves.push_back(
+                            {0.0,
+                             sp.first + (sp.last - sp.first) * t + 0.012 * sign,
+                             sign * (sp.angle - 0.2 * t), sp.length * size,
+                             sp.half * size,
+                             0.16 * (sprigHash(static_cast<double>(i) +
+                                               sign * 3.0 + tile) -
+                                    0.5)});
+                    }
+                }
+                leaves.push_back({0.0, sp.last + 0.02,
+                                  0.05 * (tile ? 1.0 : -1.0),
+                                  std::min(0.965 - sp.last, sp.length * 1.12),
+                                  sp.half * 1.1, 0.0});
+            } else if (same(form, "tuft") || same(form, "twig")) {
+                const int count = static_cast<int>(sp.count);
+                const bool tuft = same(form, "tuft");
+                for (int i = 0; i < count; i++) {
+                    const double t =
+                        static_cast<double>(i) / (count - 1.0);
+                    const double sign = ((i + tile) % 2) ? 1.0 : -1.0;
+                    if (tuft) {
+                        const double size =
+                            (1.0 - 0.3 * t) *
+                            (0.92 + 0.16 * sprigHash(
+                                              static_cast<double>(i) +
+                                              17.0 * tile));
+                        leaves.push_back(
+                            {0.0, sp.first + (sp.last - sp.first) * t,
+                             sign * sp.angle * (1.0 - 0.93 * t) +
+                                 0.12 * (sprigHash(static_cast<double>(i) * 3.0 +
+                                                   tile) -
+                                         0.5),
+                             sp.length * size,
+                             sp.half * (0.5 + 0.5 * size),
+                             2.2 * (sprigHash(static_cast<double>(i) * 5.0 +
+                                              tile) -
+                                    0.5)});
+                    } else {
+                        const double size =
+                            (1.0 - 0.16 * t) *
+                            (0.86 + 0.24 * sprigHash(
+                                              static_cast<double>(i) * 7.0 +
+                                              tile));
+                        const double angle =
+                            i == count - 1
+                                ? 0.12 * sign
+                                : sign * (sp.angle - 0.32 * t) *
+                                      (0.86 + 0.3 * sprigHash(
+                                                     static_cast<double>(i) +
+                                                     5.0 * tile));
+                        leaves.push_back(
+                            {0.0, sp.first + (sp.last - sp.first) * t, angle,
+                             sp.length * size, sp.half * size,
+                             1.1 * (sprigHash(static_cast<double>(i) * 5.0 +
+                                              3.0 * tile) -
+                                    0.5)});
+                    }
+                }
+            } else if (same(form, "palmate")) {
+                const int count = static_cast<int>(sp.count);
+                for (int i = 0; i < count; i++) {
+                    const double f =
+                        (2.0 * static_cast<double>(i)) / (count - 1.0) - 1.0 +
+                        (0.05 * (tile ? 1.0 : -1.0));
+                    const double size =
+                        (1.0 - 0.36 * f * f) *
+                        (0.95 + 0.1 * sprigHash(
+                                          static_cast<double>(i) + 3.0 * tile));
+                    leaves.push_back({0.0, sp.hub, f * sp.angle,
+                                      sp.length * size,
+                                      sp.half * (0.45 + 0.55 * size), 0.0});
+                }
+            }
+            return leaves;
+        }
+        void paintSprigsMap(const Recipe& p, const SprigSpec& sp,
+                            const double tint[3], MapBuffers& out) {
+            const uint32_t n = out.n;
+            const double size = static_cast<double>(n) * 0.5;
+            const double pixel = 1.0 / size;
+            const double ribs = sp.ribs, teeth = sp.teeth, tooth = sp.tooth;
+            const double wave = sp.wave, waves = sp.waves, veins = sp.veins,
+                         midrib = sp.midrib;
+            const double twigEnd = sp.twigEnd, twigWidth = sp.twigWidth;
+            double wood[3] = {0.0, 0.0, 0.0};
+            const bool hasWood = sp.twig != nullptr;
+            if (hasWood) math::rgbFromHex(sp.twig, wood);
+            double tip[3] = {1.0, 1.0, 1.0};
+            math::rgbFromHex(p.tips != nullptr ? p.tips : "#ffffff", tip);
+            const double W = sp.width;
+            for (uint32_t tile = 0; tile < 4; tile++) {
+                const std::vector<SprigLeaf> leaves =
+                    sprigLayout(sp, static_cast<int>(tile & 1u));
+                const uint32_t ox =
+                    (tile % 2u) * static_cast<uint32_t>(size);
+                const uint32_t oy =
+                    (tile >> 1u) * static_cast<uint32_t>(size);
+                for (uint32_t j = 0; j < size; j++) {
+                    for (uint32_t i = 0; i < size; i++) {
+                        const double X =
+                            (((static_cast<double>(i) + 0.5) / size - 0.5) /
+                             0.495) *
+                            W;
+                        const double Y =
+                            ((static_cast<double>(j) + 0.5) / size - 0.005) /
+                            0.99;
+                        double alpha = 0.0, light = 1.0, deep = 0.0, pale = 0.0,
+                               woody = 0.0;
+                        const double stem =
+                            twigWidth * (1.0 - 0.45 * sat(Y / twigEnd));
+                        if (Y < twigEnd && Y > 0.0) {
+                            alpha = sat(0.5 + (stem - std::fabs(X)) / pixel);
+                            woody = alpha;
+                            pale = hasWood ? 0.0 : 0.35;
+                            light =
+                                1.0 - 0.35 * std::pow(std::fabs(X) / stem, 2.0);
+                        }
+                        for (size_t k = 0; k < leaves.size(); k++) {
+                            const SprigLeaf& leaf = leaves[k];
+                            const double dx = X - leaf.x, dy = Y - leaf.y;
+                            const double s = std::sin(leaf.angle),
+                                         c = std::cos(leaf.angle);
+                            const double t =
+                                (dx * s + dy * c) / leaf.length;
+                            if (t < 0.0 || t > 1.0) continue;
+                            const double bendVal =
+                                leaf.length * 0.035 *
+                                (sprigHash(static_cast<double>(k) * 11.0 +
+                                           2.0) -
+                                 0.5) *
+                                2.0 * std::sin(math::kPi * t);
+                            const double x = dx * c - dy * s - bendVal;
+                            const double side = x < 0.0 ? -1.0 : 1.0;
+                            const double a = std::fabs(x);
+                            const double st =
+                                (t - sp.stalk) / (1.0 - sp.stalk);
+                            const double wv =
+                                (st <= 0.0 || st >= 1.0)
+                                    ? 0.0
+                                    : std::pow(
+                                          std::sin(math::kPi *
+                                                   std::pow(st, sp.belly)),
+                                          sp.round);
+                            double edge = leaf.half * wv;
+                            if (teeth != 0.0)
+                                edge *= 1.0 - tooth *
+                                                (1.0 - std::fmod(
+                                                           teeth * t +
+                                                               0.3 * side + 1.0,
+                                                           1.0));
+                            const double petiole =
+                                t < sp.stalk + 0.03 ? 0.006 : 0.0;
+                            const double cover = sat(
+                                0.5 + (std::max(edge, petiole) - a) / pixel);
+                            if (!cover) continue;
+                            const double f = a / std::max(0.004, edge);
+                            const double mainV = std::exp(
+                                -a / (0.0045 * midrib * (1.15 - 0.7 * t)));
+                            const double q =
+                                (t - 0.24 * f * (leaf.half / leaf.length) *
+                                         2.4) *
+                                ribs;
+                            const double vein =
+                                std::exp(
+                                    -std::fabs(q - math::jsRound(q)) * 15.0) *
+                                (1.0 - 0.55 * f) * veins;
+                            const double ripple =
+                                wave * std::pow(f, 3.0) *
+                                std::sin(2.0 * math::kPi * waves * t +
+                                         side * 1.3 + static_cast<double>(k));
+                            const double own =
+                                0.95 +
+                                0.13 * sprigHash(static_cast<double>(k) +
+                                                 31.0 * tile) +
+                                0.05 * std::sin(7.0 * t + 5.0 * x / leaf.half);
+                            const double l =
+                                own * (1.0 + 0.16 * ripple) *
+                                (1.0 + 0.12 * vein) *
+                                (0.8 + 0.2 * sat(cover * (edge - a) / pixel /
+                                                 2.5));
+                            if (cover > alpha * 0.5) {
+                                light = l;
+                                pale = std::min(
+                                    1.0, 0.72 * mainV * midrib + 0.1 * vein);
+                                deep = 0.09 * vein + 0.16 * mainV +
+                                       0.03 * ripple;
+                                woody *= 1.0 - cover;
+                            }
+                            alpha = std::max(alpha, cover);
+                        }
+                        if (i < 1 || j < 1 || i > size - 2 || j > size - 2)
+                            alpha = 0.0;
+                        const size_t at =
+                            (static_cast<size_t>(oy) + j) * n + ox + i;
+                        const size_t b = 4u * at;
+                        const double grain =
+                            0.02 * (sprigHash(static_cast<double>(i) * 1.37 +
+                                              static_cast<double>(j) * 57.31) -
+                                    0.5);
+                        for (int qc = 0; qc < 3; qc++) {
+                            const double green =
+                                tint[qc] +
+                                (tip[qc] - tint[qc]) * (0.16 + 0.75 * pale);
+                            const double col =
+                                hasWood && woody > 0.5 ? wood[qc] : green;
+                            out.albedo[b + static_cast<size_t>(qc)] =
+                                clamp8(255.0 * (light + grain) * col);
+                        }
+                        out.albedo[b + 3u] = clamp8(255.0 * alpha);
+                        out.orm[b] = 255;
+                        out.orm[b + 3u] = 255;
+                        out.orm[b + 1u] = clamp8(
+                            255.0 * sat((woody > 0.5 ? 0.7 : p.leafRoughness) +
+                                        grain + 0.1 * pale));
+                        out.orm[b + 2u] = 0;
+                        out.height[at] = f32(deep + 0.2 * grain);
+                    }
+                }
+            }
+        }
+
         /* maps.js paintLeaves(). */
         void paintLeavesImpl(const Recipe& p, const Profile& profileIn,
                              NoiseSource& noise, uint32_t seed,
                              const double tint[3], MapBuffers& out) {
             Profile profile = profileIn;
-            if (const PlantRecord* extraRec = plantRecordFind("profileExtra", p.species)) {
+            const PlantRecord* extraRec = plantRecordFind("profileExtra", p.species);
+            if (extraRec != nullptr) {
                 auto optNum = [&](const char* key) { return extraRec->opt(key); };
                 auto optFlag = [&](const char* key) -> OptBool {
                     const Opt v = extraRec->opt(key);
@@ -965,6 +1895,41 @@ namespace engine::proctree::detail {
                 profile.axillary = extraRec->str("axillary");
                 profile.dry = extraRec->str("dry");
                 profile.twigs = optNum("twigs");
+                profile.marble = optNum("marble");
+                profile.cleft = optNum("cleft");
+                profile.youth = optNum("youth");
+                if (extraRec->has("flush")) {
+                    profile.hasFlush = true;
+                    profile.flush[0] = optNum("flush.0").value_or(0.0);
+                    profile.flush[1] = optNum("flush.1").value_or(0.0);
+                    profile.flush[2] = optNum("flush.2").value_or(0.0);
+                }
+                profile.basalRibs = optFlag("basalRibs");
+                profile.threeLobed = optFlag("threeLobed");
+                profile.angled = optFlag("angled");
+                profile.serrated = optFlag("serrated");
+                profile.obovate = optFlag("obovate");
+                profile.circular = optFlag("circular");
+                profile.blunt = optFlag("blunt");
+                profile.tipSpray = optFlag("tipSpray");
+                profile.jointed = optFlag("jointed");
+                profile.joints = optNum("joints");
+                profile.hasPinnule = extraRec->has("pinnule");
+                profile.pinnuleHalf = optNum("pinnule.half");
+                profile.pinnuleDepth = optNum("pinnule.depth");
+                profile.pinnuleLobes = optNum("pinnule.lobes");
+                profile.pinnuleTip = optNum("pinnule.tip");
+                profile.pinnuleRound = optNum("pinnule.round");
+            }
+            if (const PlantRecord* br = plantRecordFind("branchletExtra", p.species)) {
+                if (br->has("plan")) profile.branchlet.plan = br->str("plan");
+                profile.branchlet.angle = br->num("angle", profile.branchlet.angle);
+                profile.branchlet.fingers =
+                    br->num("fingers", profile.branchlet.fingers);
+                profile.branchlet.tilt = br->num("tilt", profile.branchlet.tilt);
+                profile.branchlet.gap = br->num("gap", profile.branchlet.gap);
+                profile.branchlet.square =
+                    br->has("square") && br->num("square", 0.0) != 0.0;
             }
             const PlantRecord* shrubRec = plantRecordFind("shrubProfile", p.species);
             const bool berryFlag =
@@ -1009,6 +1974,31 @@ namespace engine::proctree::detail {
             const Margin margin = p.margin;
             double tipTint[3] = {1.0, 1.0, 1.0};
             math::rgbFromHex(p.tips ? p.tips : "#ffffff", tipTint);
+            double organTint[3] = {0.0, 0.0, 0.0};
+            if (extra) {
+                math::rgbFromHex(p.organColour ? p.organColour : "#ffffff", organTint);
+            }
+            const bool autumnShape =
+                p.shape != Shape::Pine && p.shape != Shape::Needle &&
+                p.shape != Shape::Scale && p.shape != Shape::Frond &&
+                p.shape != Shape::Pleated && p.shape != Shape::Sword &&
+                p.shape != Shape::Paddle && p.shape != Shape::Succulent &&
+                p.shape != Shape::Fern;
+            const bool supportsAutumn =
+                p.asset == Asset::None && p.planes == PlaneLayout::None &&
+                !same(p.species, "Kerda") && autumnShape;
+            double season = 0.0;
+            double autumnLate[3] = {0.94, 0.88, 0.69};
+            if (p.autumn != 0.0 && supportsAutumn) {
+                const double t0 = sat(p.autumn / 0.32);
+                season = t0 * t0 * (3.0 - 2.0 * t0);
+                math::rgbFromHex(p.autumnColour ? p.autumnColour : "#e8b82e",
+                                 autumnLate);
+            }
+            double dryCol[3] = {0.0, 0.0, 0.0};
+            const bool hasDry = profile.dry != nullptr;
+            if (hasDry) math::rgbFromHex(profile.dry, dryCol);
+            const double parchment[3] = {0.94, 0.88, 0.69};
             JsRandom rng(seed);
 
             if (conifer) {
@@ -1035,7 +2025,10 @@ namespace engine::proctree::detail {
                         2.0 * u - 1.0 +
                         std::sin(v * math::kPi) *
                             (0.035 * std::sin(v * 4.0 + variant * 3.0) +
-                             bend * (variant % 2 ? 1.0 : -1.0));
+                             bend * (variant % 2 ? 1.0 : -1.0) *
+                                 (profile.gumBlade.value_or(false) && !(variant % 2)
+                                      ? 0.39
+                                      : 1.0));
                     const double x = std::fabs(signedVal);
                     const double side = signedVal > 0.0 ? 1.0
                                         : signedVal < 0.0 ? -1.0
@@ -1106,12 +2099,97 @@ namespace engine::proctree::detail {
                         lateral = f - x * (0.22 + 0.075 * variant) - 0.086 * x * x +
                                   0.012 * side;
                     }
+                    if (p.shape == Shape::Oak && profile.oak == nullptr) {
+                        const double lobesN =
+                            profile.lobes.has_value() ? 2.0 * *profile.lobes : 9.4;
+                        const double scallop = std::cos(
+                            (f - 0.115 * x) * math::kPi * (lobesN + variant * 0.59) +
+                            0.53 * side + 0.18 * std::sin(23.0 * f));
+                        outline =
+                            (0.75 + profile.depth.value_or(0.288) * 0.5 * scallop -
+                             0.037 * std::cos(2.0 * std::acos(scallop))) *
+                                std::pow(lobes, 0.49) * (0.72 + 0.53 * f) +
+                            serration * 0.3;
+                        if (profile.waist.value_or(false))
+                            outline *= 0.82 + 0.27 * f -
+                                       0.54 * std::exp(-std::pow(f - 0.49, 2.0) * 155.0);
+                        lateral = f - 0.147 * x + 0.017 * side;
+                        if (profile.deepSinus.value_or(false)) {
+                            const double axis =
+                                f - (profile.sweep.value_or(0.0) + 0.185 * (f - 0.28)) * x -
+                                (0.31 - 0.56 * f + 0.072 * side +
+                                 0.055 * std::sin(13.0 * f + variant + side)) /
+                                    ribs;
+                            const double phase = 2.0 * math::kPi * axis * ribs;
+                            const double sinus = 0.5 - 0.5 * std::cos(phase);
+                            const double teethO =
+                                0.184 *
+                                std::pow(0.5 + 0.5 * std::cos(4.0 * phase + side * 0.3), 4.0) *
+                                (1.0 - sinus);
+                            const double edge =
+                                0.88 - profile.depth.value_or(0.0) *
+                                           std::pow(sinus, 1.28) * 0.87 +
+                                teethO;
+                            outline = edge * std::pow(lobes, 0.53) * (0.89 + 0.24 * f);
+                            if (f > 0.69) {
+                                const double tip =
+                                    (1.0 - f) * 3.9 +
+                                    0.125 * std::exp(-std::pow(f - 0.939, 2.0) * 3100.0);
+                                outline = std::min(
+                                    tip, std::max(outline,
+                                                  0.33 * std::sin((math::kPi * (f - 0.69)) /
+                                                                 0.31)));
+                            }
+                            lateral = axis;
+                        } else if (profile.lobed.value_or(false)) {
+                            const double axis =
+                                f - (0.045 + 0.036 * f) * x +
+                                (0.11 * side +
+                                 0.081 * std::sin(17.0 * f + variant + side)) /
+                                    ribs;
+                            const double phase = axis * ribs * 2.0 * math::kPi;
+                            const double depth2 =
+                                profile.depth.value_or(0.0) *
+                                (0.91 + 0.14 * std::sin(13.0 * f + variant + side));
+                            const double sinus =
+                                std::pow(0.5 - 0.5 * std::cos(phase), 2.7);
+                            const double scallops =
+                                profile.secondary.value_or(0.0) * (1.0 - sinus) *
+                                std::cos(2.6 * phase + side + variant + 9.0 * x);
+                            outline = (0.94 - depth2 * sinus + scallops) *
+                                      std::pow(lobes, 0.39) * (0.65 + 0.56 * f);
+                            lateral = axis;
+                        } else if (profile.pointed.value_or(false)) {
+                            const double wave =
+                                (f - 0.19 * x) * math::kPi *
+                                    (profile.lobes.has_value() ? 2.0 * *profile.lobes
+                                                               : 8.6) +
+                                0.43 * side + 0.2 * variant;
+                            outline =
+                                (0.58 + profile.depth.value_or(0.64) * 0.5 *
+                                            std::pow(0.5 + 0.5 * std::cos(wave), 1.7) +
+                                 0.084 * std::cos(3.0 * wave)) *
+                                std::pow(lobes, 0.44);
+                        }
+                    }
                     if (form == nullptr &&
                         (p.shape == Shape::Wattle || p.shape == Shape::Lance ||
                          p.shape == Shape::Frond)) {
                         outline = 0.9 * std::pow(lobes, 0.63) *
                                       (0.99 + 0.18 * std::sin(f * math::kPi * 2.0)) +
                                   serration * 0.26;
+                    }
+                    if (profile.gumBlade.value_or(false)) {
+                        const bool sickle = variant % 2;
+                        const double adult =
+                            (sickle ? 0.84 : 0.91) *
+                            std::pow(lobes, 0.62 + 0.34 * f) * (1.13 - 0.32 * f);
+                        const double juvenile =
+                            0.91 * std::pow(lobes, 0.46) * (1.03 - 0.16 * f);
+                        outline = mix(adult, juvenile,
+                                      profile.gumJuvenile.value_or(0.0)) +
+                                  0.11 * serration;
+                        lateral = f - 0.24 * x - 0.074 * x * x + 0.017 * side;
                     }
                     if (p.shape == Shape::Round) {
                         outline = 0.94 * std::pow(lobes, 0.53) * (1.12 - 0.49 * f) +
@@ -1137,6 +2215,15 @@ namespace engine::proctree::detail {
                         f > 0.965 - 0.093 * std::exp(-x * 11.0)) {
                         alpha = 0.0;
                     }
+                    if (profile.wedge.value_or(false)) {
+                        const double tip =
+                            0.855 + 0.097 * signedVal +
+                            0.028 * std::sin(29.0 * signedVal + variant) +
+                            0.024 * std::sin(53.0 * signedVal + 2.0 * variant);
+                        alpha = stem || (f > 0.0 && f < tip && x < 0.15 + 0.86 * f)
+                                    ? 1.0
+                                    : 0.0;
+                    }
                     const double rib = std::exp(-x * 66.0);
                     if (same(blade, "English Oak")) {
                         lateral = f - 0.12 * x +
@@ -1156,6 +2243,12 @@ namespace engine::proctree::detail {
                         vein = math::jsMax(vein,
                                            0.93 * std::exp(-std::fabs(f - basal) * 86.0));
                     }
+                    if (profile.gumBlade.value_or(false)) {
+                        const double margin = std::exp(-std::fabs(x - 0.89 * outline) * 76.0);
+                        vein = 0.83 * rib +
+                               0.39 * std::exp(-dist * 20.0) * (1.0 - 0.61 * x) +
+                               0.18 * margin + 0.17 * std::exp(-network * 9.0);
+                    }
                     if (same(form, "strap") || p.shape == Shape::Frond) {
                         vein = rib + 0.43 * std::exp(
                                            -std::fabs(std::sin(x * (1.0 + 0.5 * f) * ribs *
@@ -1167,6 +2260,130 @@ namespace engine::proctree::detail {
                                0.36 * std::exp(-std::fabs(x - 0.12) * 36.0) +
                                0.16 * std::exp(-std::fabs(std::sin(19.0 * x + 1.2 * f)) *
                                                6.0);
+                    }
+                    if (p.shape == Shape::Seagrape) {
+                        const double a = std::atan2(signedVal, (f - 0.209) * 1.68);
+                        const double rad = std::hypot(signedVal, (f - 0.209) * 1.68);
+                        const double rim = 0.737 + 0.524 * std::cos(a) -
+                                           0.054 * std::cos(3.0 * a);
+                        alpha = stem || (f > 0.0 && f < 1.0 && rad < rim) ? 1.0 : 0.0;
+                        vein = rib + 0.78 * std::exp(-std::fabs(std::sin(a * 6.0)) * rad * 19.0);
+                        t = 0.69 * vein;
+                    }
+                    if (p.shape == Shape::Paddle) {
+                        const double cut =
+                            (f - 0.069 * x) * 27.0 + variant * 0.7 +
+                            0.018 * std::sin(35.0 * x);
+                        const double edge =
+                            profile.blade != nullptr
+                                ? 0.862 * std::pow(lobes, 0.24) *
+                                      (1.05 - 0.16 * f + side * 0.055)
+                                : 0.94 * std::pow(lobes, 0.38) * (0.83 + 0.27 * f);
+                        const double line = math::jsRound(cut);
+                        const double gap =
+                            std::cos(line * 14.9 + variant + side * 1.87);
+                        const bool bladePaddle = profile.blade != nullptr;
+                        const double start = bladePaddle ? 0.18 : 0.19;
+                        const double slope = bladePaddle ? 0.46 : 0.52;
+                        const double narrow = bladePaddle ? 0.053 : 0.048;
+                        const double spread = bladePaddle ? 0.28 : 0.34;
+                        const double across = static_cast<double>(n) * 0.24;
+                        const double along = static_cast<double>(n) * 0.017;
+                        const double tear =
+                            gap > (bladePaddle ? 0.14 : 0.12)
+                                ? std::min((x - start - slope * (1.0 - gap)) * across,
+                                           ((narrow + spread * x * x) * gap -
+                                            std::fabs(cut - line)) *
+                                               along)
+                                : -9.0;
+                        const double lamina =
+                            f > 0.0
+                                ? std::min((edge - x) * across,
+                                           std::max(-tear, (0.17 - x) * across))
+                                : -9.0;
+                        alpha = sat(0.45 + std::max(
+                                              lamina,
+                                              v < 0.83
+                                                  ? (0.058 - x) * across
+                                                  : -9.0));
+                        vein = 1.45 * rib +
+                               0.47 * std::exp(-std::fabs(std::sin(cut * math::kPi)) * 8.0);
+                    }
+                    if (p.shape == Shape::Succulent) {
+                        const double margin =
+                            profile.blade != nullptr
+                                ? 0.88 * (1.0 - std::pow(f, 1.6)) *
+                                      (0.96 + 0.31 * f) + serration * 0.72
+                                : 0.83 * (1.0 - f * f) * (0.69 + 0.74 * f) +
+                                      serration * 0.3;
+                        alpha = v > 0.0 && v < 1.0 && x < margin ? 1.0 : 0.0;
+                        vein = 0.4 * x +
+                               0.48 * std::exp(-std::fabs(margin - x) * 31.0);
+                    }
+                    if (p.shape == Shape::Fern) {
+                        const double pairsF = profile.pairs.value_or(14.0);
+                        const double q =
+                            (f - 0.16 * x) * pairsF + 0.15 * side +
+                            0.09 * std::sin(14.0 * x + variant);
+                        const double extent =
+                            std::pow(lobes, 0.57) * (1.25 - 0.67 * f);
+                        const double d = std::fabs(q - math::jsRound(q));
+                        alpha =
+                            stem || (v > 0.0 && v < 1.0 &&
+                                     (x < 0.036 ||
+                                      (q > 0.32 && x < extent &&
+                                       d < 0.405 - 0.16 * x +
+                                               0.058 * std::sin(56.0 * x + q))))
+                                ? 1.0
+                                : 0.0;
+                        vein = 0.73 * rib + 0.43 * std::exp(-d * 24.0);
+                        if (profile.blade != nullptr) {
+                            const bool silver = same(profile.blade, "Silver Tree Fern");
+                            const bool cut = profile.hasPinnule;
+                            const double y =
+                                (f - x * (silver ? 0.104 : 0.16)) * pairsF +
+                                side * 0.22 +
+                                0.064 * std::sin(10.0 * x + variant);
+                            const double dist = std::fabs(y - math::jsRound(y));
+                            const double cutRound =
+                                cut ? profile.pinnuleRound.value_or(0.0) : 0.0;
+                            const double len =
+                                std::pow(lobes, cut ? cutRound
+                                              : silver ? 0.5 : 0.41) *
+                                (1.2 - 0.73 * f);
+                            const double tip = x / std::max(0.001, len);
+                            const double groove = std::pow(
+                                0.5 + 0.5 *
+                                          std::cos((x - dist * 0.074) *
+                                                       (silver ? 61.0 : 79.0) +
+                                                   side + y),
+                                3.0);
+                            const double cutHalf =
+                                cut ? profile.pinnuleHalf.value_or(0.0) : 0.0;
+                            const double cutTip =
+                                cut ? profile.pinnuleTip.value_or(0.0) : 0.0;
+                            const double cutDepth =
+                                cut ? profile.pinnuleDepth.value_or(0.0) : 0.0;
+                            const double cutLobes =
+                                cut ? profile.pinnuleLobes.value_or(0.0) : 0.0;
+                            const double edge =
+                                cut ? cutHalf * (1.0 - std::pow(tip, cutTip)) -
+                                          cutDepth *
+                                              std::pow(0.5 + 0.5 *
+                                                                   std::cos((x - dist * 0.09) *
+                                                                                cutLobes + y),
+                                                       2.0)
+                                    : (silver ? 0.413 : 0.46) *
+                                              (1.0 - std::pow(tip, 3.0)) -
+                                          (silver ? 0.13 : 0.22) * groove;
+                            alpha = v > 0.0 && v < 1.0 &&
+                                            (x < 0.037 ||
+                                             (y > 0.43 && x < len && dist < edge))
+                                        ? 1.0
+                                        : 0.0;
+                            vein = 0.91 * rib + 0.68 * std::exp(-dist * 16.0) +
+                                   0.18 * groove;
+                        }
                     }
                     if (p.shape == Shape::Tulip) {
                         const double top =
@@ -1190,18 +2407,25 @@ namespace engine::proctree::detail {
                                     : 0.0;
                     }
                     if (p.shape == Shape::Pleated) {
-                        const double vertical = (v - 0.16) * 1.3;
+                        const bool circular = profile.circular.value_or(false);
+                        const double vertical =
+                            circular ? (v - 0.436) * 1.77 : (v - 0.16) * 1.3;
                         const double a = std::atan2(signedVal, vertical);
                         const double radius = std::hypot(signedVal, vertical);
                         const double folds = profile.fingers.value_or(21.0) + variant;
-                        const double phase = a * folds + 0.08 * std::sin(27.0 * radius);
+                        const double phase =
+                            a * (circular ? folds * 0.62 : folds) +
+                            0.08 * std::sin(27.0 * radius);
                         const double split3 = std::fabs(std::sin(phase));
                         const double rim =
                             0.941 + 0.024 * std::sin(13.0 * a + variant) -
                             profile.split.value_or(0.3) * std::pow(split3, 13.0) -
                             0.065 * split3;
-                        alpha = stem || (std::fabs(a) < 1.47 && radius < rim) ? 1.0
-                                                                               : 0.0;
+                        alpha = stem ||
+                                        (std::fabs(a) < (circular ? 2.42 : 1.47) &&
+                                         radius < rim)
+                                    ? 1.0
+                                    : 0.0;
                         if (blade != nullptr) {
                             const double segment = math::jsRound(phase / math::kPi);
                             const double tip =
@@ -1220,6 +2444,40 @@ namespace engine::proctree::detail {
                         vein = 0.57 * split3 +
                                0.34 * std::exp(-std::fabs(std::sin(phase * 4.0)) * 7.0);
                         t = 0.28 * split3 + 0.14 * radius;
+                    }
+                    if (p.shape == Shape::Fan) {
+                        const double angle = std::atan2(x * 0.88, f - 0.16);
+                        const double radius = std::hypot(x * 0.88, f - 0.16);
+                        const bool fan = same(profile.blade, "Ginkgo");
+                        const double notch =
+                            fan ? (0.114 + 0.09 * variant) * std::exp(-x * 12.0) +
+                                      0.014 * std::sin(angle * 13.0 + side * variant)
+                                : (0.11 + 0.042 * variant) * std::exp(-x * 12.0);
+                        const double rim =
+                            0.805 + 0.013 * std::sin(angle * 39.0 + variant) - notch +
+                            serration * 0.32;
+                        alpha = stem ||
+                                        (angle <
+                                             (fan ? 1.36 - 0.054 * variant : 1.19) +
+                                                 0.06 * side &&
+                                         radius < rim)
+                                    ? 1.0
+                                    : 0.0;
+                        if (fan) {
+                            const double branch = std::fabs(std::sin(angle * 17.0));
+                            const double split4 = sat((radius - 0.16) * 3.6);
+                            vein =
+                                0.75 * std::exp(-std::fabs(branch - 0.69 * split4) * 9.0) +
+                                0.41 *
+                                    std::exp(-std::fabs(std::fabs(std::cos(angle * 34.0)) -
+                                                        0.7 * sat((radius - 0.45) * 3.7)) *
+                                             9.0) *
+                                    split4;
+                        } else {
+                            vein = 0.56 * std::exp(-std::fabs(std::sin(angle * 29.0)) * 7.0) +
+                                   0.32 * std::exp(-std::fabs(std::sin(angle * 58.0)) * 6.0);
+                        }
+                        t = 0.19 * radius;
                     }
                     if (p.shape == Shape::Palmate ||
                         ((p.shape == Shape::Floss ||
@@ -1240,11 +2498,24 @@ namespace engine::proctree::detail {
                         const double radius = std::hypot(signedVal, (f - 0.19) * 1.54);
                         const double along = (radius * std::cos(delta)) / length;
                         const double across = radius * std::fabs(std::sin(delta));
-                        const double maxWidth =
+                        double maxWidth =
                             0.18 * profile.fingerWidth.value_or(1.0) *
                             std::pow(2.0 / half, 0.65) *
                             std::pow(std::sin(math::kPi * sat(along)), 0.89) *
                             (0.86 + along * 0.22);
+                        if (profile.serrated.value_or(false)) {
+                            maxWidth *= 1.0 + edgeOffset(
+                                "serrate", 15.0 * along + 0.24 * finger,
+                                profile.tooth.value_or(0.0));
+                        }
+                        if (profile.obovate.value_or(false)) {
+                            const double phase =
+                                14.0 * along + 0.16 * side + 0.19 * finger;
+                            const double tooth =
+                                edgeOffset("double", phase,
+                                           profile.tooth.value_or(0.0));
+                            maxWidth *= (0.42 + 1.26 * along) * (1.0 + tooth);
+                        }
                         const double halfWidth =
                             profile.petiolule.has_value() && *profile.petiolule != 0.0
                                 ? std::min(maxWidth,
@@ -1261,11 +2532,37 @@ namespace engine::proctree::detail {
                                                    std::sin(26.0 * along - across * 15.0)) *
                                                8.0);
                     }
+                    if (p.shape == Shape::Sword || p.shape == Shape::Scale) {
+                        const bool swordShape = p.shape == Shape::Sword;
+                        outline = swordShape
+                                      ? 0.82 * std::pow(1.0 - f,
+                                                        same(form, "strap") ? 0.34
+                                                                             : 0.63)
+                                      : 0.91 * (1.0 - f) * (1.0 + f * 0.54);
+                        if (!swordShape && !profile.scales.value_or(false))
+                            outline *= 0.67 + 0.038 * ribs +
+                                       0.18 * std::sin(math::kPi * f);
+                        if (same(blade, "Monkey Puzzle"))
+                            outline = 0.92 * std::pow(1.0 - f, 0.81) * (1.0 + 0.39 * f);
+                        if (same(blade, "Dragon's Blood Tree"))
+                            outline = 0.831 * std::pow(1.0 - std::pow(f, 2.6), 0.64);
+                        if (same(blade, "Joshua Tree"))
+                            outline = 0.899 * std::pow(1.0 - f, 0.71) * (0.98 + 0.66 * f);
+                        if (same(blade, "Cabbage Tree"))
+                            outline = 0.87 * std::pow(1.0 - std::pow(f, 2.2), 0.51) *
+                                      (0.67 + 0.37 * std::sin(math::kPi * f));
+                        if (teeth != 0.0) outline += serration * 0.54;
+                        alpha = v > 0.0 && v < 1.0 && x < outline ? 1.0 : 0.0;
+                        vein = 0.54 * rib +
+                               0.27 * std::exp(-std::fabs(std::sin(x * 39.0 + 0.9 * f)) * 5.0);
+                        t = 0.18 * f;
+                    }
                     if (same(form, "cordate") ||
                         (!(mixed && variant >= 2) && p.shape == Shape::Redbud)) {
                         const bool pointedHeart =
                             same(blade, "Eastern Redbud") ||
-                            same(blade, "Small-leaved Lime");
+                            same(blade, "Small-leaved Lime") ||
+                            profile.pointedHeart.value_or(false);
                         const double vertical = (f - 0.24) * (pointedHeart ? 1.46 : 1.27);
                         const double a = std::atan2(signedVal, vertical);
                         const double rad = std::hypot(signedVal, vertical);
@@ -1284,6 +2581,14 @@ namespace engine::proctree::detail {
                                          : 0.68 + 0.38 * std::cos(a) -
                                                0.19 * std::cos(3.0 * a) +
                                                0.077 * std::exp(-x * 16.0) + margin;
+                        if (profile.threeLobed.value_or(false)) {
+                            const double lateralTip =
+                                0.195 * std::exp(-std::fabs(std::fabs(a) - 1.1) * 4.3);
+                            rim = 0.69 + 0.13 * std::cos(a) + 0.25 * std::exp(-x * 7.0) +
+                                  lateralTip + margin;
+                        }
+                        if (profile.angled.value_or(false))
+                            rim += 0.085 * std::exp(-std::fabs(std::fabs(a) - 0.95) * 7.0);
                         const double sinus = 0.035 + 0.203 * std::exp(-x * 6.0);
                         alpha = stem || (f > sinus && f < 1.0 && rad < rim) ? 1.0 : 0.0;
                         vein = rib + 0.68 * std::exp(-std::fabs(std::sin(5.0 * a)) * rad *
@@ -1291,12 +2596,75 @@ namespace engine::proctree::detail {
                                0.2 * std::exp(-network * 9.0);
                     }
                     const bool flower3 = mixed && variant >= 2;
+                    if (!flower3 && p.shape == Shape::Raceme &&
+                        !profile.petiolule.has_value() && form == nullptr) {
+                        const double a = std::atan2(signedVal, (f - 0.21) * 1.64);
+                        const double finger =
+                            std::max(-1.0, std::min(1.0, math::jsRound(a / 1.17)));
+                        const double d = a - finger * 1.17;
+                        const double radius = std::hypot(signedVal, (f - 0.21) * 1.64);
+                        const double along =
+                            (radius * std::cos(d)) / (1.24 - 0.27 * std::fabs(finger));
+                        const double across = radius * std::fabs(std::sin(d));
+                        alpha = stem ||
+                                        (across <
+                                             (same(profile.blade, "Golden Chain Tree")
+                                                  ? 0.244
+                                                  : 0.31) *
+                                                 std::pow(std::sin(math::kPi * sat(along)),
+                                                          0.71) &&
+                                         along > 0.0 && along < 1.0)
+                                    ? 1.0
+                                    : 0.0;
+                        vein = std::exp(-across * 82.0) +
+                               0.49 * std::exp(
+                                          -std::fabs(std::sin(21.0 * along - 9.0 * across)) *
+                                          8.0);
+                    }
                     const bool plume = p.shape == Shape::Brush || p.shape == Shape::Silk;
                     const bool flameShape =
                         p.shape == Shape::Flame || p.shape == Shape::Silk;
-                    if (organShape == Shape::Bloom && flower3) {
+                    double pollen = 0.0;
+                    const bool fruitOrgan =
+                        fruitShape || organShape == Shape::Apple ||
+                        organShape == Shape::Citrus;
+                    const bool gumFlowers =
+                        p.organ == Organ::Flower && extraRec != nullptr &&
+                        extraRec->has("adultLength");
+                    auto genericFlower = [&]() {
                         const bool hasBracts =
                             profile.bracts.has_value() && *profile.bracts != 0.0;
+                        double count = 5.0;
+                        if (profile.bracts.has_value()) {
+                            count = *profile.bracts;
+                        } else if (same(p.species, "Brittlebush")) {
+                            count = 14.0;
+                        } else if (organShape == Shape::Magnolia) {
+                            count = 8.0;
+                        } else if (same(p.species, "Jungle Geranium")) {
+                            count = 4.0;
+                        }
+                        const double dy = (f - 0.5) * 1.74;
+                        const double angle = std::atan2(signedVal, dy);
+                        const double wave =
+                            angle * count + 0.105 * std::sin(angle * 5.0 + variant);
+                        const double rad = std::hypot(signedVal, dy);
+                        const double rim =
+                            hasBracts
+                                ? 0.638 + 0.25 * std::cos(wave) -
+                                      (same(p.species, "Flowering Dogwood")
+                                           ? 0.091 * std::cos(2.0 * wave)
+                                           : 0.0)
+                                : 0.693 + 0.132 * std::cos(wave) -
+                                      0.038 * std::cos(2.0 * wave);
+                        alpha = stem || (f > 0.0 && f < 1.0 && rad < rim) ? 1.0 : 0.0;
+                        vein =
+                            0.48 * std::exp(-std::fabs(std::sin(wave * 0.5)) * rad * 39.0) +
+                            0.23 * std::exp(-std::fabs(std::sin(angle * count * 4.0)) *
+                                            rad * 8.0);
+                        t = 0.31 * sat(rad * 1.45);
+                    };
+                    if (flower3) {
                         if (headFlag) {
                             const bool flat = same(p.species, "American Elderberry");
                             const bool cone = same(p.species, "Staghorn Sumac");
@@ -1317,22 +2685,158 @@ namespace engine::proctree::detail {
                                     ? 1.0
                                     : 0.0;
                             vein = 0.4 * speck;
-                        } else if (berryFlag) {
+                        } else if (organShape == Shape::Cone) {
+                            const double phase =
+                                math::kPi * (f * 9.0 + 0.22 * std::cos(signedVal * 14.0));
+                            const double radius =
+                                0.73 * std::pow(lobes, 0.53) * (1.26 - 0.74 * f) +
+                                0.055 * std::cos(phase * 2.0);
+                            alpha = stem || (f > 0.0 && f < 1.0 && x < radius) ? 1.0 : 0.0;
+                            vein = 0.36 + 0.26 * std::cos(phase * 2.0) +
+                                   0.16 * std::cos(signedVal * 23.0 + phase);
+                        } else if (fruitOrgan || berryFlag) {
                             const double dy = (f - 0.54) * 2.19;
                             const double rad = std::hypot(signedVal, dy);
-                            double rim = 0.932;
-                            if (same(p.species, "Indian Gooseberry")) {
-                                rim = 0.52 + 0.014 * std::cos(f * 22.0);
-                            } else if (same(p.species, "Surinam Cherry")) {
-                                rim = 0.86 + 0.046 * std::cos(f * 36.0);
-                            } else if (!extra && p.shape == Shape::Apple) {
-                                rim = 0.955 - 0.16 * std::exp(-x * 8.0) +
-                                      0.075 * std::sin(f * 6.0);
-                            }
-                            alpha = stem || (v > 0.0 && v < 1.0 && rad < rim) ? 1.0
-                                                                               : 0.0;
+                            const double rim =
+                                same(p.species, "Indian Gooseberry")
+                                    ? 0.52 + 0.014 * std::cos(f * 22.0)
+                                    : same(p.species, "Surinam Cherry")
+                                          ? 0.86 + 0.046 * std::cos(f * 36.0)
+                                          : (!extra && p.shape == Shape::Apple)
+                                                ? 0.955 - 0.16 * std::exp(-x * 8.0) +
+                                                      0.075 * std::sin(f * 6.0)
+                                                : 0.932;
+                            alpha = stem || (v > 0.0 && v < 1.0 && rad < rim) ? 1.0 : 0.0;
                             vein = 1.32 * sat(1.0 - rad * rad) + 0.22 * grain;
-                        } else if (variant == 3 &&
+                            const bool fruitGroup =
+                                !extra &&
+                                (same(p.species, "Brazilian Pepper Tree") ||
+                                 same(p.species, "Rio Grande Cherry") ||
+                                 same(p.species, "Sweet Cherry Tree"));
+                            if (fruitGroup) {
+                                const double across =
+                                    same(p.species, "Brazilian Pepper Tree") ? 7.0 : 3.0;
+                                const double down =
+                                    same(p.species, "Brazilian Pepper Tree") ? 8.0 : 3.0;
+                                const double row = std::floor(f * down);
+                                const double odd = std::fmod(row, 2.0) * 0.5;
+                                const double cx =
+                                    (signedVal * 0.5 + 0.5) * across + odd +
+                                    (across > 3.0 ? 0.3 * std::sin(row * 5.0 + variant)
+                                                  : 0.0);
+                                const double d =
+                                    std::hypot((std::fmod(cx, 1.0) - 0.5) / across,
+                                               (std::fmod(f * down, 1.0) - 0.5) / down) *
+                                    std::max(across, down);
+                                const double inside =
+                                    std::fabs(x * 0.5 * across) <
+                                    across * (across > 3.0 ? 0.3 : 0.4) *
+                                        sat(1.3 - 0.8 * f);
+                                alpha = stem ||
+                                                (v > 0.0 && v < 1.0 && f > 0.2 &&
+                                                 inside && d < 0.47)
+                                            ? 1.0
+                                            : 0.0;
+                            }
+                        } else if (gumFlowers) {
+                            const double y = (f - 0.27) * 1.92;
+                            const double angle = std::atan2(signedVal, y);
+                            const double radius = std::hypot(signedVal, y);
+                            const double ray = math::jsRound(angle * 8.0);
+                            const double length =
+                                1.14 - 0.21 * std::fabs(angle) +
+                                0.107 * std::sin(13.0 * ray + 1.43 * variant);
+                            const double offset = std::fabs(angle * 8.0 - ray);
+                            const bool cup = f > 0.055 && f < 0.31 && x < f * 0.9;
+                            pollen = std::fabs(length - radius) < 0.048 && offset < 0.41
+                                         ? 0.69
+                                         : 0.0;
+                            const bool fan2 =
+                                std::fabs(angle) < 1.49 &&
+                                (pollen != 0.0 ||
+                                 (radius < length && offset < 0.5 - 0.29 * radius));
+                            alpha = stem || cup || fan2 ? 1.0 : 0.0;
+                            vein = 0.39 + 0.32 * std::cos(50.0 * angle) + 0.18 * grain;
+                        } else if (organShape == Shape::Wattle &&
+                                   same(p.species, "Babul")) {
+                            const double radius =
+                                std::hypot(signedVal, (f - 0.64) * 2.92);
+                            alpha = stem ||
+                                            (f > 0.0 && f < 1.0 &&
+                                             (x < 0.041 || radius < 0.79 + 0.2 * speck))
+                                        ? 1.0
+                                        : 0.0;
+                            vein = 0.76 * (1.0 - sat(radius)) + 0.34 * grain;
+                        } else if (organShape == Shape::Wattle) {
+                            const double row = std::floor(f * 5.0);
+                            const double d = std::hypot(
+                                (signedVal -
+                                 (std::fmod(row, 2.0) != 0.0 ? 0.27 : -0.27)) *
+                                    2.35,
+                                (f * 5.0 - row - 0.5) * 1.47);
+                            alpha = stem ||
+                                            (f > 0.0 && f < 1.0 &&
+                                             (x < 0.033 || d < 0.77 + 0.18 * speck))
+                                        ? 1.0
+                                        : 0.0;
+                            vein = 0.6 * (1.0 - sat(d)) + 0.28 * grain;
+                        } else if (organShape == Shape::Firebush) {
+                            const double a =
+                                std::atan2(signedVal, (f - 0.07) * 1.7);
+                            const double radius =
+                                std::hypot(signedVal, (f - 0.07) * 1.7);
+                            const double delta =
+                                a - 0.37 * math::jsRound(a / 0.37);
+                            const double len =
+                                1.28 - 0.57 * std::fabs(a) +
+                                0.11 * std::sin(17.0 * a + variant);
+                            alpha = stem ||
+                                            (std::fabs(a) < 1.23 && radius < len &&
+                                             std::fabs(delta * radius) <
+                                                 0.074 + 0.055 * std::pow(radius / len, 4.0))
+                                        ? 1.0
+                                        : 0.0;
+                            vein = 0.67 * std::exp(-std::fabs(delta) * 16.0);
+                        } else if (!extra && plume &&
+                                   (same(p.species, "Coast Banksia") ||
+                                    same(p.species, "Firewood Banksia"))) {
+                            const double edge =
+                                (same(p.species, "Firewood Banksia")
+                                     ? 0.93 - 0.34 * f * f
+                                     : 0.77) +
+                                0.09 * std::sin(f * 139.0 + variant) + 0.054 * grain;
+                            alpha = stem ||
+                                            (f > 0.1 && f < 1.0 &&
+                                             x < edge *
+                                                     std::pow(sat(std::sin(
+                                                                     ((f - 0.1) * math::kPi) /
+                                                                     0.9)),
+                                                              0.16))
+                                        ? 1.0
+                                        : 0.0;
+                            vein = 0.4 + 0.23 * std::cos(f * 163.0 + 3.0 * x) +
+                                   0.26 * (1.0 - x);
+                        } else if (!extra && plume) {
+                            const double dy = (f - 0.1) * 1.23;
+                            const double radius = std::hypot(signedVal, dy);
+                            const double a = std::atan2(signedVal, dy);
+                            const double phase =
+                                a * (organShape == Shape::Silk ? 33.0 : 25.0) +
+                                0.18 * std::sin(15.0 * radius + variant);
+                            const double rim =
+                                0.86 + 0.093 *
+                                           std::sin(math::jsRound(phase) * 18.13 + variant);
+                            const double strand =
+                                std::fabs(phase - math::jsRound(phase));
+                            const bool tip = std::fabs(radius - rim) < 0.022;
+                            alpha = stem ||
+                                            (std::fabs(a) < 1.38 && radius < rim + 0.014 &&
+                                             strand < (tip ? 0.47 : 0.46 - 0.15 * radius))
+                                        ? 1.0
+                                        : 0.0;
+                            vein = 0.5 * (1.0 - strand);
+                        } else if (organShape == Shape::Bloom) {
+                            if (variant == 3 &&
                                    (same(shrubBloom, "bells") ||
                                     same(shrubBloom, "lacecap") ||
                                     same(p.species, "Brittlebush"))) {
@@ -1386,6 +2890,17 @@ namespace engine::proctree::detail {
                                     ? 1.0
                                     : 0.0;
                             vein = 0.6 * rib;
+                        } else if (!extra && same(p.species, "Poinsettia")) {
+                            const double breadth =
+                                std::pow(lobes, 0.761) * (1.15 - 0.41 * f) *
+                                (1.0 + 0.094 * std::sin(f * math::kPi * 6.0));
+                            alpha = stem || (v > 0.0 && v < 1.0 && x < breadth)
+                                        ? 1.0
+                                        : 0.0;
+                            vein = std::exp(-x * 41.0) +
+                                   0.41 * std::exp(
+                                             -std::fabs(std::sin(f * 18.0 - x * 4.0)) *
+                                             8.0);
                         } else if (same(p.species, "King Protea")) {
                             const bool core = variant == 3;
                             const double rim =
@@ -1420,50 +2935,14 @@ namespace engine::proctree::detail {
                             alpha = stem || r < 0.21 || v2 < rim ? 1.0 : 0.0;
                             vein = 0.23 * std::exp(
                                              -std::fabs(std::sin(angle * 12.0)) * r * 8.0);
+                            pollen = r < 0.29 + 0.026 * std::sin(angle * 31.0) ? 1.0
+                                                                               : 0.0;
                         } else {
-                            double count = 5.0;
-                            if (profile.bracts.has_value()) {
-                                count = *profile.bracts;
-                            } else if (same(p.species, "Brittlebush")) {
-                                count = 14.0;
-                            } else if (organShape == Shape::Magnolia) {
-                                count = 8.0;
-                            } else if (same(p.species, "Jungle Geranium")) {
-                                count = 4.0;
-                            }
-                            const double dy = (f - 0.5) * 1.74;
-                            const double angle = std::atan2(signedVal, dy);
-                            const double wave =
-                                angle * count + 0.105 * std::sin(angle * 5.0 + variant);
-                            const double rad = std::hypot(signedVal, dy);
-                            const double rim =
-                                hasBracts
-                                    ? 0.638 + 0.25 * std::cos(wave) -
-                                          (same(p.species, "Flowering Dogwood")
-                                               ? 0.091 * std::cos(2.0 * wave)
-                                               : 0.0)
-                                    : 0.693 + 0.132 * std::cos(wave) -
-                                          0.038 * std::cos(2.0 * wave);
-                            alpha = stem || (f > 0.0 && f < 1.0 && rad < rim) ? 1.0
-                                                                                   : 0.0;
-                            vein =
-                                0.48 * std::exp(-std::fabs(std::sin(wave * 0.5)) * rad *
-                                               39.0) +
-                                0.23 * std::exp(-std::fabs(std::sin(angle * count * 4.0)) *
-                                               rad * 8.0);
-                            t = 0.31 * sat(rad * 1.45);
+                            genericFlower();
                         }
-                    } else if (organShape == Shape::Wattle && flower3) {
-                        const double row = std::floor(f * 5.0);
-                        const double d = std::hypot(
-                            (signedVal - (std::fmod(row, 2.0) != 0.0 ? 0.27 : -0.27)) *
-                                2.35,
-                            (f * 5.0 - row - 0.5) * 1.47);
-                        alpha = stem || (f > 0.0 && f < 1.0 &&
-                                         (x < 0.033 || d < 0.77 + 0.18 * speck))
-                                    ? 1.0
-                                    : 0.0;
-                        vein = 0.6 * (1.0 - sat(d)) + 0.28 * grain;
+                        } else {
+                            genericFlower();
+                        }
                     } else if (p.shape == Shape::Maple || p.shape == Shape::Star ||
                                (profile.lobes.has_value() && p.shape == Shape::Bloom)) {
                         const bool star = p.shape == Shape::Star;
@@ -1618,7 +3097,31 @@ namespace engine::proctree::detail {
                                         : 0.0;
                         }
                         if (!stem && f < p.basalNotch * std::exp(-x * 5.0)) alpha = 0.0;
-                        const double splitTip = p.splitTip;
+                        const bool cleftOn = profile.cleft.has_value() &&
+                                             *profile.cleft != 0.0;
+                        if (cleftOn && same(form, "bilobed")) {
+                            // A single blade with two rounded lobes and ribs radiating
+                            // from the petiole.
+                            const double lobe = (x - 0.43) / 0.53;
+                            const double lobeRoot =
+                                std::sqrt(math::jsMax(0.0, 1.0 - lobe * lobe));
+                            const double top = 0.51 + 0.48 * lobeRoot;
+                            const double notch =
+                                1.0 - *profile.cleft * std::exp(-x * 6.0);
+                            const double base = 0.51 - 0.5 * lobeRoot;
+                            alpha = (stem && f < 0.3) ||
+                                            (f > base && f < math::jsMin(top, notch))
+                                        ? 1.0
+                                        : 0.0;
+                            vein = std::exp(
+                                -std::fabs(std::sin(
+                                    10.0 * std::atan2(x, (f - 0.16) * 1.8))) *
+                                14.0);
+                        }
+                        const double splitTip =
+                            p.splitTip != 0.0
+                                ? p.splitTip
+                                : (same(form, "bilobed") && !cleftOn ? 0.27 : 0.0);
                         if (splitTip != 0.0 &&
                             f > 1.0 - splitTip * std::exp(-x * 5.0)) {
                             alpha = 0.0;
@@ -1629,6 +3132,15 @@ namespace engine::proctree::detail {
                                 : p.venation;
                         if (veinsVen != Venation::Native) {
                             vein = veinPattern(p, signedVal, f, outline, ribs, speck, veinsVen);
+                        } else if (profile.basalRibs.value_or(false)) {
+                            // Strong lateral ribs run from the base to the tip.
+                            const double arch = std::pow(std::sin(math::kPi * f), 0.78);
+                            const double inner =
+                                std::exp(-std::fabs(x - 0.39 * arch) * 69.0);
+                            const double outer =
+                                std::exp(-std::fabs(x - 0.73 * arch) * 54.0);
+                            vein = (0.36 * vein + rib + inner + 0.81 * outer) *
+                                   (p.veinWidth != 0.0 ? p.veinWidth : 1.0);
                         } else if (veinWidth != 1.0) {
                             vein = std::pow(math::jsMax(0.0, vein), 1.0 / veinWidth);
                         }
@@ -1641,7 +3153,11 @@ namespace engine::proctree::detail {
                             markLeaf(profile.marks, x, side, f, outline, variant, alpha);
                         alpha = markResult.alpha;
                     }
-                    if (u < 2.0 / n || u > 1.0 - 2.0 / n || v <= 0.0 || v >= 1.0) {
+                    const double foot =
+                        p.shape == Shape::Paddle
+                            ? (2.0 / static_cast<double>(n) - 0.021) / 0.958
+                            : 0.0;
+                    if (u < 2.0 / n || u > 1.0 - 2.0 / n || v <= foot || v >= 1.0) {
                         alpha = 0.0;
                     }
                     const double freckles =
@@ -1670,9 +3186,15 @@ namespace engine::proctree::detail {
                             ? *profile.gumWax * (0.57 + 0.37 * mottled + 0.11 * variant)
                             : 0.0;
                     rough += 0.17 * wax;
+                    const double marble =
+                        !flower3 && profile.marble.has_value() && *profile.marble != 0.0
+                            ? *profile.marble *
+                                  smooth(sat((0.55 * mottled + 0.45 * mottling - 0.43) * 7.0)) *
+                                  sat(1.0 - 1.2 * vein)
+                            : 0.0;
                     double value =
                         0.82 + 0.18 * f + mottle + 0.226 * vein - 0.25 * freckles;
-                    if (berryFlag && flower3) {
+                    if ((fruitOrgan || berryFlag) && flower3) {
                         const double d =
                             sat(std::hypot(signedVal, (f - 0.54) * 2.19));
                         const double bulge = std::sqrt(1.0 - d * d);
@@ -1686,6 +3208,11 @@ namespace engine::proctree::detail {
                         rough *= 0.63;
                     }
                     const double rust = freckles * 0.84;
+                    const double age =
+                        season != 0.0 && !flower3
+                            ? smooth(sat(0.61 + mottle * 9.0 + (f - 0.65) * 0.67 +
+                                         0.38 * x - 1.65 * vein))
+                            : 0.0;
                     const size_t idx = static_cast<size_t>(i2) * 4u;
                     const bool bractsTruthy =
                         profile.bracts.has_value() && *profile.bracts != 0.0;
@@ -1694,6 +3221,16 @@ namespace engine::proctree::detail {
                     const bool trumpetsBloom = same(shrubBloom, "trumpets");
                     for (int c = 0; c < 3; c++) {
                         double colour = mix(tint[c], tipTint[c], t);
+                        if (p.shape == Shape::Paddle && !flower3) {
+                            const double from =
+                                c == 0 ? 0.56 : c == 1 ? 0.58 : 0.29;
+                            colour = mix(colour, from,
+                                         sat((0.075 - x) * 40.0) *
+                                             sat(1.35 - 5.0 * v));
+                        }
+                        if (marble != 0.0) {
+                            colour = mix(colour, tipTint[c] * 1.12, marble);
+                        }
                         if (wax != 0.0) {
                             colour = mix(colour, c == 0 ? 0.53 : c == 1 ? 0.64 : 0.68,
                                          wax);
@@ -1705,8 +3242,9 @@ namespace engine::proctree::detail {
                                 colour = v < 0.763 ? tint[c]
                                                    : tipTint[c] * (0.67 + 0.33 * vein);
                             }
-                            if (ulmo) {
-                                /* pollen colour is handled by the organ tile path */
+                            if (ulmo && pollen != 0.0) {
+                                colour = (c == 0 ? 0.98 : c == 1 ? 0.59 : 0.12) *
+                                         (0.78 + 0.36 * speck);
                             }
                             if (headFlag) {
                                 colour = tipTint[c] * (0.84 + 0.31 * speck);
@@ -1797,12 +3335,41 @@ namespace engine::proctree::detail {
                                          (p.shape == Shape::Silk ? 0.75 : 0.27) *
                                              sat(1.0 - 1.53 * f));
                         }
+                        if (extra && flower3) {
+                            colour = pollen != 0.0
+                                         ? mix(organTint[c],
+                                               c == 0 ? 1.0 : c == 1 ? 0.78 : 0.35,
+                                               pollen)
+                                         : organTint[c];
+                        }
+                        if (!flower3 && profile.youth.has_value() &&
+                            *profile.youth != 0.0) {
+                            const double youth = *profile.youth;
+                            if (profile.hasFlush) {
+                                colour = mix(colour, profile.flush[c], youth);
+                            } else {
+                                colour = mix(colour,
+                                             c == 2 ? 0.13 : c == 1 ? 0.71 : 0.67,
+                                             youth * 0.56);
+                            }
+                        }
+                        if (season != 0.0 && !flower3) {
+                            const double fade =
+                                c == 0 ? 0.91 + 0.12 * age
+                                       : 1.19 - (c == 1 ? 0.46 : 0.61) * age;
+                            colour = mix(colour,
+                                         parchment[c] * (0.93 + 0.17 * t + mottle) * fade,
+                                         season);
+                        }
                         if (hasMark) {
                             colour = mix(colour, markResult.tint[c], markResult.amount) *
                                      markResult.light;
                         }
                         colour = mix(colour,
                                      c == 0 ? 0.47 : c == 1 ? 0.25 : 0.106, rust);
+                        if (hasDry && variant == 2) {
+                            colour = dryCol[c] * (0.8 + 0.4 * t);
+                        }
                         out.albedo[idx + static_cast<size_t>(c)] =
                             clamp8(255.0 * value * colour);
                     }
@@ -1815,7 +3382,39 @@ namespace engine::proctree::detail {
             if (profile.shrubs.present) {
                 paintShrubBlooms(p, profile, seed, out);
             }
+            if (!profile.usesBranchCards && !profile.twigs &&
+                profile.gumSprayScale != 0.0) {
+                paintGumSprayAdult(profile, seed, out);
+            }
             paintGumSprayTwigs(p, profile, seed, out);
+            if (extraRec != nullptr && extraRec->has("leafSpray")) {
+                SprigSpec sp;
+                sp.form = extraRec->str("leafSpray.form");
+                sp.twig = extraRec->str("leafSpray.twig");
+                sp.hasLength = extraRec->has("leafSpray.length");
+                sp.width = extraRec->num("leafSpray.width", 0.0);
+                sp.pairs = extraRec->num("leafSpray.pairs", 0.0);
+                sp.count = extraRec->num("leafSpray.count", 0.0);
+                sp.hub = extraRec->num("leafSpray.hub", 0.0);
+                sp.first = extraRec->num("leafSpray.first", 0.0);
+                sp.last = extraRec->num("leafSpray.last", 0.0);
+                sp.length = extraRec->num("leafSpray.length", 0.0);
+                sp.half = extraRec->num("leafSpray.half", 0.0);
+                sp.angle = extraRec->num("leafSpray.angle", 0.0);
+                sp.belly = extraRec->num("leafSpray.belly", 1.0);
+                sp.round = extraRec->num("leafSpray.round", 0.75);
+                sp.stalk = extraRec->num("leafSpray.stalk", 0.08);
+                sp.ribs = extraRec->num("leafSpray.ribs", 9.0);
+                sp.teeth = extraRec->num("leafSpray.teeth", 0.0);
+                sp.tooth = extraRec->num("leafSpray.tooth", 0.1);
+                sp.wave = extraRec->num("leafSpray.wave", 0.0);
+                sp.waves = extraRec->num("leafSpray.waves", 4.0);
+                sp.veins = extraRec->num("leafSpray.veins", 1.0);
+                sp.midrib = extraRec->num("leafSpray.midrib", 1.0);
+                sp.twigEnd = extraRec->num("leafSpray.twigEnd", 0.7);
+                sp.twigWidth = extraRec->num("leafSpray.twigWidth", 0.008);
+                paintSprigsMap(p, sp, tint, out);
+            }
         }
 
         /* ── plants/shrub-blooms.js ─────────────────────────────────────── */
@@ -2965,9 +4564,28 @@ namespace engine::proctree::detail {
                 {-1.0, 0.0}, {-0.6, 0.8}, {0.35, 0.94}, {1.0, 0.0}};
             static const std::vector<LatheRow> bead = {
                 {-1.0, 0.0}, {0.05, 1.0}, {1.0, 0.0}};
+            static const std::vector<LatheRow> drop = {
+                {-1.0, 0.0}, {-0.75, 0.3}, {0.1, 0.72}, {0.6, 1.0}, {1.0, 0.0}};
+            static const std::vector<LatheRow> sausage = {
+                {-1.0, 0.0}, {-0.88, 0.62}, {-0.3, 0.92}, {0.55, 1.0},
+                {0.92, 0.62}, {1.0, 0.0}};
+            static const std::vector<LatheRow> pod = {
+                {-1.0, 0.0}, {-0.8, 0.9}, {0.8, 1.0}, {1.0, 0.0}};
+            static const std::vector<LatheRow> cylinder = {
+                {-1.0, 0.0}, {-0.93, 0.78}, {-0.2, 1.0}, {0.7, 0.93}, {1.0, 0.0}};
+            static const std::vector<LatheRow> star = {
+                {-1.0, 0.0}, {-0.35, 0.94}, {0.45, 0.9}, {1.0, 0.0}};
+            static const std::vector<LatheRow> acorn = {
+                {-1.0, 0.0}, {-0.86, 0.94}, {-0.35, 1.0}, {0.4, 0.74}, {1.0, 0.0}};
             if (same(kind, "nut")) return nut;
             if (same(kind, "sphere")) return sphere;
             if (same(kind, "bead")) return bead;
+            if (same(kind, "drop")) return drop;
+            if (same(kind, "sausage")) return sausage;
+            if (same(kind, "pod")) return pod;
+            if (same(kind, "cylinder")) return cylinder;
+            if (same(kind, "star")) return star;
+            if (same(kind, "acorn")) return acorn;
             return ball;
         }
 
@@ -2998,9 +4616,53 @@ namespace engine::proctree::detail {
             return p.tips != nullptr ? p.tips : "#ffffff";
         }
 
-        /* tree-flower-geometry.js buildFlower().  The shipped tree-flower
-           specs use head ball (fruit) and head spike (puff); other kinds and
-           heads are not represented in the dumped FlowerSpec table. */
+        /* tree-flower-geometry.js outlines table: (t, width) stations per style. */
+        struct OutlineStation {
+            double t;
+            double width;
+        };
+        const std::vector<OutlineStation>& outlineStations(const char* style, bool fine) {
+            static const std::vector<OutlineStation> roundC = {
+                {0.5, 0.94}, {0.87, 0.82}, {1.0, 0.36}};
+            static const std::vector<OutlineStation> roundF = {
+                {0.2, 0.44}, {0.45, 0.88}, {0.7, 1.0}, {0.9, 0.78}, {1.0, 0.36}};
+            static const std::vector<OutlineStation> notchC = {
+                {0.56, 0.92}, {0.92, 0.9}, {1.0, 0.62}};
+            static const std::vector<OutlineStation> notchF = {
+                {0.2, 0.42}, {0.45, 0.84}, {0.72, 1.0}, {0.93, 0.86}, {1.0, 0.58}};
+            static const std::vector<OutlineStation> clawC = {
+                {0.3, 0.16}, {0.68, 1.0}, {1.0, 0.5}};
+            static const std::vector<OutlineStation> clawF = {
+                {0.18, 0.13}, {0.36, 0.2}, {0.58, 0.88}, {0.8, 1.0}, {1.0, 0.46}};
+            static const std::vector<OutlineStation> strapC = {
+                {0.55, 1.0}, {1.0, 0.42}};
+            static const std::vector<OutlineStation> strapF = {
+                {0.24, 0.72}, {0.6, 1.0}, {0.88, 0.8}, {1.0, 0.36}};
+            static const std::vector<OutlineStation> pointC = {
+                {0.48, 1.0}, {1.0, 0.05}};
+            static const std::vector<OutlineStation> pointF = {
+                {0.22, 0.72}, {0.45, 1.0}, {0.76, 0.62}, {1.0, 0.05}};
+            static const std::vector<OutlineStation> lobeC = {
+                {0.12, 0.9}, {0.6, 1.0}, {1.0, 0.36}};
+            static const std::vector<OutlineStation> lobeF = {
+                {0.06, 0.86}, {0.35, 1.0}, {0.7, 0.92}, {0.9, 0.66}, {1.0, 0.28}};
+            static const std::vector<OutlineStation> veilC = {
+                {0.3, 0.86}, {0.66, 0.9}, {1.0, 0.12}};
+            static const std::vector<OutlineStation> veilF = {
+                {0.14, 0.6}, {0.34, 0.96}, {0.6, 1.0}, {0.82, 0.6}, {1.0, 0.06}};
+            const char* sname =
+                (style != nullptr && *style != '\0') ? style : "round";
+            if (same(sname, "round")) return fine ? roundF : roundC;
+            if (same(sname, "notch")) return fine ? notchF : notchC;
+            if (same(sname, "claw")) return fine ? clawF : clawC;
+            if (same(sname, "strap")) return fine ? strapF : strapC;
+            if (same(sname, "point")) return fine ? pointF : pointC;
+            if (same(sname, "lobe")) return fine ? lobeF : lobeC;
+            if (same(sname, "veil")) return fine ? veilF : veilC;
+            return fine ? roundF : roundC;
+        }
+
+        /* tree-flower-geometry.js buildFlower(). */
         void buildFlower(FlowerSketch& batch, const FlowerSpec& spec,
                          const Recipe& p, const FlowerItem& item, bool full) {
             const math::Vec3 base = item.base;
@@ -3013,19 +4675,23 @@ namespace engine::proctree::detail {
             math::Vec3 w;
             w.crossVectors(dir, u);
             const char* own = flowerColour(p, spec);
-            math::Color petal2 = math::Color::fromHex(own != nullptr ? own : "#ffffff");
-            std::vector<math::Color> shades2;
-            if (spec.shadeCount > 0 && spec.colour != nullptr && own == spec.colour) {
+            math::Color petal = math::Color::fromHex(own != nullptr ? own : "#ffffff");
+            if (spec.pale != 0.0) {
+                const math::Color white = math::Color::fromHex("#ffffff");
+                petal.lerp(white, spec.pale);
+            }
+            std::vector<math::Color> shades;
+            if (spec.shadeCount > 0 && spec.colour != nullptr && same(own, spec.colour)) {
                 for (int i = 0; i < spec.shadeCount; i++) {
-                    shades2.push_back(math::Color::fromHex(spec.shades[i]));
+                    shades.push_back(math::Color::fromHex(spec.shades[i]));
                 }
             }
-            math::Color stalk2 =
-                spec.stalk != nullptr ? math::Color::fromHex(spec.stalk) : item.green;
+            const math::Color stalk = spec.stalk != nullptr
+                                          ? math::Color::fromHex(spec.stalk)
+                                          : item.green;
             math::Vec3 out;
             math::Color shade;
-            const bool fine = full && (spec.hasN ? spec.n[1] : 1.0) <= 36.0;
-            (void)fine;
+            const bool fine = full && (spec.nArray ? spec.n[1] : 1.0) <= 36.0;
             const double turn = math::kPi * (3.0 - std::sqrt(5.0));
 
             auto put = [&](const math::Vec3& at, int panel, double s, double t,
@@ -3065,8 +4731,7 @@ namespace engine::proctree::detail {
                         const double reach =
                             rows[j].r * o.radius *
                             (1.0 + o.rib * std::cos(o.ribs * (a - o.spin)) *
-                                       (o.ribs != 0.0 && rows[j].r > 0.3 ? 1.0
-                                                                        : 0.0));
+                                       (o.ribs != 0.0 && rows[j].r > 0.3 ? 1.0 : 0.0));
                         math::Vec3 pos = at;
                         pos.addScaledVector(axis, rows[j].z * o.half);
                         pos.addScaledVector(ray(a), reach);
@@ -3080,8 +4745,7 @@ namespace engine::proctree::detail {
                                           first + static_cast<uint32_t>(i) + 1u);
                             } else if (point3) {
                                 batch.tri(last + static_cast<uint32_t>(i),
-                                          last + static_cast<uint32_t>(i) + 1u,
-                                          first);
+                                          last + static_cast<uint32_t>(i) + 1u, first);
                             } else {
                                 batch.quad(last + static_cast<uint32_t>(i),
                                            last + static_cast<uint32_t>(i) + 1u,
@@ -3095,8 +4759,8 @@ namespace engine::proctree::detail {
                 }
             };
 
-            auto stem = [&](const math::Vec3& from, const math::Vec3& to,
-                            double r2, const math::Color& c2, int sides) {
+            auto stemFull = [&](const math::Vec3& from, const math::Vec3& to,
+                                double r2, const math::Color& c2, int sides) {
                 math::Vec3 axis = to;
                 axis.sub(from);
                 const double half = axis.length();
@@ -3107,6 +4771,9 @@ namespace engine::proctree::detail {
                 o.half = half;
                 o.panel = 0;
                 lathe(from, axis, rows, full ? sides + 1 : 3, c2, c2, o);
+            };
+            auto stem = [&](const math::Vec3& from, const math::Vec3& to, double r2) {
+                stemFull(from, to, r2, stalk, 3);
             };
 
             auto filament = [&](const math::Vec3& from, const math::Vec3& to,
@@ -3127,62 +4794,66 @@ namespace engine::proctree::detail {
                 batch.tri(k, k + 1u, k + 2u);
             };
 
-            auto pedicel = [&](const math::Vec3& from, const math::Vec3& to,
-                               int i2) {
-                if (full) {
-                    stem(from, to, 7e-3, stalk2, 3);
-                } else {
-                    filament(from, to, 8e-3, stalk2, stalk2, i2);
-                }
+            auto pedicel = [&](const math::Vec3& from, const math::Vec3& to, int i2) {
+                if (full) stemFull(from, to, 7e-3, stalk, 3);
+                else filament(from, to, 8e-3, stalk, stalk, i2);
+            };
+
+            struct LaminaOpt {
+                double glow = 1.0;
+                const char* style = "round";
+                double wide = 0.42;
+                double cup = 0.3;
+                double curl = 0.0;
+                double fold = 0.18;
+                const math::Color* claw = nullptr;
+                double clawAt = 0.35;
+                const math::Color* colour = nullptr;
+                const math::Color* tip = nullptr;
             };
 
             auto lamina = [&](const math::Vec3& at, const math::Vec3& axis,
                               const math::Vec3& rayVec, double reach,
-                              double styleWide, double cupVal, double foldVal,
-                              double curlVal, double glowVal,
-                              const math::Color* ownPtr, const math::Color* clawPtr,
-                              double clawAtVal, bool notchRef) {
-                /* outlines.round[fine] (full specs measure/paint fine petals) */
-                static const std::vector<LatheRow> roundFine = {
-                    {0.2, 0.44}, {0.45, 0.88}, {0.7, 1.0}, {0.9, 0.78}, {1.0, 0.36}};
-                const std::vector<LatheRow>& rows = roundFine;
+                              const LaminaOpt& opts) {
+                const std::vector<OutlineStation>& rows =
+                    outlineStations(opts.style, fine);
                 math::Vec3 side;
                 side.crossVectors(axis, rayVec);
                 math::Color c;
                 math::Vec3 pos = at.clone();
-                const int cols = 2;
+                const int cols = fine ? 2 : 1;
                 auto paint = [&](double t) -> math::Color {
-                    if (ownPtr != nullptr) c.copy(*ownPtr);
-                    else c.copy(petal2);
-                    if (clawPtr != nullptr) {
-                        c.lerp(*clawPtr,
-                               std::pow(math::jsMax(0.0, 1.0 - t / clawAtVal), 0.7));
-                    }
+                    if (opts.colour != nullptr) c.copy(*opts.colour);
+                    else c.copy(petal);
+                    if (opts.tip != nullptr)
+                        c.lerp(*opts.tip, math::jsMax(0.0, (t - 0.5) * 2.0));
+                    if (opts.claw != nullptr)
+                        c.lerp(*opts.claw,
+                               std::pow(math::jsMax(0.0, 1.0 - t / opts.clawAt), 0.7));
                     return c;
                 };
                 uint32_t last = put(pos, 1, 0.5, 0.0, paint(0.0), 0.86);
                 double from = 0.0;
                 for (size_t j = 0; j < rows.size(); j++) {
-                    const double t = rows[j].z;
-                    const double width = rows[j].r;
-                    const double angle = cupVal + curlVal * (t + from) * 0.5;
-                    pos.addScaledVector(rayVec,
-                                        std::cos(angle) * (t - from) * reach);
-                    pos.addScaledVector(axis,
-                                        std::sin(angle) * (t - from) * reach);
-                    const double half = width * styleWide * reach;
+                    const double t = rows[j].t;
+                    const double width = rows[j].width;
+                    const double angle = opts.cup + opts.curl * (t + from) * 0.5;
+                    pos.addScaledVector(rayVec, std::cos(angle) * (t - from) * reach);
+                    pos.addScaledVector(axis, std::sin(angle) * (t - from) * reach);
+                    const double half = width * opts.wide * reach;
                     const uint32_t first = static_cast<uint32_t>(batch.count);
                     for (int i = 0; i <= cols; i++) {
                         const double x = (2.0 * i) / cols - 1.0;
                         math::Vec3 edge = pos.clone();
                         edge.addScaledVector(side, x * half);
-                        const double lift = std::fabs(x) * foldVal * half;
+                        const double lift = std::fabs(x) * opts.fold * half;
                         edge.addScaledVector(axis, lift * std::cos(angle));
                         edge.addScaledVector(rayVec, -lift * std::sin(angle));
-                        if (notchRef && j == rows.size() - 1u && x == 0.0)
+                        if (same(opts.style, "notch") && j == rows.size() - 1u &&
+                            x == 0.0)
                             edge.addScaledVector(rayVec, -0.13 * reach);
                         put(edge, 1, static_cast<double>(i) / cols, t, paint(t),
-                            glowVal * (0.92 + 0.1 * t - (x != 0.0 ? 0.0 : 0.05)));
+                            opts.glow * (0.92 + 0.1 * t - (x != 0.0 ? 0.0 : 0.05)));
                     }
                     for (int i = 0; i < cols; i++) {
                         if (j)
@@ -3199,14 +4870,23 @@ namespace engine::proctree::detail {
                 }
             };
 
+            const char* head = spec.head != nullptr ? spec.head : "one";
+            const bool hasEye = spec.eye != nullptr && *spec.eye != '\0';
+            math::Color eyeCol;
+            if (hasEye) eyeCol = math::Color::fromHex(spec.eye);
+            const bool hasBoss = spec.boss != nullptr && *spec.boss != '\0';
+            math::Color bossCol;
+            if (hasBoss) bossCol = math::Color::fromHex(spec.boss);
+            const math::Color antherCol =
+                math::Color::fromHex(spec.anther != nullptr ? spec.anther : "#ffc94a");
+            const math::Color filaments =
+                spec.filament != nullptr ? math::Color::fromHex(spec.filament) : petal;
+            const bool antherSet = spec.anther != nullptr && *spec.anther != '\0';
+
             auto stamens = [&](const math::Vec3& at, const math::Vec3& axis,
                                double reach, int count, double length,
                                double spread) {
                 const AcrossFn ray = acrossFn(axis);
-                const math::Color antherCol =
-                    math::Color::fromHex(spec.anther != nullptr ? spec.anther : "#ffc94a");
-                const math::Color filCol =
-                    spec.filament != nullptr ? math::Color::fromHex(spec.filament) : petal2;
                 for (int i = 0; i < count; i++) {
                     const double t = std::sqrt((i + 0.5) / static_cast<double>(count));
                     const double a = static_cast<double>(i) * turn;
@@ -3215,195 +4895,701 @@ namespace engine::proctree::detail {
                     to.addScaledVector(ray(a), reach * spread * t);
                     filament(at, to,
                              reach * spec.stamenWidth * (full ? 0.6 : 1.0),
-                             filCol, antherCol, i);
+                             filaments, antherCol, i);
                 }
             };
 
-            auto flower3 = [&](const math::Vec3& at, const math::Vec3& axis,
-                               double reach, double spin, int i2) {
-                if (!shades2.empty()) {
-                    petal2 = shades2[static_cast<size_t>(i2) % shades2.size()];
+            auto pickVal = [&](const double* pair, bool has, double fallback) {
+                if (!has) return fallback;
+                return full ? pair[1] : pair[0];
+            };
+
+            auto rosette = [&](const math::Vec3& at, const math::Vec3& axis,
+                               double r, int n, double spin, double cup) {
+                const AcrossFn ray = acrossFn(axis);
+                const math::Color hubCol = hasEye ? eyeCol : petal;
+                const uint32_t hub = put(at, 1, 0.5, 0.0, hubCol, 0.88);
+                const double pn = pickVal(spec.n, spec.hasN, 1.0);
+                const int step = pn > 9.0 ? 2 : 3;
+                const int total = step * n;
+                double notch = 0.68;
+                if (spec.style != nullptr) {
+                    if (same(spec.style, "claw")) notch = 0.34;
+                    else if (same(spec.style, "strap")) notch = 0.5;
                 }
-                if (same(spec.kind, "open")) {
+                const bool marked = spec.marked != nullptr && *spec.marked != '\0';
+                math::Color markedCol;
+                if (marked) markedCol = math::Color::fromHex(spec.marked);
+                static const double steps3[3] = {0.0, 0.24, 0.76};
+                for (int i = 0; i < total; i++) {
+                    const int k = i % step;
+                    const double reach = r * (k ? 1.0 : notch);
+                    const double frac = step == 2 ? static_cast<double>(k) / 2.0
+                                                  : steps3[k];
+                    const double a = spin +
+                        (2.0 * math::kPi *
+                         (std::floor(static_cast<double>(i) / step) + frac)) /
+                            static_cast<double>(n);
+                    const math::Color& mark =
+                        (marked && k && i < step) ? markedCol : petal;
+                    math::Vec3 p = at.clone();
+                    p.addScaledVector(ray(a), reach * std::cos(cup));
+                    p.addScaledVector(axis, reach * std::sin(cup) * (k ? 1.0 : 0.8));
+                    put(p, 1, 0.5, k ? 1.0 : 0.0, mark, k ? 1.0 : 0.92);
+                }
+                for (int i = 0; i < total; i++) {
+                    batch.tri(hub, hub + 1u + static_cast<uint32_t>((i + 1) % total),
+                              hub + 1u + static_cast<uint32_t>(i));
+                }
+            };
+
+            auto flower = [&](const math::Vec3& at, const math::Vec3& axis,
+                              double reach, double spin, int i2) {
+                if (!shades.empty()) {
+                    petal = shades[static_cast<size_t>(i2) % shades.size()];
+                }
+                const char* kind = spec.kind != nullptr ? spec.kind : "";
+                if (same(kind, "open")) {
                     const int petals = static_cast<int>(spec.petals);
+                    const bool crowded =
+                        !full && !same(head, "one") &&
+                        pickVal(spec.n, spec.hasN, 1.0) > 9.0;
+                    math::Vec3 at2 = at;
+                    if (spec.tube != 0.0 && crowded) {
+                        at2.addScaledVector(axis, reach * spec.tube);
+                    } else if (spec.tube != 0.0) {
+                        const math::Vec3 mouth =
+                            at2.clone().addScaledVector(axis, reach * spec.tube);
+                        const math::Color tubeCol =
+                            spec.tubeColour != nullptr
+                                ? math::Color::fromHex(spec.tubeColour)
+                                : petal;
+                        LatheOpt o;
+                        o.radius = reach * (spec.hasBore ? spec.bore : 0.09);
+                        o.half = reach * spec.tube;
+                        o.panel = 1;
+                        const std::vector<LatheRow> rows{{0.0, 0.4}, {1.0, 1.0}};
+                        lathe(at2, axis, rows, full ? 7 : 3, tubeCol, petal, o);
+                        at2 = mouth;
+                    }
                     const AcrossFn ray = acrossFn(axis);
-                    const double cupBase = spec.cup;
-                    const double wide = spec.wide;
-                    const double fold = spec.fold;
-                    const int whorls = spec.hasWhorls ? static_cast<int>(spec.whorls) : 1;
-                    const bool hasEye = spec.eye != nullptr;
-                    math::Color eyeCol =
-                        math::Color::fromHex(spec.eye != nullptr ? spec.eye : "#ffffff");
-                    for (int k = 0; k < whorls; k++) {
-                        const double s = 1.0 - 0.17 * k;
-                        for (int i = 0; i < petals; i++) {
-                            const double a = spin +
-                                ((static_cast<double>(i) + 0.5 * static_cast<double>(k)) *
-                                 2.0 * math::kPi) /
-                                    static_cast<double>(petals);
-                            const math::Vec3 dirVec = ray(a);
-                            const double cupVal =
-                                cupBase + 0.42 * k + 0.07 * std::sin(i * 5.0 + spin);
-                            const math::Color* ownPtr = nullptr;
-                            math::Color markedCol;
-                            if (i == 0 && spec.marked != nullptr) {
-                                markedCol = math::Color::fromHex(spec.marked);
-                                ownPtr = &markedCol;
+                    const bool rounded = spec.style == nullptr ||
+                                         same(spec.style, "round") ||
+                                         same(spec.style, "notch") ||
+                                         same(spec.style, "claw");
+                    const bool simple =
+                        !full && !same(head, "one") && (crowded || rounded);
+                    const int whorls =
+                        spec.hasWhorls ? static_cast<int>(spec.whorls) : 1;
+                    if (simple) {
+                        for (int k = 0; k < whorls; k++) {
+                            rosette(at2, axis, reach * (1.0 - 0.35 * k),
+                                    std::min(petals, 6), spin + k,
+                                    spec.cup + 0.5 * k);
+                        }
+                    } else {
+                        for (int k = 0; k < whorls; k++) {
+                            const double s = 1.0 - 0.17 * k;
+                            for (int i = 0; i < petals; i++) {
+                                const double a = spin +
+                                    ((static_cast<double>(i) +
+                                      0.5 * static_cast<double>(k)) *
+                                     2.0 * math::kPi) /
+                                        static_cast<double>(petals);
+                                const math::Vec3 dirVec = ray(a);
+                                LaminaOpt opts;
+                                opts.style = spec.style != nullptr ? spec.style : "round";
+                                opts.wide = spec.hasWide ? spec.wide : 0.42;
+                                opts.cup = spec.cup + 0.42 * k +
+                                           0.07 * std::sin(i * 5.0 + spin);
+                                opts.curl = spec.curl;
+                                opts.fold = spec.fold;
+                                opts.clawAt = spec.hasClawAt ? spec.clawAt : 0.35;
+                                opts.claw = hasEye ? &eyeCol : nullptr;
+                                math::Color markedCol;
+                                const bool marked =
+                                    i == 0 && spec.marked != nullptr &&
+                                    *spec.marked != '\0';
+                                if (marked) {
+                                    markedCol = math::Color::fromHex(spec.marked);
+                                    opts.colour = &markedCol;
+                                }
+                                lamina(at2, axis, dirVec,
+                                       reach * s *
+                                           (1.0 + 0.05 * std::sin(i * 7.0 + spin)),
+                                       opts);
                             }
-                            lamina(at, axis, dirVec,
-                                   reach * s * (1.0 + 0.05 * std::sin(i * 7.0 + spin)),
-                                   wide, cupVal, fold, 0.0, 1.0, ownPtr,
-                                   hasEye ? &eyeCol : nullptr, 0.35, false);
                         }
                     }
-                    if (spec.boss != nullptr) {
-                        const math::Color bossCol = math::Color::fromHex(spec.boss);
-                        math::Vec3 bAt = at.clone();
-                        bAt.addScaledVector(axis, reach * spec.bossAt);
-                        const double bSize = spec.bossSize;
+                    if (hasBoss) {
                         LatheOpt o;
-                        o.radius = reach * bSize;
-                        o.half = reach * (spec.hasBossHeight ? spec.bossHeight : bSize);
+                        o.radius = reach * spec.bossSize;
+                        o.half = reach *
+                                 (spec.hasBossHeight ? spec.bossHeight : spec.bossSize);
+                        math::Vec3 bAt = at2.clone();
+                        bAt.addScaledVector(axis, reach * spec.bossAt);
                         lathe(bAt, axis, latheRows("ball"), full ? 7 : 4, bossCol,
                               bossCol, o);
                     }
                     if (spec.hasStamens) {
                         const int count = static_cast<int>(
-                            spec.stamens[full ? 1 : 0]);
-                        stamens(at, axis, reach, count, spec.stamen,
+                            pickVal(spec.stamens, true, 0.0));
+                        stamens(at2, axis, reach, count, spec.stamen,
                                 spec.stamenSpread);
                     }
                     return;
                 }
-                if (same(spec.kind, "fruit")) {
-                    const char* profileName = spec.profile != nullptr ? spec.profile
-                                                                     : "ball";
-                    math::Color deep = petal2;
-                    deep.multiplyScalar(spec.shade != 0.0 ? spec.shade : 0.82);
-                    const int sides = spec.hasSides ? static_cast<int>(spec.sides[1])
-                                                    : (full ? 12 : 5);
+                if (same(kind, "bell")) {
+                    if (!full && spec.frill != 0.0) {
+                        rosette(at, axis, reach * spec.frill, 5, spin, 0.35);
+                        return;
+                    }
+                    int sides = 15;
+                    if (!full) {
+                        if (spec.hasSides)
+                            sides = static_cast<int>(full ? spec.sides[1]
+                                                          : spec.sides[0]);
+                        else if (spec.hasAround) sides = static_cast<int>(spec.around);
+                        else sides = 5;
+                    }
+                    const double longVal = spec.hasLong ? spec.bellLong : 2.0;
+                    const double lip = spec.hasLip ? spec.lip : 1.0;
+                    const double throat = spec.hasThroat ? spec.throat : 0.6;
+                    const double waist = spec.hasWaist ? spec.waist : 0.4;
+                    std::vector<LatheRow> rows;
+                    if (full) {
+                        rows = {{0.0, 0.24},
+                                {0.3, waist},
+                                {0.72, throat},
+                                {0.93, math::mix(throat, lip, 0.8)},
+                                {spec.reflex ? 0.9 : 1.0, lip}};
+                    } else if (spec.hasSides) {
+                        rows = {{0.0, 0.3}, {1.0, lip}};
+                    } else {
+                        rows = {{0.0, 0.3}, {0.62, throat}, {1.0, lip}};
+                    }
                     LatheOpt o;
-                    o.radius = reach * (spec.girth != 0.0 ? spec.girth : 1.0);
-                    o.half = reach;
+                    o.radius = reach;
+                    o.half = reach * longVal;
+                    o.ribs = 5.0;
+                    o.rib = full ? 0.12 : 0.0;
+                    o.panel = 1;
                     o.spin = spin;
-                    o.panel = 3;
-                    lathe(at, axis, latheRows(profileName), sides, deep, petal2, o);
+                    if (spec.hasEyeReach) o.blend = spec.eyeReach;
+                    lathe(at, axis, rows, sides, hasEye ? eyeCol : petal, petal, o);
+                    if (full && (!spec.hasLobes || spec.lobes != 0.0)) {
+                        const AcrossFn ray = acrossFn(axis);
+                        for (int i = 0; i < 5; i++) {
+                            const double a = spin + (i * 2.0 * math::kPi) / 5.0;
+                            math::Vec3 lobeAt = at.clone();
+                            lobeAt.addScaledVector(axis, reach * longVal * 0.96);
+                            lobeAt.addScaledVector(ray(a), reach * lip * 0.84);
+                            LaminaOpt opts;
+                            opts.style = "lobe";
+                            opts.wide = 0.72;
+                            opts.cup = spec.hasLobeCup ? spec.lobeCup : 0.15;
+                            opts.curl = -0.5;
+                            opts.fold = 0.3;
+                            opts.glow = 1.2;
+                            lamina(lobeAt, axis, ray(a),
+                                   reach * (spec.hasLobe ? spec.lobe : 0.75), opts);
+                        }
+                    }
+                    if (hasBoss) {
+                        LatheOpt bo;
+                        bo.radius = reach * 0.24;
+                        bo.half = reach * 0.5;
+                        math::Vec3 bAt = at.clone();
+                        bAt.addScaledVector(axis, reach * longVal * 0.86);
+                        lathe(bAt, axis, latheRows("ball"), 4, bossCol, bossCol, bo);
+                    }
                     return;
                 }
-                if (same(spec.kind, "puff")) {
+                if (same(kind, "sabre")) {
                     const AcrossFn ray = acrossFn(axis);
-                    const int count =
-                        spec.hasHairs ? static_cast<int>(spec.hairs[1]) : 24;
-                    const double cover = 1.0;
+                    const math::Color brown = math::Color::fromHex("#6d4a30");
+                    math::Color c = brown;
+                    c.lerp(petal, spec.hasCalyx ? spec.calyx : 0.35);
+                    LatheOpt o;
+                    o.radius = reach * 0.085;
+                    o.half = reach * 0.24;
+                    o.panel = 0;
+                    const std::vector<LatheRow> rows{{0.0, 0.5}, {1.0, 1.0}};
+                    lathe(at, axis, rows, full ? 6 : 3, c, c, o);
+                    math::Vec3 lAt = at.clone();
+                    lAt.addScaledVector(axis, reach * 0.18);
+                    LaminaOpt opts;
+                    opts.style = "strap";
+                    opts.wide = spec.hasWide ? spec.wide : 0.17;
+                    opts.cup = 0.12;
+                    opts.curl = -(spec.hasArch ? spec.arch : 0.55);
+                    opts.fold = 0.95;
+                    lamina(lAt, ray(spin), axis, reach * 0.86, opts);
+                    if (full && spec.show) {
+                        for (int i = 0; i < 4; i++) {
+                            math::Vec3 from = at.clone();
+                            from.addScaledVector(axis, reach * 0.2);
+                            math::Vec3 to = at.clone();
+                            to.addScaledVector(axis, reach * (0.86 + 0.05 * i));
+                            to.addScaledVector(ray(spin), -reach * 0.05 * i);
+                            filament(from, to, reach * 0.013, petal, antherCol, i);
+                        }
+                    }
+                    return;
+                }
+                if (same(kind, "pea")) {
+                    const AcrossFn ray = acrossFn(axis);
+                    const math::Vec3 upward = ray(spin);
+                    if (full) {
+                        LatheOpt o;
+                        o.radius = reach * 0.17;
+                        o.half = reach * 0.22;
+                        o.panel = 0;
+                        lathe(at, axis, latheRows("drop"), 5, stalk, stalk, o);
+                    }
+                    const double wide = spec.hasWide ? spec.wide : 0.52;
+                    LaminaOpt banner;
+                    banner.style = "notch";
+                    banner.wide = wide;
+                    banner.cup = 0.75;
+                    banner.curl = -0.35;
+                    banner.fold = 0.24;
+                    banner.claw = hasEye ? &eyeCol : nullptr;
+                    banner.clawAt = 0.45;
+                    lamina(at, axis, upward, reach * 0.86, banner);
+                    const math::Color keel = petal;
+                    LaminaOpt keelOpt;
+                    keelOpt.style = "point";
+                    keelOpt.wide = 0.3;
+                    keelOpt.cup = -0.2;
+                    keelOpt.curl = 0.45;
+                    keelOpt.fold = 1.05;
+                    keelOpt.colour = &keel;
+                    lamina(at, upward, axis, reach * 0.74, keelOpt);
+                    if (full) {
+                        for (double s : {-1.0, 1.0}) {
+                            LaminaOpt wing;
+                            wing.style = "round";
+                            wing.wide = 0.34;
+                            wing.cup = 0.95;
+                            wing.fold = 0.3;
+                            wing.colour = &keel;
+                            lamina(at, axis, ray(spin + s * 1.9), reach * 0.66, wing);
+                        }
+                    }
+                    return;
+                }
+                if (same(kind, "lipped")) {
+                    const AcrossFn ray = acrossFn(axis);
+                    const math::Vec3 mouth =
+                        at.clone().addScaledVector(axis, reach * 0.42);
+                    LatheOpt o;
+                    o.radius = reach * 0.13;
+                    o.half = reach * 0.42;
+                    o.panel = 1;
+                    const std::vector<LatheRow> rows{{0.0, 0.5}, {1.0, 1.0}};
+                    lathe(at, axis, rows, full ? 7 : 3, stalk, petal, o);
+                    LaminaOpt hood;
+                    hood.style = "strap";
+                    hood.wide = 0.24;
+                    hood.cup = 0.35;
+                    hood.curl = -1.1;
+                    hood.fold = 0.6;
+                    lamina(mouth, ray(spin), axis, reach * 0.62, hood);
+                    const int shiftCount = full ? 3 : 1;
+                    static const double fullShifts[3] = {-0.62, 0.0, 0.62};
+                    for (int si = 0; si < shiftCount; si++) {
+                        const double s = full ? fullShifts[si] : 0.0;
+                        LaminaOpt lips;
+                        lips.style = "lobe";
+                        lips.wide = full ? 0.26 : 0.46;
+                        lips.cup = 0.35;
+                        lips.curl = -0.9;
+                        lips.fold = -0.2;
+                        lips.claw = hasEye ? &eyeCol : nullptr;
+                        lips.clawAt = 0.6;
+                        lamina(mouth, axis, ray(spin + math::kPi + s),
+                               reach * (s != 0.0 ? 0.55 : 0.68), lips);
+                    }
+                    return;
+                }
+                if (same(kind, "floret")) {
+                    const int petals = static_cast<int>(spec.petals);
+                    const AcrossFn ray = acrossFn(axis);
+                    if (full) {
+                        for (int i = 0; i < petals; i++) {
+                            LaminaOpt opts;
+                            opts.style = spec.style != nullptr ? spec.style : "round";
+                            opts.wide = spec.hasWide ? spec.wide : 0.42;
+                            opts.cup = spec.cup;
+                            opts.curl = spec.curl;
+                            opts.fold = spec.fold;
+                            opts.clawAt =
+                                spec.hasClawAt ? spec.clawAt : 0.35;
+                            opts.claw = hasEye ? &eyeCol : nullptr;
+                            lamina(at, axis,
+                                   ray(spin + (2.0 * math::kPi * i) / petals),
+                                   reach, opts);
+                        }
+                        if (hasBoss) {
+                            LatheOpt bo;
+                            bo.radius = reach * 0.24;
+                            bo.half = reach * 0.24;
+                            lathe(at, axis, latheRows("ball"), 4, bossCol, bossCol, bo);
+                        }
+                        return;
+                    }
+                    const uint32_t hub = put(at, 1, 0.5, 0.0,
+                                             hasEye ? eyeCol : petal, 0.9);
+                    if (spec.hasRays && spec.rays != 0.0) {
+                        for (int i = 0; i < petals; i++) {
+                            const double a = spin + (2.0 * math::kPi * i) / petals;
+                            for (double s : {-1.0, 1.0}) {
+                                math::Vec3 p = at.clone();
+                                p.addScaledVector(ray(a + s * spec.rays), reach);
+                                p.addScaledVector(
+                                    axis, reach * (0.2 + 0.1 * std::sin(i * 4.0)));
+                                put(p, 1, 0.5 + 0.4 * s, 0.9, petal);
+                            }
+                            batch.tri(hub, hub + 1u + 2u * static_cast<uint32_t>(i),
+                                      hub + 2u + 2u * static_cast<uint32_t>(i));
+                        }
+                        if (hasBoss) {
+                            const uint32_t q = static_cast<uint32_t>(batch.count);
+                            const double bossSize =
+                                spec.hasBossSize ? spec.bossSize : 0.3;
+                            for (int i = 0; i < 4; i++) {
+                                math::Vec3 p = at.clone();
+                                p.addScaledVector(
+                                    ray(spin + (math::kPi * i) / 2.0),
+                                    reach * bossSize);
+                                p.addScaledVector(axis, reach * 0.17);
+                                put(p, 3, i / 4.0, 0.5, bossCol);
+                            }
+                            batch.quad(q, q + 1u, q + 2u, q + 3u);
+                        }
+                        return;
+                    }
+                    const int m = std::min(petals, 5);
+                    for (int i = 0; i < m; i++) {
+                        math::Vec3 p = at.clone();
+                        p.addScaledVector(
+                            ray(spin + (2.0 * math::kPi * i) / m),
+                            reach * (1.0 + 0.12 * std::cos(i * 9.0)));
+                        p.addScaledVector(
+                            axis, reach * 0.24 * (1.0 + std::sin(i * 4.0)));
+                        put(p, 1, i / static_cast<double>(m), 0.8, petal);
+                    }
+                    for (int i = 0; i < m; i++) {
+                        batch.tri(hub, hub + 1u + static_cast<uint32_t>(i),
+                                  hub + 1u +
+                                      static_cast<uint32_t>((i + 1) % m));
+                    }
+                    return;
+                }
+                if (same(kind, "puff")) {
+                    const AcrossFn ray = acrossFn(axis);
+                    const int count = static_cast<int>(
+                        pickVal(spec.hairs, spec.hasHairs, 24.0));
+                    const double cover = spec.hasHairCover ? spec.hairCover : 1.0;
+                    const math::Color tipCol = antherSet ? antherCol : petal;
                     for (int i = 0; i < count; i++) {
                         const double z =
-                            1.0 - (2.0 * i + 1.0) / static_cast<double>(count) * cover;
+                            1.0 - ((2.0 * i + 1.0) / static_cast<double>(count)) *
+                                      cover;
                         const double a = spin + static_cast<double>(i) * turn;
                         math::Vec3 way = ray(a);
                         way.multiplyScalar(std::sqrt(math::jsMax(0.0, 1.0 - z * z)));
                         way.addScaledVector(axis, z);
                         const double core = spec.core != 0.0 ? spec.core : 0.1;
-                        math::Vec3 foot = at;
+                        math::Vec3 foot = at.clone();
                         foot.addScaledVector(way, reach * core * 0.8);
-                        math::Vec3 tipPos = at;
+                        math::Vec3 tipPos = at.clone();
                         tipPos.addScaledVector(
                             way, reach * (0.93 + 0.09 * std::sin(i * 13.0)));
                         filament(foot, tipPos,
                                  reach * (spec.hair != 0.0 ? spec.hair : 0.05) *
                                      (full ? 0.62 : 1.0),
-                                 petal2, petal2, i);
+                                 filaments, tipCol, i);
                     }
-                    if (spec.core != 0.0) {
+                    if (spec.core != 0.0 && (full || !spec.airy)) {
                         LatheOpt o;
                         o.radius = reach * spec.core;
                         o.half = reach * spec.core;
-                        o.panel = 3;
-                        lathe(at, axis, latheRows("sphere"), full ? 10 : 5, petal2,
-                              petal2, o);
+                        o.panel = spec.round ? 1 : 3;
+                        const math::Color& coreCol = hasBoss ? bossCol : petal;
+                        const char* shape = (spec.round || full) ? "sphere" : "ball";
+                        lathe(at, axis, latheRows(shape),
+                              full ? 10 : (spec.round ? 8 : 5), coreCol, coreCol, o);
                     }
+                    return;
+                }
+                if (same(kind, "fruit")) {
+                    const char* profileName =
+                        spec.profile != nullptr ? spec.profile : "ball";
+                    math::Color deep = petal;
+                    deep.multiplyScalar(spec.shade != 0.0 ? spec.shade : 0.82);
+                    const double ribs = spec.hasRibs ? spec.ribs : 0.0;
+                    const bool bead =
+                        !full && same(profileName, "ball") &&
+                        pickVal(spec.n, spec.hasN, 1.0) > 9.0;
+                    int sides = full ? 12 : 5;
+                    if (spec.hasSides) {
+                        sides = static_cast<int>(full ? spec.sides[1]
+                                                      : spec.sides[0]);
+                    }
+                    LatheOpt o;
+                    o.radius = reach * (spec.girth != 0.0 ? spec.girth : 1.0);
+                    o.half = reach;
+                    o.ribs = ribs;
+                    o.rib = ribs != 0.0
+                                ? (spec.hasRib ? spec.rib : 0.12)
+                                : 0.0;
+                    o.spin = spin;
+                    o.panel = 3;
+                    lathe(at, axis, latheRows(bead ? "bead" : profileName), sides,
+                          deep, petal, o);
+                    if (hasBoss) {
+                        LatheOpt bo;
+                        const double bossSize =
+                            spec.hasBossSize ? spec.bossSize : 0.2;
+                        bo.radius = reach * bossSize;
+                        bo.half = reach * bossSize;
+                        math::Vec3 bAt = at.clone();
+                        bAt.addScaledVector(axis, reach);
+                        lathe(bAt, axis, latheRows("ball"), full ? 6 : 3, bossCol,
+                              bossCol, bo);
+                    }
+                    return;
+                }
+                if (same(kind, "veil")) {
+                    const AcrossFn ray = acrossFn(axis);
+                    for (int i = 0; i < 2; i++) {
+                        const double s = i == 0 ? 1.0 : 0.72;
+                        LaminaOpt opts;
+                        opts.style = "veil";
+                        opts.wide = 0.44;
+                        opts.cup = 0.45;
+                        opts.curl = 1.25;
+                        opts.fold = -0.3;
+                        opts.tip = &petal;
+                        lamina(at, axis, ray(spin + i * math::kPi), reach * s, opts);
+                    }
+                    const math::Color& bcol = hasBoss ? bossCol : petal;
+                    LatheOpt bo;
+                    bo.radius = reach * 0.13;
+                    bo.half = reach * 0.14;
+                    math::Vec3 bAt = at.clone();
+                    bAt.addScaledVector(axis, reach * 0.16);
+                    lathe(bAt, axis, latheRows("ball"), full ? 9 : 5, bcol, bcol, bo);
                     return;
                 }
             };
 
-            const char* head = spec.head != nullptr ? spec.head : "one";
-            if (same(head, "flat")) {
-                const double stemZ = spec.stem != 0.0 ? spec.stem : 0.3;
-                const math::Vec3 hub{0.0, 0.0, stemZ};
-                const double reach = spec.r != 0.0 ? spec.r : 0.3;
-                stem(math::Vec3{0.0, 0.0, 0.0}, hub,
-                     spec.stemWidth != 0.0 ? spec.stemWidth : 0.014, stalk2, 3);
-                const int n = spec.hasN ? static_cast<int>(spec.n[1]) : 1;
-                const double f = spec.f != 0.0 ? spec.f : 0.4;
-                const double rise = spec.hasRise ? spec.rise : 0.3;
-                for (int i = 0; i < n; i++) {
-                    const double t = (i + 0.5) / static_cast<double>(n);
-                    const double a = static_cast<double>(i) * turn + item.phase;
-                    const double q = std::sqrt(t);
-                    const math::Vec3 at{reach * q * std::cos(a),
-                                        reach * q * std::sin(a),
-                                        hub.z + rise * (1.0 - 0.42 * q * q) +
-                                            0.02 * std::sin(i * 11.0)};
-                    math::Vec3 axis{0.5 * q * std::cos(a), 0.5 * q * std::sin(a), 1.0};
-                    axis.normalize();
-                    const bool twigs = full || n < 8;
-                    if (twigs) pedicel(hub, at, i);
-                    flower3(at, axis, f * (0.94 + 0.1 * std::cos(i * 5.0)),
-                            static_cast<double>(i) * 1.9, i);
+            const double nVal = pickVal(spec.n, spec.hasN, 1.0);
+            const int n = static_cast<int>(std::ceil(nVal));
+            const double r = spec.hasF ? spec.f : 0.4;
+            const bool twigs = full || nVal < 8.0;
+            if (same(head, "one")) {
+                const double stemZ = spec.hasStem ? spec.stem : 0.2;
+                const math::Vec3 at{0.0, 0.0, stemZ};
+                if (!spec.hasStem || spec.stem != 0.0) {
+                    stem(math::Vec3{0.0, 0.0, 0.0}, at,
+                         spec.hasStemWidth ? spec.stemWidth : 0.016);
                 }
+                flower(at, math::Vec3{0.0, 0.0, 1.0}, r, item.phase, 0);
                 return;
             }
-            if (same(head, "ball")) {
-                const double stemZ = spec.stem != 0.0 ? spec.stem : 0.3;
+            if (same(head, "ball") || same(head, "flat")) {
+                const bool flat = same(head, "flat");
+                const double stemZ = spec.hasStem ? spec.stem : 0.3;
                 const math::Vec3 hub{0.0, 0.0, stemZ};
-                const double reach = spec.r != 0.0 ? spec.r : 0.3;
+                const double reach = spec.hasR ? spec.r : 0.3;
                 stem(math::Vec3{0.0, 0.0, 0.0}, hub,
-                     spec.stemWidth != 0.0 ? spec.stemWidth : 0.014, stalk2, 3);
-                const int n = spec.hasN ? static_cast<int>(spec.n[1]) : 1;
-                const double cover = spec.cover != 0.0 ? spec.cover : 0.8;
-                const double f = spec.f != 0.0 ? spec.f : 0.4;
-                for (int i = 0; i < n; i++) {
-                    const double t = (i + 0.5) / static_cast<double>(n);
-                    const double a = static_cast<double>(i) * turn + item.phase;
-                    const double z = 1.0 - 2.0 * t * cover;
-                    const double q = std::sqrt(math::jsMax(0.0, 1.0 - z * z));
-                    const math::Vec3 axis{q * std::cos(a), q * std::sin(a), z};
-                    math::Vec3 at = hub;
-                    at.addScaledVector(axis, reach * (1.0 + 0.1 * std::sin(i * 17.0)));
-                    const bool twigs = full || n < 8;
-                    if (twigs) pedicel(hub, at, i);
-                    flower3(at, axis, f * (0.94 + 0.1 * std::cos(i * 5.0)),
-                            static_cast<double>(i) * 1.9, i);
-                }
-                return;
-            }
-            if (same(head, "spike")) {
-                const double z0 = spec.from != 0.0 ? spec.from : 0.2;
-                const double reach = spec.r != 0.0 ? spec.r : 0.1;
-                stem(math::Vec3{0.0, 0.0, 0.0}, math::Vec3{0.0, 0.0, 0.96},
-                     spec.stemWidth != 0.0 ? spec.stemWidth : 0.014, stalk2, 3);
-                const int n = spec.hasN ? static_cast<int>(spec.n[1]) : 1;
-                const double taper = spec.taper != 0.0 ? spec.taper : 0.35;
-                const double shrink = spec.shrink != 0.0 ? spec.shrink : 0.35;
-                const double f = spec.f != 0.0 ? spec.f : 0.4;
-                for (int i = 0; i < n; i++) {
-                    const double t = (i + 0.5) / static_cast<double>(n);
-                    const double a = static_cast<double>(i) * turn + item.phase;
-                    const double z = z0 + (1.0 - z0) * t;
-                    const double q = reach * (1.0 - taper * t);
-                    const double lean = 0.4;
-                    const math::Vec3 at{q * std::cos(a), q * std::sin(a), z};
-                    const math::Vec3 axis{std::cos(lean) * std::cos(a),
-                                          std::cos(lean) * std::sin(a),
-                                          std::sin(lean)};
-                    const bool twigs = full || n < 8;
-                    if (twigs && q > 0.03) {
-                        pedicel(math::Vec3{0.0, 0.0, math::jsMax(0.0, z - q * 0.5)},
-                                at, i);
+                     spec.hasStemWidth ? spec.stemWidth : 0.014);
+                if (spec.sepals != nullptr && *spec.sepals != '\0') {
+                    const AcrossFn ray = acrossFn(math::Vec3{0.0, 0.0, 1.0});
+                    const math::Color sepalsCol = math::Color::fromHex(spec.sepals);
+                    for (int i = 0; i < 5; i++) {
+                        LaminaOpt opts;
+                        opts.style = "round";
+                        opts.wide = 0.42;
+                        opts.cup = 0.25;
+                        opts.colour = &sepalsCol;
+                        math::Vec3 sAt = hub.clone();
+                        sAt.addScaledVector(math::Vec3{0.0, 0.0, 1.0}, -0.02);
+                        lamina(sAt, math::Vec3{0.0, 0.0, 1.0}, ray(i * 1.2566),
+                               reach * 1.7, opts);
                     }
-                    flower3(at, axis, f * (1.0 - shrink * t),
-                            static_cast<double>(i) * 1.9, i);
+                }
+                for (int i = 0; i < n; i++) {
+                    const double t = (i + 0.5) / static_cast<double>(n);
+                    const double a = static_cast<double>(i) * turn + item.phase;
+                    math::Vec3 at;
+                    math::Vec3 axis;
+                    if (flat) {
+                        const double q = std::sqrt(t);
+                        const double rise = spec.hasRise ? spec.rise : 0.3;
+                        at = {reach * q * std::cos(a), reach * q * std::sin(a),
+                              hub.z + rise * (1.0 - 0.42 * q * q) +
+                                  0.02 * std::sin(i * 11.0)};
+                        axis = {0.5 * q * std::cos(a), 0.5 * q * std::sin(a), 1.0};
+                        axis.normalize();
+                    } else {
+                        const double cover = spec.hasCover ? spec.cover : 0.8;
+                        const double z = 1.0 - 2.0 * t * cover;
+                        const double q = std::sqrt(math::jsMax(0.0, 1.0 - z * z));
+                        axis = {q * std::cos(a), q * std::sin(a), z};
+                        at = hub.clone().addScaledVector(
+                            axis, reach * (1.0 + 0.1 * std::sin(i * 17.0)));
+                    }
+                    if (twigs) pedicel(hub, at, i);
+                    flower(at, axis,
+                           r * (0.94 + 0.1 * std::cos(i * 5.0)), i * 1.9, i);
                 }
                 return;
+            }
+            if (same(head, "mop")) {
+                const double stemZ = spec.hasStem ? spec.stem : 0.2;
+                const math::Vec3 hub{0.0, 0.0, stemZ};
+                stem(math::Vec3{0.0, 0.0, 0.0}, hub,
+                     spec.hasStemWidth ? spec.stemWidth : 0.03);
+                const math::Vec3 fall{-u.y, -w.y, -dir.y};
+                const double steps = full ? (spec.hasSteps ? spec.steps : 12.0)
+                                          : (spec.hasCoarse ? spec.coarse : 4.0);
+                const int sides = spec.berries != 0.0 ? 3 : (full ? 6 : 4);
+                const double thick = spec.hasF ? spec.f : 0.03;
+                for (int i = 0; i < n; i++) {
+                    const double a = static_cast<double>(i) * turn + item.phase;
+                    const double q =
+                        std::sqrt((i + 0.5) / static_cast<double>(n));
+                    math::Vec3 way{q * std::cos(a), q * std::sin(a), 1.15 - q};
+                    way.normalize();
+                    const double longFinger =
+                        (spec.hasR ? spec.r : 0.7) *
+                        (0.78 + 0.22 * std::sin(i * 5.0 + item.phase));
+                    math::Vec3 at = hub.clone();
+                    const math::Color armBase =
+                        !shades.empty()
+                            ? shades[static_cast<size_t>(i) % shades.size()]
+                            : petal;
+                    const double sag = spec.hasSag ? spec.sag : 1.0;
+                    uint32_t last = 0;
+                    bool hasLast = false;
+                    math::Color armCol;
+                    for (int j = 0; j <= static_cast<int>(steps); j++) {
+                        const double t = j / steps;
+                        if (j) {
+                            way.addScaledVector(fall, sag / steps);
+                            way.normalize();
+                            at.addScaledVector(way, longFinger / steps);
+                        }
+                        const AcrossFn ray = acrossFn(way);
+                        const double rr =
+                            thick *
+                            (j == static_cast<int>(steps)
+                                 ? 0.2
+                                 : (j ? 1.0 : 0.55) *
+                                       ((j % 2 || spec.berries != 0.0)
+                                            ? 1.0
+                                            : (full ? 0.6 : 0.9)) *
+                                       (1.0 - 0.3 * t));
+                        armCol.copy(armBase);
+                        armCol.lerp(stalk, spec.berries != 0.0
+                                              ? 1.0
+                                              : (j ? 0.0 : 0.8));
+                        if (spec.berries != 0.0 && j) {
+                            const double size =
+                                spec.berries *
+                                (0.8 + 0.4 * std::fabs(std::sin(i * 7.0 + j * 3.0)));
+                            math::Vec3 berryAt = at.clone();
+                            berryAt.addScaledVector(ray(j * 2.4 + i),
+                                                    thick + size * 0.8);
+                            const math::Color berryCol =
+                                !shades.empty()
+                                    ? shades[(static_cast<size_t>(i) * 3u +
+                                              static_cast<size_t>(j) *
+                                                  static_cast<size_t>(j)) %
+                                             shades.size()]
+                                    : petal;
+                            LatheOpt bo;
+                            bo.radius = size;
+                            bo.half = size;
+                            lathe(berryAt, way.clone(),
+                                  latheRows(full ? "star" : "bead"),
+                                  full ? 6 : 3, berryCol, berryCol, bo);
+                        }
+                        const uint32_t first = static_cast<uint32_t>(batch.count);
+                        for (int k = 0; k <= sides; k++) {
+                            math::Vec3 p = at.clone();
+                            p.addScaledVector(
+                                ray((2.0 * math::kPi * k) / sides + j), rr);
+                            put(p, 3, static_cast<double>(k) / sides, t, armCol,
+                                (j + k) % 2 ? 1.08 : 0.82);
+                        }
+                        if (j && hasLast) {
+                            for (int k = 0; k < sides; k++) {
+                                batch.quad(last + static_cast<uint32_t>(k),
+                                           last + static_cast<uint32_t>(k) + 1u,
+                                           first + static_cast<uint32_t>(k) + 1u,
+                                           first + static_cast<uint32_t>(k));
+                            }
+                        }
+                        last = first;
+                        hasLast = true;
+                    }
+                }
+                return;
+            }
+            const double z0 = spec.hasFrom ? spec.from : 0.2;
+            const bool cone = same(head, "cone");
+            const double reach = spec.hasR ? spec.r : 0.1;
+            stem(math::Vec3{0.0, 0.0, 0.0},
+                 math::Vec3{0.0, 0.0, spec.hasEnd ? spec.end : 0.96},
+                 spec.hasStemWidth ? spec.stemWidth : 0.014);
+            if (spec.solid != nullptr && *spec.solid != '\0') {
+                const math::Vec3 mid{0.0, 0.0, (z0 + 1.0) / 2.0};
+                const math::Vec3 upAxis{0.0, 0.0, 1.0};
+                const char* c0 = spec.core0 != nullptr ? spec.core0 : own;
+                const char* c1 = spec.core1 != nullptr ? spec.core1 : own;
+                const math::Color low = math::Color::fromHex(c0);
+                const math::Color high = math::Color::fromHex(c1);
+                LatheOpt o;
+                o.radius = reach;
+                o.half = (1.0 - z0) / 2.0;
+                lathe(mid, upAxis, latheRows(spec.solid), full ? 14 : 7, low, high, o);
+            }
+            const double leanBase = spec.hasLean ? spec.lean : 0.4;
+            const double leanTip = spec.hasLeanTip
+                                       ? spec.leanTip
+                                       : (spec.hasLean ? spec.lean : 0.4);
+            for (int i = 0; i < n; i++) {
+                const double t = (i + 0.5) / static_cast<double>(n);
+                const double a = static_cast<double>(i) * turn + item.phase;
+                const double z =
+                    math::mix(z0, 1.0, cone ? 1.0 - std::sqrt(1.0 - t) * 0.98 : t);
+                const double near =
+                    cone
+                        ? (1.0 - (z - z0) / (1.0 - z0)) *
+                              (0.45 +
+                               0.55 * std::sqrt(std::fmod(i * 0.618, 1.0)))
+                        : 1.0 - (spec.hasTaper ? spec.taper : 0.35) * t;
+                const double q = reach * near;
+                const double lean = math::mix(leanBase, leanTip, t);
+                const math::Vec3 at{q * std::cos(a), q * std::sin(a), z};
+                const math::Vec3 axis{std::cos(lean) * std::cos(a),
+                                      std::cos(lean) * std::sin(a),
+                                      std::sin(lean)};
+                if (twigs && q > 0.03 &&
+                    (spec.solid == nullptr || *spec.solid == '\0')) {
+                    pedicel(math::Vec3{0.0, 0.0, math::jsMax(0.0, z - q * 0.5)}, at, i);
+                }
+                const double rr =
+                    r * (cone ? 1.0
+                              : 1.0 - (spec.hasShrink ? spec.shrink : 0.35) * t);
+                const double spinVal = spec.hasSpin ? spec.spin
+                                                    : static_cast<double>(i) * 1.9;
+                flower(at, axis, rr, spinVal, i);
             }
         }
 
@@ -3437,7 +5623,10 @@ namespace engine::proctree::detail {
             const FlowerSpan span = flowerSpan(spec, p);
             std::vector<float> depth(static_cast<size_t>(side) * side);
             const double tilt =
-                (spec.head == nullptr || same(spec.head, "one")) ? 0.95 : 0.35;
+                spec.hasTilt
+                    ? spec.tilt
+                    : ((spec.head == nullptr || same(spec.head, "one")) ? 0.95
+                                                                         : 0.35);
             for (uint32_t tile = 0; tile < 2u; tile++) {
                 FlowerSketch sketch;
                 FlowerItem item;
@@ -3447,25 +5636,25 @@ namespace engine::proctree::detail {
                 item.green =
                     math::Color::fromHex(p.leaf != nullptr ? p.leaf : "#ffffff");
                 item.tint = math::Color::fromHex("#ffffff");
-                item.phase = static_cast<double>(tile) * 1.3;
+                item.phase = spec.face + static_cast<double>(tile) * 1.3;
                 buildFlower(sketch, spec, p, item, true);
                 const double s = std::sin(tilt);
                 const double c = std::cos(tilt);
                 const int count = sketch.count;
-                std::vector<double> xs(static_cast<size_t>(count));
-                std::vector<double> ys(static_cast<size_t>(count));
-                std::vector<double> zs(static_cast<size_t>(count));
+                std::vector<float> xs(static_cast<size_t>(count));
+                std::vector<float> ys(static_cast<size_t>(count));
+                std::vector<float> zs(static_cast<size_t>(count));
                 double low = 0.0, high = 0.01, wide = 0.01;
                 double mean[3] = {0.0, 0.0, 0.0};
                 for (int i = 0; i < count; i++) {
                     const double px = sketch.pos[static_cast<size_t>(i) * 3u];
                     const double py = sketch.pos[static_cast<size_t>(i) * 3u + 1u];
                     const double pz = sketch.pos[static_cast<size_t>(i) * 3u + 2u];
-                    xs[static_cast<size_t>(i)] = px;
-                    ys[static_cast<size_t>(i)] = pz * c - py * s;
-                    zs[static_cast<size_t>(i)] = pz * s + py * c;
-                    low = math::jsMin(low, ys[static_cast<size_t>(i)]);
-                    high = math::jsMax(high, ys[static_cast<size_t>(i)]);
+                    xs[static_cast<size_t>(i)] = static_cast<float>(px);
+                    ys[static_cast<size_t>(i)] = static_cast<float>(pz * c - py * s);
+                    zs[static_cast<size_t>(i)] = static_cast<float>(pz * s + py * c);
+                    low = math::jsMin(low, static_cast<double>(ys[static_cast<size_t>(i)]));
+                    high = math::jsMax(high, static_cast<double>(ys[static_cast<size_t>(i)]));
                     wide = math::jsMax(wide, std::fabs(px));
                     for (int k = 0; k < 3; k++) {
                         mean[k] += sketch.tint[static_cast<size_t>(i) * 3u +
@@ -3475,18 +5664,19 @@ namespace engine::proctree::detail {
                 }
                 wide = math::jsMax(wide, span.width * 0.98);
                 double front = -1e9;
-                for (double z : zs) front = math::jsMax(front, z);
+                for (float zf : zs) front = math::jsMax(front, static_cast<double>(zf));
                 double back = front - 1e-3;
-                for (double z : zs) back = math::jsMin(back, z);
+                for (float zf : zs)
+                    back = math::jsMin(back, static_cast<double>(zf));
                 const double pxScale =
                     (static_cast<double>(side) - 6.0) / (2.0 * wide);
                 const double pyScale =
                     (static_cast<double>(side) - 6.0) / (high - low);
                 for (int i = 0; i < count; i++) {
-                    xs[static_cast<size_t>(i)] =
-                        side / 2.0 + xs[static_cast<size_t>(i)] * pxScale;
-                    ys[static_cast<size_t>(i)] =
-                        3.0 + (ys[static_cast<size_t>(i)] - low) * pyScale;
+                    xs[static_cast<size_t>(i)] = static_cast<float>(
+                        side / 2.0 + static_cast<double>(xs[static_cast<size_t>(i)]) * pxScale);
+                    ys[static_cast<size_t>(i)] = static_cast<float>(
+                        3.0 + (static_cast<double>(ys[static_cast<size_t>(i)]) - low) * pyScale);
                 }
                 JsRandom rand(seed + 311u * tile);
                 std::fill(depth.begin(), depth.end(), -1e9f);
@@ -3514,19 +5704,21 @@ namespace engine::proctree::detail {
                     const uint32_t a = sketch.idx[static_cast<size_t>(t) * 3u];
                     const uint32_t b = sketch.idx[static_cast<size_t>(t) * 3u + 1u];
                     const uint32_t d = sketch.idx[static_cast<size_t>(t) * 3u + 2u];
+                    const double xa = xs[a], xb = xs[b], xd = xs[d];
+                    const double ya = ys[a], yb = ys[b], yd = ys[d];
+                    const double za = zs[a], zb = zs[b], zd = zs[d];
                     const double area =
-                        (xs[b] - xs[a]) * (ys[d] - ys[a]) -
-                        (xs[d] - xs[a]) * (ys[b] - ys[a]);
+                        (xb - xa) * (yd - ya) - (xd - xa) * (yb - ya);
                     if (std::fabs(area) < 1e-6) continue;
                     const double steep =
-                        std::hypot(zs[b] - zs[a], zs[d] - zs[a]) * pxScale;
+                        std::hypot(zb - za, zd - za) * pxScale;
                     const double light =
                         0.6 + 0.36 / (1.0 + 1.4 * steep / (std::sqrt(std::fabs(area)) + 1.0)) +
                         0.08 * rand();
-                    const double minX = math::jsMin(xs[a], math::jsMin(xs[b], xs[d]));
-                    const double maxX = math::jsMax(xs[a], math::jsMax(xs[b], xs[d]));
-                    const double minY = math::jsMin(ys[a], math::jsMin(ys[b], ys[d]));
-                    const double maxY = math::jsMax(ys[a], math::jsMax(ys[b], ys[d]));
+                    const double minX = math::jsMin(xa, math::jsMin(xb, xd));
+                    const double maxX = math::jsMax(xa, math::jsMax(xb, xd));
+                    const double minY = math::jsMin(ya, math::jsMin(yb, yd));
+                    const double maxY = math::jsMax(ya, math::jsMax(yb, yd));
                     const int x0 = static_cast<int>(
                         math::jsMax(2.0, std::floor(minX)));
                     const int x1 = static_cast<int>(
@@ -3538,16 +5730,12 @@ namespace engine::proctree::detail {
                     for (int y = y0; y <= y1; y++) {
                         for (int x = x0; x <= x1; x++) {
                             const double e =
-                                ((xs[b] - x) * (ys[d] - y) -
-                                 (xs[d] - x) * (ys[b] - y)) /
-                                area;
+                                ((xb - x) * (yd - y) - (xd - x) * (yb - y)) / area;
                             const double f =
-                                ((xs[d] - x) * (ys[a] - y) -
-                                 (xs[a] - x) * (ys[d] - y)) /
-                                area;
+                                ((xd - x) * (ya - y) - (xa - x) * (yd - y)) / area;
                             const double g = 1.0 - e - f;
                             if (e < -0.02 || f < -0.02 || g < -0.02) continue;
-                            const double z = e * zs[a] + f * zs[b] + g * zs[d];
+                            const double z = e * za + f * zb + g * zd;
                             const uint32_t q =
                                 static_cast<uint32_t>(y) * side +
                                 static_cast<uint32_t>(x);
@@ -3574,6 +5762,12 @@ namespace engine::proctree::detail {
                                 else tone.b = value;
                             }
                             tone.convertLinearToSRGB();
+                            if (std::getenv("FL_DBG") != nullptr &&
+                                same(p.species, "Cherry Bloom") && tile == 0 &&
+                                x == 15 && y == 10) {
+                                std::printf("CDBG t=%d z=%.17g light=%.17g tone=%.17g %.17g %.17g e=%.17g f=%.17g g=%.17g\n",
+                                            t, z, light, tone.r, tone.g, tone.b, e, f, g);
+                            }
                             out.albedo[k] = clamp8(255.0 * tone.r);
                             out.albedo[k + 1u] = clamp8(255.0 * tone.g);
                             out.albedo[k + 2u] = clamp8(255.0 * tone.b);
@@ -3608,6 +5802,37 @@ namespace engine::proctree::detail {
                       uint32_t seed,
                       MapBuffers& out) {
         paintFlowersImpl(p, profile, seed, out);
+    }
+
+    FlowerMeasure measureFlower(const Recipe& p, const Profile& profile) {
+        FlowerSpec spec = profile.flower;
+        fillFlowerExtra(p.species, spec);
+        const FlowerSpan span = flowerSpan(spec, p);
+        FlowerMeasure out;
+        out.unit = span.unit;
+        out.high = span.high;
+        out.width = span.width;
+        return out;
+    }
+
+    void debugFlowerSketch(const Recipe& p, const Profile& profile, int tile,
+                           std::vector<double>& pos, std::vector<uint32_t>& idx,
+                           std::vector<double>& tint) {
+        FlowerSpec spec = profile.flower;
+        fillFlowerExtra(p.species, spec);
+        const FlowerSpan span = flowerSpan(spec, p);
+        FlowerSketch sketch;
+        FlowerItem item;
+        item.base = math::Vec3{0.0, 0.0, 0.0};
+        item.dir = math::Vec3{0.0, 0.0, 1.0};
+        item.len = span.unit;
+        item.green = math::Color::fromHex(p.leaf != nullptr ? p.leaf : "#ffffff");
+        item.tint = math::Color::fromHex("#ffffff");
+        item.phase = spec.face + static_cast<double>(tile) * 1.3;
+        buildFlower(sketch, spec, p, item, true);
+        pos = sketch.pos;
+        idx = sketch.idx;
+        tint = sketch.tint;
     }
 
 }  // namespace engine::proctree::detail

@@ -67,7 +67,10 @@ enum AzgaarPropSpecies {
     AZGAAR_PROP_DECIDUOUS_FAR2 = 28,
     // Far LOD tier for shrubs (same bush silhouettes, coarser tessellation).
     AZGAAR_PROP_SHRUB_FAR     = 29,
-    AZGAAR_PROP_COUNT         = 30,
+    // Mineral specimens (catalog rocks/minerals): crystal / ore assets rendered
+    // with the mineral material branch in azgaar_props.frag.
+    AZGAAR_PROP_MINERAL       = 30,
+    AZGAAR_PROP_COUNT         = 31,
 };
 
 void azgaarPropsInit(const AzgaarWorld* world);

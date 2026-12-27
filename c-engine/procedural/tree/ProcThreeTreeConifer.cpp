@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <vector>
 
@@ -12,9 +13,301 @@ namespace engine::proctree::detail {
             return a != nullptr && b != nullptr && std::strcmp(a, b) == 0;
         }
 
+        /* plants/countries/new-zealand/giants-models.js cordShoot(). */
+        ConiferShoot cordShoot(const Recipe& p, const Profile& profile, uint32_t seed, int tile) {
+            const BranchletProfile& kind = profile.branchlet;
+            const double length = kind.length;
+            const double size = kind.size;
+            const double width = kind.width;
+            const double forks = kind.forks;
+            const double aspect = kind.aspect;
+            JsRandom rand(seed + 9901u + 7297u * static_cast<uint32_t>(tile));
+            auto jitter = [&]() { return 2.0 * rand() - 1.0; };
+            const double span = profile.width.value_or(0.0) * aspect * length;
+
+            ConiferShoot out;
+            out.length = length;
+            out.span = span;
+
+            auto inside = [&](math::Vec3 v) {
+                v.x = math::jsMax(-0.95 * span, math::jsMin(0.95 * span, v.x));
+                v.y = math::jsMax(0.0, math::jsMin(0.98 * length, v.y));
+                return v;
+            };
+            std::function<void(uint32_t, double, double, int)> cord;
+            cord = [&](uint32_t aIdx, double angle, double reach, int order) {
+                const double parts =
+                    order == 0 ? forks + 1.0 : order == 1 ? 3.0 : 1.0;
+                double heading = angle;
+                uint32_t fromIdx = aIdx;
+                for (int k = 0; k < static_cast<int>(parts); k++) {
+                    const double run = (reach / parts) * (0.9 + 0.2 * rand());
+                    const math::Vec3 a = out.at(fromIdx);
+                    const math::Vec3 b = inside(math::Vec3{
+                        a.x + run * std::sin(heading),
+                        a.y + run * std::cos(heading),
+                        a.z + run * (0.22 * jitter() - 0.06)});
+                    math::Vec3 axis = b;
+                    axis.sub(a);
+                    const double longLen = axis.length();
+                    if (longLen < 0.004) return;
+                    axis.divideScalar(longLen);
+                    const double radius =
+                        0.0019 - 0.0003 * static_cast<double>(order);
+                    const uint32_t bIdx = out.add(b);
+                    out.stems.push_back(
+                        {fromIdx, bIdx, radius, order > 0 || k > 0});
+                    math::Vec3 flank{axis.y, -axis.x, 0.0};
+                    flank.normalize();
+                    math::Vec3 face;
+                    face.crossVectors(flank, axis);
+                    const double pairs = math::jsMax(
+                        1.0, math::jsRound(longLen / (size * 1.25)));
+                    if (order > 0 || k > 0) {
+                        for (int i = 0;
+                             i < static_cast<int>(pairs); i++) {
+                            const double t =
+                                (static_cast<double>(i) + 0.3) / pairs;
+                            const math::Vec3 root = math::Vec3{a}.lerp(b, t);
+                            const uint32_t rootIdx = out.add(root);
+                            for (double s : {-1.0, 1.0}) {
+                                const math::Vec3& sidev =
+                                    (i % 2) != 0 ? face : flank;
+                                math::Vec3 tip = root;
+                                tip.addScaledVector(axis, size * 0.95);
+                                tip.addScaledVector(sidev, s * size * 0.42);
+                                math::Vec3 mid = root;
+                                mid.lerp(tip, 0.5);
+                                mid.addScaledVector(sidev, s * size * 0.14);
+                                const uint32_t tipIdx = out.add(tip);
+                                const uint32_t midIdx = out.add(mid);
+                                const double light =
+                                    0.32 +
+                                    0.16 * static_cast<double>(order) +
+                                    0.22 * rand();
+                                out.needles.push_back(
+                                    {rootIdx, tipIdx, midIdx, true, light,
+                                     width, true});
+                            }
+                        }
+                    }
+                    fromIdx = bIdx;
+                    if (order < 2 &&
+                        static_cast<double>(k) < parts - 1.0) {
+                        const double s =
+                            ((k + tile) % 2) != 0 ? -1.0 : 1.0;
+                        cord(bIdx,
+                             heading + s * (0.52 + 0.14 * jitter()),
+                             (reach - (reach / parts) *
+                                           static_cast<double>(k + 1)) *
+                                 (order != 0 ? 0.8 : 0.88),
+                             order + 1);
+                        heading -= s * 0.1;
+                    }
+                    heading += 0.07 * jitter() - 0.12 * heading;
+                }
+            };
+            const uint32_t originIdx = out.add(math::Vec3{});
+            cord(originIdx, 0.05 * jitter(), 0.97 * length, 0);
+            out.triangles = 8.0 * static_cast<double>(out.stems.size()) +
+                            12.0 * static_cast<double>(out.needles.size());
+            out.needleScale = shootLength(p, kind.scale) / length;
+            return out;
+        }
+
+        /* plants/countries/new-zealand/giants-models.js fernShoot(). */
+        ConiferShoot fernShoot(const Recipe& p, const Profile& profile, uint32_t seed, int tile) {
+            const BranchletProfile& kind = profile.branchlet;
+            const double length = kind.length;
+            const double size = kind.size;
+            const double width = kind.width;
+            const double angle = kind.angle;
+            const double fingers = kind.fingers;
+            const double tilt = kind.tilt;
+            const double gap = kind.gap;
+            const bool square = kind.square;
+            const double forks = kind.forks;
+            const double aspect = kind.aspect;
+            JsRandom rand(seed + 9901u + 7297u * static_cast<uint32_t>(tile));
+            auto jitter = [&]() { return 2.0 * rand() - 1.0; };
+            const double span = profile.width.value_or(0.0) * aspect * length;
+
+            ConiferShoot out;
+            out.length = length;
+            out.span = span;
+
+            const double bow = 0.06 * jitter();
+            auto leader = [&](double t) {
+                return math::Vec3{span * bow * std::sin(math::kPi * t),
+                                  length * 0.975 * t, -0.2 * span * t * t};
+            };
+            const double step = gap / 1000.0;
+            auto cord = [&](uint32_t aIdx, uint32_t bIdx, double radius,
+                            double age) {
+                const math::Vec3 a = out.at(aIdx);
+                const math::Vec3 b = out.at(bIdx);
+                math::Vec3 axis = b;
+                axis.sub(a);
+                const double run = axis.length();
+                axis.divideScalar(run);
+                math::Vec3 flank{axis.y, -axis.x, 0.0};
+                flank.normalize();
+                math::Vec3 face;
+                face.crossVectors(flank, axis);
+                out.stems.push_back({aIdx, bIdx, radius, true});
+                const double n =
+                    math::jsMax(1.0, math::jsRound(run / step));
+                for (int i = 0; i < static_cast<int>(n); i++) {
+                    const double t =
+                        (static_cast<double>(i) + 0.4) / n;
+                    const math::Vec3 root =
+                        math::Vec3{a}.lerp(b, t);
+                    const double reach = size *
+                                         (1.0 - 0.3 * std::pow(t, 4.0)) *
+                                         (0.95 + 0.1 * rand());
+                    const uint32_t rootIdx = out.add(root);
+                    for (double s : {-1.0, 1.0}) {
+                        const bool useFace = square && (i % 2 != 0);
+                        const math::Vec3& outv = useFace ? face : flank;
+                        math::Vec3 dir = outv;
+                        dir.multiplyScalar(s * std::cos(tilt));
+                        dir.addScaledVector(axis, std::sin(tilt));
+                        math::Vec3 tip = root;
+                        tip.addScaledVector(dir, reach);
+                        math::Vec3 mid = root;
+                        mid.lerp(tip, 0.5);
+                        mid.addScaledVector(axis, -0.06 * reach);
+                        const uint32_t tipIdx = out.add(tip);
+                        const uint32_t midIdx = out.add(mid);
+                        const double light =
+                            0.3 + 0.4 * age * t + 0.2 * rand() +
+                            (useFace ? 0.12 * s : 0.0);
+                        out.needles.push_back(
+                            {rootIdx, tipIdx, midIdx, true, light,
+                             width, true});
+                    }
+                }
+            };
+
+            uint32_t lastIdx = out.add(leader(0.0));
+            const double count = 2.0 * forks;
+            for (int i = 0; i < static_cast<int>(count); i++) {
+                const double ii = static_cast<double>(i);
+                const double t = 0.05 + (0.87 * (ii + 0.5)) / count;
+                const math::Vec3 node = leader(t);
+                const uint32_t nodeIdx = out.add(node);
+                out.stems.push_back(
+                    {lastIdx, nodeIdx, 0.0021 * (1.15 - t), t > 0.45});
+                lastIdx = nodeIdx;
+                const double side =
+                    ((i + tile) % 2) != 0 ? -1.0 : 1.0;
+                const double reach =
+                    span * 0.98 * std::pow(1.0 - t, 0.72) *
+                    math::jsMin(1.0, 0.62 + 2.6 * t) *
+                    (0.9 + 0.16 * rand());
+                const double lean =
+                    angle * (1.06 - 0.32 * t) + 0.08 * jitter();
+                const double tx =
+                    side * reach * std::sin(lean) * 1.02;
+                const double ty = reach * std::cos(lean) * 1.15;
+                const double tz = (0.1 * jitter() - 0.12) * reach;
+                math::Vec3 tipVec{node.x + tx, node.y + ty, node.z + tz};
+                tipVec.y = math::jsMin(tipVec.y, length * 0.965);
+                const uint32_t tipIdx = out.add(tipVec);
+                math::Vec3 axis = tipVec;
+                axis.sub(node);
+                const double run = axis.length();
+                axis.divideScalar(run);
+                math::Vec3 flank{axis.y, -axis.x, 0.0};
+                flank.normalize();
+                const double pairs = math::jsMax(
+                    1.0,
+                    math::jsRound(fingers * (run / (span * 1.1))));
+                uint32_t fromIdx = nodeIdx;
+                for (int k = 0; k < static_cast<int>(pairs); k++) {
+                    const double u =
+                        0.12 +
+                        (0.78 * (static_cast<double>(k) + 0.5)) / pairs;
+                    const math::Vec3 joint =
+                        math::Vec3{node}.lerp(tipVec, u);
+                    const uint32_t jointIdx = out.add(joint);
+                    cord(fromIdx, jointIdx, 0.0011, 0.5);
+                    fromIdx = jointIdx;
+                    const double longLen =
+                        run * (square ? 0.36 : 0.27) *
+                        std::pow(1.0 - u, 0.55) *
+                        math::jsMin(1.0, 0.7 + u);
+                    for (double s : {-1.0, 1.0}) {
+                        math::Vec3 end = joint;
+                        end.addScaledVector(
+                            flank,
+                            s * longLen * std::sin(angle * 0.92));
+                        end.addScaledVector(
+                            axis, longLen * std::cos(angle * 0.92));
+                        end.z += 0.05 * longLen * jitter();
+                        const uint32_t endIdx = out.add(end);
+                        cord(jointIdx, endIdx, 0.00075, 0.9);
+                    }
+                }
+                cord(fromIdx, tipIdx, 0.0008, 1.0);
+            }
+            const uint32_t endIdx = out.add(leader(1.0));
+            cord(lastIdx, endIdx, 0.001, 1.0);
+
+            std::vector<uint32_t> refs;
+            refs.reserve(out.stems.size() * 2u + out.needles.size() * 3u);
+            for (const ConiferStem& stem : out.stems) {
+                refs.push_back(stem.a);
+                refs.push_back(stem.b);
+            }
+            for (const ConiferNeedle& needle : out.needles) {
+                refs.push_back(needle.a);
+                refs.push_back(needle.b);
+                if (needle.hasMid) refs.push_back(needle.mid);
+            }
+            std::sort(refs.begin(), refs.end());
+            refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
+            for (uint32_t idx : refs) {
+                math::Vec3& v = out.at(idx);
+                v.x = math::jsMax(-0.985 * span,
+                                  math::jsMin(0.985 * span, v.x));
+                v.y = math::jsMax(0.0, math::jsMin(0.99 * length, v.y));
+            }
+            const size_t limit = 4000;
+            if (out.needles.size() > limit) {
+                const double pairs =
+                    static_cast<double>(out.needles.size()) / 2.0;
+                const double keep = static_cast<double>(limit) / 2.0;
+                for (size_t i = 0; i < limit / 2u; i++) {
+                    const double j =
+                        2.0 * std::floor(
+                                  (static_cast<double>(i) * pairs) / keep);
+                    out.needles[2u * i] =
+                        out.needles[static_cast<size_t>(j)];
+                    out.needles[2u * i + 1u] =
+                        out.needles[static_cast<size_t>(j) + 1u];
+                }
+                out.needles.resize(limit);
+            }
+            out.triangles = 8.0 * static_cast<double>(out.stems.size()) +
+                            12.0 * static_cast<double>(out.needles.size());
+            out.needleScale = shootLength(p, kind.scale) / length;
+            return out;
+        }
+
         /* branchlet.js branchletShoot(). */
         ConiferShoot branchletShoot(const Recipe& p, const Profile& profile, uint32_t seed, int tile) {
             const BranchletProfile& kind = profile.branchlet;
+            if (kind.plan != nullptr) {
+                ConiferShoot out =
+                    same(kind.plan, "cord")
+                        ? cordShoot(p, profile, seed, tile)
+                        : fernShoot(p, profile, seed, tile);
+                out.length = kind.length;
+                out.needleScale =
+                    shootLength(p, kind.scale) / kind.length;
+                return out;
+            }
             const double length = kind.length;
             const double size = kind.size;
             const double width = kind.width;
@@ -297,6 +590,13 @@ namespace engine::proctree::detail {
                         const double bank = 0.15 + 0.52 * jitter() + 0.3 * age;
                         blade(socketIdx, i % 2 ? math::kPi - bank : bank,
                               rise + 0.28 * age + 0.13 * jitter(), reach, age);
+                        if (profile.blunt.value_or(false) && rand() < 0.47) {
+                            math::Vec3 upper = a;
+                            upper.lerp(b, t - 0.28 / static_cast<double>(sites));
+                            const uint32_t upperIdx = out.add(upper);
+                            blade(upperIdx, math::kPi / 2.0 + 0.66 * jitter(),
+                                  rise + 0.47 + 0.19 * jitter(), reach * 0.7, age);
+                        }
                     } else if (ranks) {
                         const double bank =
                             (!juvenile && i % 2 ? 0.83 : 0.09) + 0.13 * jitter();
@@ -322,8 +622,13 @@ namespace engine::proctree::detail {
             uint32_t aIdx = out.add(math::Vec3{});
             double start = 0.0;
             if (ranks || ropes) {
-                for (double row : {ropes ? -1.0 : 0.0, 0.0, 1.0,
-                                   ropes ? -0.45 : 0.0, ropes ? 0.5 : 0.0}) {
+                const int rowCount = ropes ? 5 : 3;
+                for (int rowIndex = 0; rowIndex < rowCount; rowIndex++) {
+                    const double row = rowIndex == 0 ? -1.0
+                                       : rowIndex == 1 ? 0.0
+                                       : rowIndex == 2 ? 1.0
+                                       : rowIndex == 3 ? -0.45
+                                                       : 0.5;
                     uint32_t lastIdx = aIdx;
                     const double extent =
                         row == 0.0 ? 1.0 : 0.67 + 0.19 * rand();
@@ -686,7 +991,7 @@ namespace engine::proctree::detail {
                 }
             } else {
                 const double ratio = needle / length;
-                const bool tipSpray = false;
+                const bool tipSpray = profile.tipSpray.value_or(false);
                 const int laterals =
                     tipSpray && ratio > 0.3 ? 0
                     : ratio > 0.3 ? 2
@@ -1175,7 +1480,8 @@ namespace engine::proctree::detail {
                             nd.light - 0.09, false, false);
                 }
                 stroke2(nd.hasMid ? shoot.at(nd.mid) : shoot.at(nd.a),
-                        shoot.at(nd.b), radius, nd.light, false, true);
+                        shoot.at(nd.b), radius, nd.light, false,
+                        !profile.blunt.value_or(false));
             }
             for (const ConiferBud& bud : shoot.buds) {
                 math::Vec3 b = shoot.at(bud.b);

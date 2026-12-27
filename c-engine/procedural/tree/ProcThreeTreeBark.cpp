@@ -289,12 +289,158 @@ namespace engine::proctree::detail {
             {"K\xC4\x81nuka", "layers", 12, 2, 0.6, {0.66, 0.56, 0.48}, {1.32, 1.3, 1.24}, 1.7},
             {"Mountain Holly", "layers", 8, 6, 0.5, {0.82, 0.76, 0.68}, {1.2, 1.2, 1.18}, 1.35},
             {"Green Corkwood", "sheet", 7, 7, 0.62, {0.83, 0.98, 0.73}, {1.7, 1.33, 1.12}, 1.0},
+            {"Kawaka", "layers", 9, 2, 0.36, {1.2, 0.78, 0.52}, {1.1, 1.12, 1.12}, 1.1},
+            {"Pāhautea", "layers", 11, 2, 0.4, {1.02, 0.74, 0.6}, {1.16, 1.2, 1.2}, 1.15},
+            {"Hall’s Tōtara", "layers", 13, 5, 0.36, {0.94, 0.68, 0.56}, {1.1, 1.12, 1.1}, 0.9},
         };
         const SheetSkin* sheetSkin(const char* type, const char* species) {
             if (!same(type, "scroll") || same(species, "Himalayan Birch")) return nullptr;
             for (const SheetSkin& s : kSkins)
                 if (same(species, s.species)) return &s;
             return &kPaperSkin;
+        }
+
+        struct GumSkin {
+            const char* species;
+            const char* type;
+            double across, along, contrast, warm, cool;
+            const char* style;
+        };
+        const GumSkin kGumSkins[] = {
+            {"River Red Gum", "spotted", 6, 3, 0.41, 0.132, 0.132, "sheet"},
+            {"Blakely\xE2\x80\x99s Red Gum", "spotted", 6, 3, 0.42, 0.077, 0.136, "sheet"},
+            {"Snow Gum", "spotted", 7, 2, 0.44, 0.015, 0.09, "sheet"},
+            {"Sydney Red Gum", "spotted", 5, 4, 0.4, 0.07, 0.12, "sheet"},
+            {"Spotted Gum", "spotted", 12, 7, 0.2, 0.02, 0.06, "spots"},
+            {"Ghost Gum", "spotted", 5, 2, 0.06, 0.017, 0.028, "powder"},
+            {"Scribbly Gum", "scribbly", 6, 4, 0.16, 0.025, 0.06, "gallery"},
+            {"Mountain Grey Gum", "spotted", 6, 3, 0.42, 0.077, 0.136, "sheet"},
+            {"Sugar Gum", "lace", 6, 3, 0.5, 0.1, 0.15, "sheet"},
+            {"Karri", "spotted", 4, 2, 0.42, 0.164, 0.14, "sheet"},
+            {"Salmon Gum", "satin", 5, 2, 0.24, 0.05, 0.075, "sheet"},
+            {"Lemon-scented Gum", "smooth", 5, 3, 0.19, 0.065, 0.07, "sheet"},
+            {"Mountain Gum", "smooth", 5, 3, 0.19, 0.065, 0.07, "sheet"},
+            {"Yellow Gum", "smooth", 5, 3, 0.19, 0.065, 0.07, "sheet"},
+            {"Wandoo", "smooth", 6, 3, 0.3, 0.095, 0.078, "sheet"},
+            {"Forest Red Gum", "mottled", 6, 3, 0.47, 0.115, 0.126, "sheet"},
+        };
+        const GumSkin* gumSkin(const char* type, const char* species) {
+            for (const GumSkin& skin : kGumSkins) {
+                if (same(species, skin.species) && same(type, skin.type)) return &skin;
+            }
+            return nullptr;
+        }
+
+        constexpr int kGallerySize = 1024;
+        std::vector<float> gumGalleries(uint32_t seed) {
+            std::vector<float> mask(
+                static_cast<size_t>(kGallerySize) * kGallerySize, 0.0f);
+            JsRandom rand(seed + 5167u);
+            auto wrap = [](int i) {
+                return ((i % kGallerySize) + kGallerySize) % kGallerySize;
+            };
+            for (int i = 0; i < 34; i++) {
+                double x = rand() * kGallerySize, y = rand() * kGallerySize;
+                double heading = rand() * 2.0 * math::kPi;
+                const double turn = (rand() - 0.5) * 0.004;
+                const double wave = 26.0 + 34.0 * rand();
+                const double sweep = 0.75 + 0.5 * rand();
+                const double length = 380.0 + 620.0 * rand();
+                const double phase = rand() * 6.28;
+                for (double s = 0.0; s < length; s += 0.7) {
+                    heading += turn + (rand() - 0.5) * 0.09;
+                    const double swing =
+                        sweep * (0.5 + s / length) *
+                        std::sin((s / wave) * 2.0 * math::kPi + phase +
+                                 2.0 * std::sin(s / 71.0));
+                    x += 0.7 * std::cos(heading + swing * 1.3);
+                    y += 0.7 * std::sin(heading + swing * 1.3);
+                    const double radius = 1.0 + (0.7 * s) / length;
+                    const int a = static_cast<int>(std::floor(x));
+                    const int b = static_cast<int>(std::floor(y));
+                    for (int j = b - 2; j <= b + 2; j++) {
+                        for (int k = a - 2; k <= a + 2; k++) {
+                            const double ink = clamp01(
+                                radius + 0.5 -
+                                std::hypot(k + 0.5 - x, j + 0.5 - y));
+                            const size_t at = static_cast<size_t>(wrap(j)) * kGallerySize +
+                                              wrap(k);
+                            mask[at] = static_cast<float>(
+                                math::jsMax(static_cast<double>(mask[at]), ink));
+                        }
+                    }
+                }
+            }
+            return mask;
+        }
+
+        void shedGumBark(BarkSample& s, NoiseSource& noise, double u, double v,
+                         const GumSkin& skin, const std::vector<float>& trails,
+                         double grooveScale, double grooveDepth) {
+            auto period = [grooveScale](double n) {
+                return math::jsMax(2.0, math::jsRound(n / grooveScale));
+            };
+            const double nx = period(skin.across), ny = period(skin.along);
+            const bool sheet = same(skin.style, "sheet");
+            const double drift = s.drift, grain = s.grain, chip = s.chip, grit = s.grit;
+            const double x = u + 0.058 * drift + 0.018 * grain + 0.008 * chip;
+            const double y = v + 0.074 * grain + 0.028 * chip;
+            const double breakup = smooth01(0.46 + 1.23 * drift + 0.24 * grain);
+            const double age =
+                (0.64 - 0.3 * breakup) * noise.noise(x, y, nx, ny) +
+                (0.36 + 0.3 * breakup) * noise.noise(x, y, nx * 2.0, ny * 2.0) +
+                0.052 * chip + 0.024 * grit;
+            const double bandValue =
+                0.41 * smooth01((age - 0.33) * 19.0) +
+                0.38 * smooth01((age - 0.55) * 23.0) +
+                0.21 * smooth01((age - 0.71) * 26.0);
+            const double peel = std::min(
+                std::min(std::fabs(age - 0.35), std::fabs(age - 0.57)),
+                std::fabs(age - 0.73));
+            const double edge =
+                smooth01(1.0 - 30.0 * peel) *
+                smooth01(0.7 + 0.9 * grain + 0.75 * chip);
+            const double seam =
+                noise.noise(x, y, nx * 4.0,
+                            math::jsMax(2.0, math::jsRound(ny / 2.0))) +
+                0.13 * grain;
+            const double ribbon =
+                sheet ? smooth01((seam - 0.72) * 12.0) *
+                            smooth01(0.75 + 1.5 * drift)
+                      : 0.0;
+            const double lip = ribbon * smooth01(1.0 - std::fabs(seam - 0.78) * 17.0);
+            const double powder = same(skin.style, "powder")
+                                      ? smooth01(0.52 + 0.74 * chip + 0.58 * grit +
+                                                 0.3 * drift)
+                                      : 0.0;
+            double gallery = 0.0;
+            if (same(skin.style, "gallery")) {
+                const int col = static_cast<int>(
+                    std::floor((u - std::floor(u)) * kGallerySize));
+                const int row = static_cast<int>(
+                    std::floor((v - std::floor(v)) * kGallerySize));
+                gallery = trails[static_cast<size_t>(row) * kGallerySize + col];
+            }
+            const double spot = same(skin.style, "spots")
+                                    ? smooth01((0.62 * noise.noise(x, y, nx, ny) +
+                                                0.38 * noise.noise(x, y, nx * 3.0, ny * 3.0) +
+                                                0.06 * chip - 0.57) *
+                                               26.0)
+                                    : 0.0;
+            s.groove = skin.contrast * (edge * 0.26 + 0.21 * ribbon) + 0.1 * gallery;
+            s.relief = s.scar + grooveDepth *
+                (0.029 * drift + 0.016 * grain +
+                 skin.contrast * (0.081 * bandValue + 0.086 * edge + 0.17 * lip -
+                                  0.038 * ribbon) -
+                 0.015 * gallery + 0.05 * spot + 0.021 * powder);
+            s.stain = skin.contrast *
+                          (bandValue - 0.5 - 0.1 * edge - 0.12 * ribbon) -
+                      0.3 * gallery - 0.44 * spot + 0.043 * powder;
+            s.fleck = same(skin.style, "spots") ? spot : bandValue;
+            s.ink = gallery;
+            s.peelRoughness =
+                0.13 * bandValue + 0.12 * powder + 0.046 * ribbon;
+            s.hasStain = true;
         }
 
         struct FlakeTone {
@@ -613,6 +759,68 @@ namespace engine::proctree::detail {
             s.peelRoughness = 0.06 * bright - 0.11 * bare;
         }
 
+        struct CaneSkin {
+            const char* species;
+            double rows;
+            double weak;
+        };
+        const CaneSkin kCaneSkins[] = {
+            {"Açaí Palm", 22, 0.8},
+            {"Solitary Açaí Palm", 22, 0.8},
+            {"Walking Palm", 17, 0.8},
+            {"Iriartea deltoidea", 15, 0.8},
+            {"Oenocarpus bataua", 15, 0.9},
+            {"Quindío Wax Palm", 12, 1},
+            {"Ceroxylon vogelianum", 16, 1},
+            {"Peach Palm", 22, 0.9},
+            {"Bactris major", 27, 0.9},
+            {"Geonoma schottiana", 34, 0.8},
+            {"Geonoma undata", 30, 0.8},
+            {"Golden Cane Palm", 22, 0.8},
+            {"Madagascar Cane Palm", 22, 0.8},
+            {"Chrysalidocarpus decipiens", 19, 0.7},
+            {"Baron’s Palm", 18, 0.8},
+            {"Large-leaved Dragon Tree", 46, 0.55},
+        };
+        bool caneBark(BarkSample& s, NoiseSource& noise, double u, double v,
+                      const char* typeKey, const Recipe& p, double grooveScale,
+                      double grooveDepth) {
+            if (!same(typeKey, "ringed")) return false;
+            const CaneSkin* skin = nullptr;
+            for (const CaneSkin& entry : kCaneSkins)
+                if (same(p.species, entry.species)) {
+                    skin = &entry;
+                    break;
+                }
+            if (skin == nullptr) return false;
+            const double rows = math::jsMin(
+                239.0, math::jsMax(2.0, math::jsRound(skin->rows / grooveScale)));
+            const double depth = grooveDepth;
+            const double drift = s.drift, grain = s.grain, chip = s.chip;
+            const double grit = s.grit;
+            const double ring =
+                rows * v + 0.16 * drift + 0.045 * grain + 0.016 * chip;
+            const double step = ring - std::floor(ring);
+            const double near = math::jsMin(step, 1.0 - step);
+            const double width =
+                0.05 + 0.045 * noise.noise(u, v, 5.0, rows);
+            const double scar = smooth01(1.0 - near / width);
+            const double collar =
+                smooth01(1.0 - std::fabs(step - 0.17) * 9.0);
+            const double checks =
+                noise.noise(u + 0.004 * grain, v, 71.0, rows) - 0.5;
+            const double bloom = noise.noise(u, v, 7.0, 5.0) - 0.5;
+            s.groove = clamp01(skin->weak * 0.62 * scar);
+            s.relief = depth * (0.12 * collar - 0.2 * scar + 0.05 * checks +
+                                0.03 * grain);
+            s.stain = -0.32 * skin->weak * scar + 0.1 * collar +
+                      0.17 * bloom + 0.1 * checks + 0.05 * chip +
+                      0.04 * grit;
+            s.fleck = 0.0;
+            s.hasStain = true;
+            return true;
+        }
+
         void structure(BarkSample& s, NoiseSource& noise, double origU, double origV,
                        const Recipe& p, const char* typeKey, const char* pattern,
                        double grooveScale, double grooveDepth, const char* treatment) {
@@ -627,6 +835,109 @@ namespace engine::proctree::detail {
             const double u = x * w, v = y * h;
             double channel = 0.0, lift = 0.0, stain = 0.0, fleck = 0.0;
             const char* tr = treatment ? treatment : "";
+            const bool warty = same(p.species, "Operculicarya pachypus");
+            if (same(typeKey, "cork") && warty) {
+                // Rounded knobs of every size stand close together on a grey skin.
+                const double sizes[3] = {period2(13.0), period2(23.0), period2(41.0)};
+                const double pa = origU + 0.05 * drift + 0.022 * grain + 0.006 * chip;
+                const double pb = origV + 0.05 * drift + 0.024 * grain + 0.006 * grit;
+                double dome = 0.0;
+                for (int i = 0; i < 3; i++) {
+                    const double d = marks(noise, pa + 0.19 * i, pb + 0.27 * i, sizes[i],
+                                           math::jsRound(1.6 * sizes[i]), 0.86);
+                    dome = math::jsMax(dome,
+                                       (1.0 - 0.2 * i) * (1.0 - std::pow(1.0 - d, 2.0)));
+                }
+                const double foot = cut(dome - 0.12, 0.12);
+                s.groove = clamp01(0.42 * foot + 0.3 * cut(grain + 0.6 * chip, 0.05));
+                s.relief = s.scar + depth * (0.4 * dome + 0.09 * chip + 0.05 * grit - 0.14 * foot);
+                s.stain = 0.16 * (face - 0.5) + 0.2 * (dome - 0.4) + 0.08 * chip;
+                s.fleck = 0.0;
+                s.hasStain = true;
+                return;
+            }
+            if (same(typeKey, "cork") && same(p.species, "Hackberry")) {
+                // Separate corky warts, often run together into short upright ridges,
+                // project from a much smoother grey trunk.
+                const double columns = period2(15.0), rows = period2(9.0),
+                             layers = period2(43.0);
+                const double pa = origU + 0.03 * drift + 0.02 * grain + 0.03 * chip + 0.008 * grit;
+                const double pb = origV + 0.02 * drift + 0.034 * chip + 0.012 * grit;
+                const double d = math::jsMax(
+                    marks(noise, pa, pb, columns, rows, 0.62),
+                    0.9 * marks(noise, pa + 0.31, pb + 0.43, 2.0 * columns, 2.0 * rows, 0.42));
+                const double wart = clamp01(3.0 * d + 0.9 * chip * clamp01(9.0 * d));
+                const double crest = clamp01(1.7 * d);
+                const double step =
+                    cut(ridge2(layers * origV + 1.4 * grain + 0.4 * chip), 0.42) * wart;
+                const double foot = d > 0.0 ? cut(wart - 0.22, 0.22) : 0.0;
+                s.groove = clamp01(0.4 * step + 0.5 * foot);
+                s.relief = s.scar + depth * (0.55 * wart + 0.4 * crest + 0.07 * chip -
+                                             0.2 * step - 0.16 * foot);
+                s.stain = 0.14 * (face - 0.5) + 0.09 * grain + 0.07 * crest - 0.08 * foot;
+                s.fleck = 0.14 * wart;
+                s.hasStain = true;
+                return;
+            }
+            const bool hickory = same(typeKey, "shaggy") &&
+                                 (same(p.species, "Shagbark Hickory") ||
+                                  same(p.species, "Shellbark Hickory"));
+            if (hickory) {
+                // Long straight plates hold on near the top and lift at their lower end.
+                const double columns = period2(11.0), rows = period2(3.0);
+                const double wander = noise.noise(origU, origV, columns, rows * 3.0) - 0.5;
+                const double col = columns * origU + 0.11 * drift + 0.62 * wander +
+                                   0.13 * chip + 0.05 * grit;
+                const double strip = std::floor(col);
+                const double rnd = noise.noise(
+                    (strip - columns * std::floor(strip / columns)) / columns, 0.37,
+                    columns, 9.0);
+                const double end = rows * origV + rnd * 5.0 + 0.09 * chip + 0.22 * wander +
+                                   0.12 * grain;
+                const double step = end - std::floor(end);
+                const double side = math::jsMin(col - strip, 1.0 - col + strip);
+                const double gap = cut(side, 0.15) * clamp01(0.75 + 1.3 * grain + 0.5 * chip);
+                const double foot = cut(step, 0.055);
+                const double fibre =
+                    noise.noise(origU + 0.004 * grain, origV, 91.0, 9.0) - 0.5;
+                s.edge = side;
+                s.groove = clamp01(math::jsMax(0.95 * gap, foot) + 0.25 * cut(fibre - 0.2, 0.1));
+                s.relief = s.scar + depth * (0.34 * std::pow(1.0 - step, 2.0) + 0.24 * fibre +
+                                             0.1 * chip + 0.12 * cut(side - 0.17, 0.12) -
+                                             0.66 * math::jsMax(gap, foot));
+                s.stain = 0.16 * (rnd - 0.5) + 0.13 * drift + 0.16 * fibre +
+                          0.17 * cut(step - 0.1, 0.09);
+                s.fleck = 0.1 * cut(step - 0.1, 0.09);
+                s.hasStain = true;
+                return;
+            }
+            if (same(typeKey, "block") &&
+                (same(p.species, "Tamboti") || same(p.species, "American Persimmon"))) {
+                // Small, squarish blocks in broken courses, like the back of a crocodile.
+                const double columns = period2(17.0);
+                const double rows = period2(same(p.species, "Tamboti") ? 21.0 : 17.0);
+                const double row = rows * y + 0.5 * (noise.noise(x, y, columns, 5.0) - 0.5) +
+                                   0.16 * chip + 0.05 * grit;
+                const double course = std::floor(row);
+                const double shift = noise.noise(
+                    (course - rows * std::floor(course / rows)) / rows, 0.31, rows, 7.0);
+                const double col = columns * x + 1.4 * shift + 0.7 * grain + 0.2 * chip;
+                const double pa = std::fabs(col - math::jsRound(col));
+                const double pb = std::fabs(row - course - 0.5);
+                const double gap = math::jsMax(
+                    cut(pa, 0.2), cut(0.5 - pb, 0.19) * clamp01(0.75 + 1.4 * grain + chip));
+                const double dome = clamp01(2.4 * pa) * clamp01(2.4 * (0.5 - pb));
+                s.edge = pa;
+                s.groove = gap;
+                s.relief = s.scar + depth * (0.3 * dome + 0.12 * chip + 0.09 * shift - 0.62 * gap);
+                s.stain = 0.22 * dome +
+                          0.3 * (noise.noise(col / columns, course / rows, columns, rows) -
+                                 0.5) +
+                          0.1 * drift;
+                s.fleck = 0.0;
+                s.hasStain = true;
+                return;
+            }
             if (same(tr, "fluted")) {
                 const bool horn = same(pattern, "European Hornbeam");
                 const double flutes =
@@ -1011,6 +1322,24 @@ namespace engine::proctree::detail {
             s.stain = stain;
             s.hasStain = true;
             s.fleck = fleck;
+            if (same(typeKey, "smooth") &&
+                same(p.species, "Cavanillesia platanifolia")) {
+                // Horizontal girdle marks on the smooth belted trunk.
+                const double rows = period2(5.0);
+                const double line = rows * origV + 0.34 * drift + 0.06 * grain;
+                const double near = std::fabs(line - math::jsRound(line));
+                const double mark =
+                    smooth01(1.0 - near /
+                                      (0.035 + 0.05 *
+                                                   noise.noise(origU, origV, 6.0, rows))) *
+                    smooth01(0.4 + 2.4 * noise.noise(origU, origV, 4.0, rows));
+                const double strength = 0.7;
+                s.groove = clamp01(s.groove + 0.5 * strength * mark);
+                s.relief +=
+                    strength *
+                    (0.12 * smooth01(1.0 - std::fabs(near - 0.1) * 11.0) - 0.17 * mark);
+                s.stain -= 0.24 * strength * mark;
+            }
         }
 
         bool evergreenBark(BarkSample& s, NoiseSource& noise, double origU, double origV,
@@ -1248,32 +1577,78 @@ namespace engine::proctree::detail {
             return true;
         }
 
-        Recipe barkSettings(const Recipe& input) {
-            Recipe p = input;
-            if (p.barkSource != nullptr && !same(p.barkSource, "native")) {
-                p.species = p.barkSource;
-            } else if (same(p.species, "Ant Tree") && p.barkType == BarkType::Shaggy) {
-                p.barkType = BarkType::Mottled;
-                p.grooveDepth = 0.6;
-            } else if (same(p.species, "Dahurian Birch") &&
-                       p.barkType == BarkType::Scroll) {
-                p.barkType = BarkType::Mottled;
-                p.grooveScale = 0.4 * (p.grooveScale != 0.0 ? p.grooveScale : 1.0);
-                p.grooveDepth = 3.0 * (p.grooveDepth != 0.0 ? p.grooveDepth : 1.0);
-            } else if (p.barkType == BarkType::Ringed &&
-                       (same(p.species, "Licuri Palm") ||
-                        same(p.species, "Jelly Palm") ||
-                        same(p.species, "Caranday Palm"))) {
-                p.species = "Date Palm";
+        /* plants/countries/new-zealand/tree-ferns.js treeFernBark(). */
+        bool treeFernBark(BarkSample& s, NoiseSource& noise, double origU, double origV,
+                          const char* typeKey, const Recipe& p, double grooveDepth) {
+            if (!same(typeKey, "fibrous")) return false;
+            const int kind = same(p.species, "Mamaku")                       ? 1
+                             : same(p.species, "Whek\xC4\xAB")             ? 2
+                             : same(p.species, "Whek\xC4\xAB-ponga")       ? 3
+                             : same(p.species, "K\xC4\x81tote")            ? 4
+                                                                             : 0;
+            if (kind == 0) return false;
+            const double depth = grooveDepth;
+            const double grain = s.grain, chip = s.chip, grit = s.grit, drift = s.drift;
+            const double x = s.x, y = s.y;
+            double cutVal = 0.0, lift = 0.0, tone = 0.0;
+            if (kind == 1) {
+                // Rows of six-sided frond scars, each with a pale rim and small pits.
+                const double cols = 6.0, rows = 6.0;
+                const double w = origV * rows + 0.05 * chip;
+                const double foot = std::floor(w);
+                double hex = 9.0, d = 0.0, e = 0.0;
+                for (double row = foot; row < foot + 2.0; row++) {
+                    const double q = origU * cols +
+                                     (static_cast<int>(row) & 1) * 0.5 + 0.06 * grain;
+                    const double dx = q - std::floor(q) - 0.5;
+                    const double dy = w - row;
+                    const double near =
+                        2.0 * math::jsMax(std::fabs(dx),
+                                          0.5 * std::fabs(dx) + 0.75 * std::fabs(dy));
+                    if (near < hex) {
+                        hex = near;
+                        d = dx;
+                        e = dy;
+                    }
+                }
+                const double scar = clamp01((0.66 - hex) * 9.0);
+                const double rim = clamp01(1.0 - std::fabs(hex - 0.7) * 8.0);
+                const double gap = clamp01((hex - 0.86) * 7.0);
+                const double pit = clamp01(
+                    1.0 - 8.0 * math::jsMin(std::hypot(d, e + 0.12),
+                                            std::hypot(std::fabs(d) - 0.17, e - 0.04)));
+                const double fibre = noise.noise(x, y, 97.0, 23.0) - 0.5;
+                cutVal = 0.62 * gap + 0.34 * pit;
+                lift = 0.38 * rim + 0.12 * scar + 0.24 * fibre + 0.1 * grit;
+                tone = 0.75 * rim + 0.42 * scar - 0.28 * gap - 0.4 * pit +
+                       0.4 * fibre + 0.2 * drift;
+            } else {
+                // Matted roots and fibres. Wheki-ponga has the thickest mat.
+                const double roots = noise.noise(x + 0.013 * grain, y,
+                                                 kind == 3 ? 83.0 : 119.0,
+                                                 kind == 3 ? 9.0 : 15.0) - 0.5;
+                const double tangle = noise.noise(x + 0.03 * chip, y, 47.0,
+                                                  kind == 3 ? 21.0 : 37.0) - 0.5;
+                const double line = clamp01(1.0 - std::fabs(roots + 0.15 * grit) * 7.0);
+                const double knot = clamp01(1.0 - std::fabs(tangle) * 9.0);
+                cutVal = 0.42 * line + 0.24 * knot;
+                lift = 0.42 * roots + 0.3 * tangle + 0.2 * chip;
+                tone = 0.7 * roots + 0.42 * tangle + 0.2 * drift - 0.08;
             }
-            return p;
+            s.groove = clamp01(cutVal);
+            s.relief = s.scar + depth * (lift - 0.57 * cutVal);
+            s.stain = tone;
+            s.fleck = 0.0;
+            s.hasStain = true;
+            return true;
         }
 
         BarkField makeBarkFieldImpl(const Recipe& input, NoiseSource& noise,
-                                    bool geometryGate) {
+                                    bool geometryGate, uint32_t seed) {
             Recipe p = barkSettings(input);
             const BarkType type = p.barkType;
             const char* typeKey = barkTypeKey(type);
+            const GumSkin* gum = gumSkin(typeKey, p.species);
             const double grooveScale = p.grooveScale != 0.0 ? p.grooveScale : 1.0;
             const double grooveDepth = p.grooveDepth != 0.0 ? p.grooveDepth : 1.0;
             const double grainLean = p.grainLean;
@@ -1321,11 +1696,16 @@ namespace engine::proctree::detail {
                 }
             }
 
+            std::vector<float> galleryTrails;
+            if (gum != nullptr && same(gum->style, "gallery"))
+                galleryTrails = gumGalleries(seed);
+
             NoiseSource* noisePtr = &noise;
             BarkField field;
             field.sample = [p, typeKey, pattern, treatment, grooveScale,
                             grooveDepth, grainLean, plate, aspen, sites, bases,
-                            knobCount, noisePtr, periodFace](double u, double v) -> BarkSample {
+                            knobCount, noisePtr, periodFace, gum,
+                            galleryTrails = std::move(galleryTrails)](double u, double v) -> BarkSample {
                 BarkSample s;
                 const double drift = noisePtr->noise(u, v, 5.0, 3.0) - 0.5;
                 const double grain = noisePtr->noise(u, v, 15.0, 8.0) - 0.5;
@@ -1356,13 +1736,23 @@ namespace engine::proctree::detail {
                             x -= dx * bend * site.size * 0.188;
                             y += dy * bend * site.size * 0.054;
                             const double d = math::jsMax(
-                                0.0, std::sqrt(d2) * 7.6 + chip * 0.29 + grit * 0.17);
+                                0.0, std::sqrt(d2) * 7.6 +
+                                         chip * (gum != nullptr ? 0.76 : 0.29) +
+                                         grit * 0.17);
                             core = 1.0 - smooth01((d - 0.27) * 2.6);
                             wound = 1.0 - smooth01(std::fabs(d - 0.53) * 6.0);
                             rim = (1.0 - smooth01(std::fabs(d - 0.86) * 2.75)) *
                                   (0.91 + grain);
                             rings = std::sin(d * 30.0 + 1.9 * grit) *
                                     (1.0 - smooth01(d * 0.74));
+                            if (gum != nullptr) {
+                                const double healed =
+                                    bend * (0.32 + grain * 0.32 + chip * 0.25);
+                                core *= healed;
+                                wound *= healed;
+                                rim *= healed * 0.52;
+                                rings *= healed * 0.16;
+                            }
                         }
                     }
                 }
@@ -1389,7 +1779,12 @@ namespace engine::proctree::detail {
                 s.ink = 0.0;
                 s.peelRoughness = 0.0;
 
-                if (sheetSkin(typeKey, p.species) != nullptr) {
+                if (gum != nullptr) {
+                    shedGumBark(s, *noisePtr, u, v, *gum, galleryTrails, grooveScale,
+                                grooveDepth);
+                } else if (treeFernBark(s, *noisePtr, u, v, typeKey, p, grooveDepth)) {
+                    /* NZ tree fern roots */
+                } else if (sheetSkin(typeKey, p.species) != nullptr) {
                     sheetBark(s, *noisePtr, u, v, typeKey, p, grooveScale, grooveDepth);
                 } else if (evergreenBark(s, *noisePtr, u, v, p, typeKey, grooveScale,
                                          grooveDepth)) {
@@ -1397,7 +1792,21 @@ namespace engine::proctree::detail {
                 } else if (flakeBark(s, *noisePtr, u, v, typeKey, p, grooveScale,
                                      grooveDepth)) {
                     /* scales */
-                } else if (fractureProfile(pattern, typeKey) != nullptr) {
+                } else if (caneBark(s, *noisePtr, u, v, typeKey, p, grooveScale,
+                                    grooveDepth)) {
+                    /* cane */
+                } else if (fractureProfile(pattern, typeKey) != nullptr &&
+                           !(same(typeKey, "cork") &&
+                             (same(p.species, "Operculicarya pachypus") ||
+                              same(p.species, "Hackberry"))) &&
+                           !(same(typeKey, "shaggy") &&
+                             (same(p.species, "Shagbark Hickory") ||
+                              same(p.species, "Shellbark Hickory"))) &&
+                           !(same(typeKey, "block") &&
+                             (same(p.species, "Tamboti") ||
+                              same(p.species, "American Persimmon") ||
+                              same(p.species, "Red Bloodwood") ||
+                              same(p.species, "Marri")))) {
                     fractures(s, *noisePtr, typeKey, pattern, grooveScale, grooveDepth);
                 } else {
                     structure(s, *noisePtr, u, v, p, typeKey, pattern, grooveScale,
@@ -1443,7 +1852,8 @@ namespace engine::proctree::detail {
                            const double tint[3], MapBuffers& out) {
             Recipe p = barkSettings(input);
             const char* typeKey = barkTypeKey(p.barkType);
-            const BarkField barkField = makeBarkFieldImpl(p, noise, false);
+            const BarkField barkField = makeBarkFieldImpl(p, noise, false, seed);
+            const GumSkin* gum = gumSkin(typeKey, p.species);
             const SheetSkin* sheet = sheetSkin(typeKey, p.species);
             const bool snakebark = same(typeKey, "fibrous") &&
                                    same(p.species, "Red Snakebark Maple");
@@ -1516,7 +1926,26 @@ namespace engine::proctree::detail {
                     double tintBuf[3] = {1.0, 1.0, 1.0};
                     const double* layerTint = nullptr;
 
-                    if (sample.hasStain) {
+                    if (gum != nullptr) {
+                        const double warm = gum->warm * (1.0 - underLayer);
+                        const double cool = gum->cool * smooth01(underLayer);
+                        tintBuf[0] = 1.0 + warm - cool * 0.54;
+                        tintBuf[1] = 1.0 - 0.4 * warm;
+                        tintBuf[2] = 1.0 - warm + cool;
+                        if (ink != 0.0) {
+                            tintBuf[0] *= 1.0 - 0.1 * ink;
+                            tintBuf[1] *= 1.0 - 0.38 * ink;
+                            tintBuf[2] *= 1.0 - 0.56 * ink;
+                        }
+                        layerTint = tintBuf;
+                        h = 0.48 + relief - socket + 0.016 * fibre + 0.019 * streak +
+                            0.017 * pore;
+                        cavity = groove * 0.57;
+                        exposed = 0.09 + 0.24 * groove;
+                        value = (same(gum->style, "powder") ? 0.952 : 0.987) + stain +
+                                0.11 * drift + 0.061 * grain + 0.052 * streak +
+                                0.033 * chip;
+                    } else if (sample.hasStain) {
                         const double roughness = fineSkin ? 0.24 : 1.0;
                         const double fissure = smooth01((groove - 0.36) * 2.4);
                         const double fibres =
@@ -1839,8 +2268,29 @@ namespace engine::proctree::detail {
 
     }  // namespace
 
-    BarkField makeBarkField(const Recipe& p, NoiseSource& noise) {
-        return makeBarkFieldImpl(p, noise, true);
+    Recipe barkSettings(const Recipe& input) {
+        Recipe p = input;
+        if (p.barkSource != nullptr && !same(p.barkSource, "native")) {
+            p.species = p.barkSource;
+        } else if (same(p.species, "Ant Tree") && p.barkType == BarkType::Shaggy) {
+            p.barkType = BarkType::Mottled;
+            p.grooveDepth = 0.6;
+        } else if (same(p.species, "Dahurian Birch") &&
+                   p.barkType == BarkType::Scroll) {
+            p.barkType = BarkType::Mottled;
+            p.grooveScale = 0.4 * (p.grooveScale != 0.0 ? p.grooveScale : 1.0);
+            p.grooveDepth = 3.0 * (p.grooveDepth != 0.0 ? p.grooveDepth : 1.0);
+        } else if (p.barkType == BarkType::Ringed &&
+                   (same(p.species, "Licuri Palm") ||
+                    same(p.species, "Jelly Palm") ||
+                    same(p.species, "Caranday Palm"))) {
+            p.species = "Date Palm";
+        }
+        return p;
+    }
+
+    BarkField makeBarkField(const Recipe& p, NoiseSource& noise, uint32_t seed) {
+        return makeBarkFieldImpl(p, noise, true, seed);
     }
 
     void paintBark(const Recipe& p,

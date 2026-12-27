@@ -266,6 +266,13 @@ struct BranchletProfile {
     double weep = 0.0;
     bool burst = false;
     const char* layout = nullptr;
+    // branchletProfile() options beyond the catalog profile columns.
+    const char* plan = nullptr;
+    double angle = 0.0;
+    double fingers = 0.0;
+    double tilt = 0.0;
+    double gap = 0.0;
+    bool square = false;
 };
 
 struct PineProfile {
@@ -331,14 +338,14 @@ struct FlowerSpec {
     double n[2] = {0.0, 0.0};
     double along[2] = {0.0, 0.0};
     double apexAt[2] = {0.0, 0.0};
-    double sides[2] = {0.0, 0.0};
-    const char* pose = nullptr;
+    double sides[2] = {0.0, 0.0};    const char* pose = nullptr;
     const char* kind = nullptr;
     const char* head = nullptr;
     const char* profile = nullptr;
     const char* colour = nullptr;
     const char* stalk = nullptr;
-    const char* shades[3] = {nullptr, nullptr, nullptr};
+    const char* shades[8] = {nullptr, nullptr, nullptr, nullptr,
+                             nullptr, nullptr, nullptr, nullptr};
     int shadeCount = 0;
     double scale[2] = {1.0, 1.0};
     const char* style = nullptr;
@@ -368,6 +375,87 @@ struct FlowerSpec {
     bool hasWhorls = false;
     double tube = 0.0;
     bool hasTube = false;
+
+    // treeFlower() fields the catalog profile dump omits (flowerExtra).
+    double pale = 0.0;
+    double curl = 0.0;
+    double clawAt = 0.35;
+    double arch = 0.55;
+    double berries = 0.0;
+    double bore = 0.09;
+    double calyx = 0.35;
+    double coarse = 4.0;
+    double crest = 0.0;
+    double end = 0.96;
+    double eyeReach = 1.0;
+    double face = 0.0;
+    double frill = 0.0;
+    double hairCover = 1.0;
+    double lean = 0.4;
+    double leanTip = 0.4;
+    double lip = 1.0;
+    double lobe = 0.75;
+    double lobeCup = 0.15;
+    double lobes = 1.0;
+    double bellLong = 2.0;
+    double outer = 0.0;
+    double rib = 0.12;
+    double ribs = 0.0;
+    double sag = 1.0;
+    double spin = 0.0;
+    double steps = 12.0;
+    double throat = 0.6;
+    double tilt = 0.0;
+    double waist = 0.4;
+    double wood = 0.0;
+    double trunk = 0.0;
+    double w = 0.5;
+    double around = 5.0;
+    bool hasWide = false;
+    bool nArray = false;
+    double rays = 0.0;
+    bool hasRays = false;
+    bool hasBossSize = false;
+    const char* core0 = nullptr;
+    const char* core1 = nullptr;
+    const char* solid = nullptr;
+    const char* tips = nullptr;
+    bool airy = false;
+    bool round = false;
+    bool show = false;
+    bool reflex = false;
+    bool hasStem = false;
+    bool hasStemWidth = false;
+    bool hasF = false;
+    bool hasR = false;
+    bool hasCover = false;
+    bool hasFrom = false;
+    bool hasTaper = false;
+    bool hasShrink = false;
+    bool hasCalyx = false;
+    bool hasTilt = false;
+    bool hasLobes = false;
+    bool hasSpin = false;
+    bool hasLean = false;
+    bool hasLeanTip = false;
+    bool hasBore = false;
+    bool hasLip = false;
+    bool hasThroat = false;
+    bool hasWaist = false;
+    bool hasLobe = false;
+    bool hasLobeCup = false;
+    bool hasRib = false;
+    bool hasRibs = false;
+    bool hasSag = false;
+    bool hasSteps = false;
+    bool hasCoarse = false;
+    bool hasLong = false;
+    bool hasEnd = false;
+    bool hasAround = false;
+    bool hasEyeReach = false;
+    bool hasHairCover = false;
+    bool hasClawAt = false;
+    bool hasArch = false;
 };
 
 // Remaining cover-preset keys the painters read that the fields above do not
@@ -528,6 +616,28 @@ struct Profile {
     OptBool pointed;
     const char* axillary = nullptr;
     const char* dry = nullptr;
+    OptBool tipSpray;
+    // Remaining foliageProfile() extras read by paintLeaves()/paintConifer().
+    Opt marble;
+    Opt cleft;
+    Opt youth;
+    bool hasFlush = false;
+    double flush[3] = {0.0, 0.0, 0.0};
+    OptBool basalRibs;
+    OptBool threeLobed;
+    OptBool angled;
+    OptBool serrated;
+    OptBool obovate;
+    OptBool circular;
+    OptBool blunt;
+    OptBool jointed;
+    Opt joints;
+    bool hasPinnule = false;
+    Opt pinnuleHalf;
+    Opt pinnuleDepth;
+    Opt pinnuleLobes;
+    Opt pinnuleTip;
+    Opt pinnuleRound;
 };
 
 // ── Minerals (rocks/minerals/catalog.js) ────────────────────────────────────

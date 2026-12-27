@@ -397,8 +397,8 @@ crown|Hall’s Tōtara|stem=0.8;widths0=1;widths1=1;widths2=0.92;widths3=0.76;wi
 crown|Rewarewa|stem=0.88;widths0=0.8;widths1=0.95;widths2=1;widths3=0.84;widths4=0.45;arch=0.02;forkLift=1.35;spire=0|
 crown|Taraire|stem=0.74;widths0=0.84;widths1=1;widths2=0.95;widths3=0.76;widths4=0.44;arch=0.1;forkLift=0.72;spire=0;dome=0.9|
 crown|Hīnau|stem=0.84;widths0=0.86;widths1=1;widths2=0.88;widths3=0.66;widths4=0.3;arch=0.08;forkLift=0.86;spire=0;dome=0.6|
-crown|Northern Rātā|stem=0.72;widths0=0.82;widths1=1;widths2=0.97;widths3=0.83;widths4=0.5;arch=0.12;forkLift=0.8;spire=0;dome=0.9;ropes=1;forkStart=0.5|
-crown|Southern Rātā|stem=0.62;widths0=0.87;widths1=1;widths2=0.97;widths3=0.8;widths4=0.5;arch=0.14;forkLift=0.66;spire=0;dome=0.95;ropes=1|
+crown|Northern Rātā|stem=0.72;widths0=0.82;widths1=1;widths2=0.97;widths3=0.83;widths4=0.5;arch=0.12;forkLift=0.8;spire=0;dome=0.9;ropes=15;forkStart=0.5|
+crown|Southern Rātā|stem=0.62;widths0=0.87;widths1=1;widths2=0.97;widths3=0.8;widths4=0.5;arch=0.14;forkLift=0.66;spire=0;dome=0.95;ropes=9|
 crown|Kāmahi|stem=0.7;widths0=0.87;widths1=1;widths2=0.95;widths3=0.77;widths4=0.42;arch=0.1;forkLift=0.72;spire=0;dome=0.9|
 crown|Pukatea|stem=0.86;widths0=0.72;widths1=1;widths2=0.98;widths3=0.8;widths4=0.42;arch=0.06;forkLift=0.95;spire=0;buttress=1|
 crown|Kohekohe|stem=0.78;widths0=0.82;widths1=1;widths2=0.95;widths3=0.76;widths4=0.4;arch=0.1;forkLift=0.86;spire=0|
