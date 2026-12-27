@@ -285,7 +285,7 @@ namespace engine::proctree::detail {
             out.out = o;
             out.across = across;
             out.sides = static_cast<int>(sides);
-            out.pathLength = static_cast<double>(path.size() - 1u);
+            out.pathLength = static_cast<double>(path.size());
             const math::Vec3 focusPos = points[0].clone().addScaledVector(d, r / sine);
             out.focus[0] = focusPos.x;
             out.focus[1] = focusPos.y;

@@ -60,6 +60,8 @@ namespace engine::proctree::detail {
             out.burst = profile.pine.burst;
         } else if (profile.branchlet.present) {
             scale = profile.branchlet.scale;
+            out.weep = profile.branchlet.weep;
+            out.burst = profile.branchlet.burst;
         }
         out.length = shootLength(p, scale);
     }

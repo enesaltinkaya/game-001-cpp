@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace engine::proctree::detail {
@@ -149,6 +150,8 @@ void generateCard(const Recipe& p,
                   std::span<const double> lodFactors,
                   Variant& out);
 
+double wildPlanCutoutReach(const char* species);
+
 bool generateCardMaps(const Recipe& p,
                       const Profile& profile,
                       uint32_t seed,
@@ -156,7 +159,7 @@ bool generateCardMaps(const Recipe& p,
 
 // ── nature/geometry.js + nature/texture.js ───────────────────────────────────
 
-void generateNature(const Recipe& p,
+bool generateNature(const Recipe& p,
                     const Profile& profile,
                     uint32_t seed,
                     std::span<const double> lodFactors,
@@ -236,6 +239,14 @@ private:
 };
 
 // lod.js grids() input: wood/crown geometry metadata.
+struct FruitMount {
+    int32_t branch = 0;
+    double t = 0.0;
+    bool keep = false;
+    uint32_t start = 0;
+    uint32_t gridStart = 0;
+};
+
 struct LodModel {
     // Wood geometry (tree.children[0]).
     GridSource wood;
@@ -273,6 +284,10 @@ struct LodModel {
     bool patchMesh = false;
     bool nature = false;
     uint32_t leaves = 0;
+    /* tree-fruit.js growFruit(): seasonal clusters (site mounts + extra leaf
+       grids) appended after the blades. */
+    const std::vector<LodGrid>* clusterGrids = nullptr;
+    const std::vector<FruitMount>* clusterMounts = nullptr;
 };
 
 LodCounts planGrids(const LodModel& model, double factor);
@@ -291,6 +306,55 @@ struct Batch {
     void quad(uint32_t a, uint32_t b, uint32_t c, uint32_t d);
     void tri(uint32_t a, uint32_t b, uint32_t c);
 };
+
+/* ── plants/tree-fruit.js fruit generation ────────────────────────────────── */
+
+struct FruitSpec {
+    const char* form = nullptr;    // knobbly, spiny, round, axil, ...
+    const char* site = nullptr;    // trunk, bough, tip, twig
+    const char* colour = nullptr;
+    const char* second = nullptr;
+    double count = 0.0;
+    double size = 0.0;
+    double group = 0.0;
+    double presetHeight = 0.0;
+};
+
+struct FruitTip {
+    math::Vec3 base;
+    int32_t branch = 0;
+};
+
+struct FruitLimb {
+    int32_t branch = 0;
+    uint32_t start = 0, sides = 0, segments = 0;
+    std::vector<math::Vec3> path;
+};
+
+struct FruitClusters {
+    bool present = false;
+    uint32_t first = 0;
+    std::vector<LodGrid> grids;
+    std::vector<FruitMount> mounts;
+};
+/* tree-fruit.js treeFruit(): the fruit spec for this recipe, or nullptr. */
+bool treeFruitSpec(const Recipe& p, FruitSpec& out);
+/* tree-fruit.js fruitPatch(): non-tree-mesh recipes reserve the leaf patch. */
+bool fruitPatch(const Recipe& p, const Profile& profile);
+/* Fill the flower fields the catalog profile dump omits from flowerExtra. */
+void fillFlowerExtra(const char* species, FlowerSpec& spec);
+/* tree-fruit.js growFruit(): append the fruit solids to the foliage batch. */
+void growFruit(Batch& batch,
+               const Recipe& p,
+               const Profile& profile,
+               uint32_t seed,
+               const FruitSpec& spec,
+               const std::vector<FruitTip>& tips,
+               const std::vector<FruitLimb>& limbs,
+               const Batch& wood,
+               FruitClusters& out);
+/* tree-fruit.js paintFruitPatch(): reserve the white/pale fruit panel. */
+void paintFruitPatch(MapBuffers& out);
 
 /* trunk-base.js / junction.js: the trunk chart and its skirt. */
 struct Trunk {
@@ -416,6 +480,7 @@ struct BarkSample {
     double stain = 0.0, fleck = 0.0, ink = 0.0, peelRoughness = 0.0;
     double tint[3] = {1.0, 1.0, 1.0};
     bool hasTint = false;
+    bool hasStain = false;
 };
 
 struct BarkField {
@@ -518,5 +583,44 @@ void generateTree(const Recipe& p,
                   uint32_t seed,
                   std::span<const double> lodFactors,
                   Variant& out);
+
+/* Generated catalog tables (ProcThreeTreeCatalog.cpp): one recipe and one
+   resolved profile per upstream asset, '|'-separated positional columns, one
+   asset per line, split into string-literal chunks (whole lines).
+   ProcThreeTreeRecipe.cpp decodes them. */
+/* Generated plant data tables (ProcThreeTreeMeadowData.cpp): meadow habits and
+   grass presets, seed heads, leafy shoots and tussock tweaks.  One record per
+   line, table|name|numbers|strings with k=v pairs separated by ';'.
+   ProcThreeTreePlantTable.cpp decodes them. */
+struct PlantRecord {
+    const char* table = nullptr;
+    const char* name = nullptr;
+    std::vector<std::pair<const char*, double>> numbers;
+    std::vector<std::pair<const char*, const char*>> strings;
+
+    double num(const char* key, double fallback = 0.0) const;
+    Opt opt(const char* key) const;
+    const char* str(const char* key) const;
+    bool has(const char* key) const;
+};
+
+const PlantRecord* plantRecordFind(const char* table, const char* name);
+extern const char* const kPlantTableChunks[];
+extern const unsigned kPlantTableChunkCount;
+extern const char* const kShrubTableChunks[];
+extern const unsigned kShrubTableChunkCount;
+extern const char* const kFruitTableChunks[];
+extern const unsigned kFruitTableChunkCount;
+extern const char* const kCrownTableChunks[];
+extern const unsigned kCrownTableChunkCount;
+extern const char* const kCountryTableChunks[];
+extern const unsigned kCountryTableChunkCount;
+
+extern const char* const kCatalogRecipeChunks[];
+extern const unsigned kCatalogRecipeChunkCount;
+extern const char* const kCatalogProfileChunks[];
+extern const unsigned kCatalogProfileChunkCount;
+extern const char* const kWildPlanChunks[];
+extern const unsigned kWildPlanChunkCount;
 
 }  // namespace engine::proctree::detail

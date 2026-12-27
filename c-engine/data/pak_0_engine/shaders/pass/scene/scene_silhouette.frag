@@ -24,11 +24,14 @@ layout(push_constant) uniform PushConstants {
     uint64_t prevJointMatrixBufferAddress;
     uint silhouetteCount;
     uint silhouetteEntities[MAX_SILHOUETTE_ENTITIES];
+    uint sceneDepthIndex;
 };
 
-// Drawn with the reversed depth test (fragment farther than the depth buffer,
-// i.e. behind an occluder).  Only the marked entities draw; everything else is
-// discarded so the pass can reuse the scene's indirect draw lists.
+// Drawn with an EQUAL depth test against the entity-only depth image written
+// by scene_silhouette_depth.frag, so only the entity's own front-most fragment
+// reaches this shader (self-occluded fragments behind it are rejected).  The
+// scene depth is sampled here: in reversed-Z, a larger scene depth means
+// another surface sits in front of the entity, i.e. the silhouette is visible.
 void main() {
     bool isSilhouette = false;
     uint count = min(silhouetteCount, uint(MAX_SILHOUETTE_ENTITIES));
@@ -66,6 +69,15 @@ void main() {
     // A camera occluder faded out to transparency is not visible geometry, so
     // it does not cast a silhouette either.
     if (cameraOccluderAlpha(inEntity) < CAMERA_OCCLUDER_OPAQUE_UNDERLAY_ALPHA) discard;
+
+    float sceneDepth = texelFetch(
+        sampler2D(textures[nonuniformEXT(sceneDepthIndex)], samplers[SAMPLER_NEAREST]),
+        ivec2(gl_FragCoord.xy),
+        0).r;
+    // Reversed-Z: scene depth greater than our own depth means the entity is
+    // hidden behind another surface.  Equal (or nearer) means the entity is
+    // the visible surface at this pixel, so no silhouette.
+    if (gl_FragCoord.z >= sceneDepth - 1e-6) discard;
 
     outColor = vec4(0.0, 0.0, 0.0, 1.0);
 }

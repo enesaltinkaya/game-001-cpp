@@ -5,16 +5,15 @@
  * ---------------------------------------------------------------
  * C++ port of the generation logic of "ProcThreeTree"
  * (https://github.com/SamG-Coder/ProcThreeTree, MIT license, (c) 2026
- * SamG-Coder), pinned to upstream tag v2.24.0 (commit ffd1b960).  Only the
- * generator is ported: the library's Three.js scene-graph / material / wind /
- * shader half is host plumbing the engine solves elsewhere (the azgaar_props
- * pass sways by normalised mesh height).
+ * SamG-Coder).  Recipes/profiles are dumped from upstream v2.27.0 into the
+ * generated catalog table (ProcThreeTreeCatalog.cpp, one record per asset of
+ * the whole catalog; the 40 shipped species and 100 minerals are rows of it).
+ * Only the generator is ported: the library's Three.js scene-graph / material /
+ * wind / shader half is host plumbing the engine solves elsewhere (the
+ * azgaar_props pass sways by normalised mesh height).
  *
- * The library's catalog and recipe cascade (rules.js and the species preset
- * tables) are data, not behaviour, and were dumped once from the shipped
- * runtime bundle into static tables in ProcThreeTreeRecipe.cpp (see
- * plans/proctree-port.md).  This module is pure: no ECS, no Vulkan, no frame
- * state.  generate() is a deterministic function of (recipe, seed, lod plan).
+ * This module is pure: no ECS, no Vulkan, no frame state.  generate() is a
+ * deterministic function of (recipe, seed, lod plan).
  *
  * All skeleton math runs in double, matching the JS reference; only the
  * emitted buffers are float.
@@ -25,6 +24,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace engine::proctree {
@@ -240,6 +240,14 @@ struct Recipe {
     Opt frondArch;
     Opt unfurl;
     Opt windAngle;
+
+    // Bamboo scalars (nature/catalog.js makePreset).
+    Opt stemCount;
+    Opt stemThickness;
+    Opt branchCount;
+    Opt subBranches;
+    Opt bladeCount;
+    Opt bladeScale;
 };
 
 // ── Resolved species profiles ────────────────────────────────────────────────
@@ -255,6 +263,8 @@ struct BranchletProfile {
     double width = 0.0;
     double aspect = 1.0;
     double scale = 0.0;
+    double weep = 0.0;
+    bool burst = false;
     const char* layout = nullptr;
 };
 
@@ -331,6 +341,47 @@ struct FlowerSpec {
     const char* shades[3] = {nullptr, nullptr, nullptr};
     int shadeCount = 0;
     double scale[2] = {1.0, 1.0};
+    const char* style = nullptr;
+    const char* boss = nullptr;
+    const char* filament = nullptr;
+    const char* anther = nullptr;
+    const char* sepals = nullptr;
+    const char* tubeColour = nullptr;
+    const char* marked = nullptr;
+    const char* eye = nullptr;
+    double petals = 5.0;
+    double wide = 0.42;
+    double cup = 0.3;
+    double fold = 0.18;
+    double bossSize = 0.16;
+    double bossHeight = 0.0;
+    bool hasBossHeight = false;
+    double bossAt = 0.06;
+    bool hasStamens = false;
+    double stamens[2] = {0.0, 0.0};
+    double stamen = 0.4;
+    double stamenSpread = 0.24;
+    double stamenWidth = 0.035;
+    double rise = 0.3;
+    bool hasRise = false;
+    double whorls = 1.0;
+    bool hasWhorls = false;
+    double tube = 0.0;
+    bool hasTube = false;
+};
+
+// Remaining cover-preset keys the painters read that the fields above do not
+// cover (seed, arch, spikelets, tuft, head, arrangement, ...).  JS booleans are
+// stored as 1/0 — the painters multiply them — strings keep their text, and
+// the nested `habit` object is part of the same numeric list under
+// "habit.<key>".
+struct CoverExtras {
+    std::vector<std::pair<const char*, double>> numbers;
+    std::vector<std::pair<const char*, const char*>> strings;
+
+    double num(const char* key, double fallback = 0.0) const;
+    const char* str(const char* key) const;
+    bool has(const char* key) const;
 };
 
 // Card cover preset (plants/catalog.js cover[species] / fernCover[species]).
@@ -353,6 +404,7 @@ struct CoverSpec {
     Opt pairs;
     Opt width;
     bool whiteTips = false;
+    CoverExtras extras;
 };
 
 // Nature catalog entry (nature/catalog.js): metadata for asset == nature.
@@ -431,6 +483,51 @@ struct Profile {
     BranchletProfile branchlet;
     PineProfile pine;
     SpruceProfile spruce;
+
+    // Foliage fields dumped into the shrub profileExtra table (absent = JS
+    // undefined).  paintLeaves() copies the profile and fills these from the
+    // generated record before painting.
+    Opt slender;
+    Opt petiolule;
+    OptBool compound;
+    OptBool divided;
+    OptBool finePinnules;
+    OptBool lobedPinnae;
+    OptBool alternatePinnules;
+    OptBool butterfly;
+    OptBool largeUpperPair;
+    OptBool equalPairs;
+    OptBool bifoliate;
+    Opt firstPair;
+    Opt lastPair;
+    Opt terminalWidth;
+    Opt stagger;
+    Opt curve;
+    Opt bracts;
+    Opt gumWax;
+    Opt spread;
+    Opt acuminate;
+    Opt leafletWidth;
+    const char* marks = nullptr;
+    bool arcuate = false;
+
+    Opt fingerWidth;
+    Opt bloom;
+    Opt bloomScale;
+    Opt terminalTeeth;
+    Opt twigs;
+    Opt secondary;
+    Opt sweep;
+    Opt gumJuvenile;
+    OptBool wedge;
+    OptBool pointedHeart;
+    OptBool gumBlade;
+    OptBool waist;
+    OptBool deepSinus;
+    OptBool lobed;
+    OptBool pointed;
+    const char* axillary = nullptr;
+    const char* dry = nullptr;
 };
 
 // ── Minerals (rocks/minerals/catalog.js) ────────────────────────────────────

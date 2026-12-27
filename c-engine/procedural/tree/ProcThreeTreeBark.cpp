@@ -116,14 +116,7 @@ namespace engine::proctree::detail {
         }
 
         bool isBroadleaf(const char* species) {
-            static const char* const keys[] = {
-                "English Oak", "European Beech", "Sugar Maple", "American Tulip Tree",
-                "Flat-top Acacia", "Marula", "Fever Tree", "Golden Wattle",
-                "Common Box", "Rosemary", "Big Sagebrush",
-            };
-            for (const char* k : keys)
-                if (same(species, k)) return true;
-            return false;
+            return plantRecordFind("broadleaf", species) != nullptr;
         }
 
         struct NativeBarkEntry {
@@ -186,7 +179,7 @@ namespace engine::proctree::detail {
             {"Norway Spruce", "scaly"},
             {"Black Spruce", "scaly"},
             {"Norfolk Island Pine", "scaly"},
-            {"Paran\xE1 Pine", "scaly"},
+            {"Paran\xC3\xA1 Pine", "scaly"},
             {"Sitka Spruce", "scaly"},
             {"West Himalayan Spruce", "scaly"},
             {"Wollemi Pine", "scaly"},
@@ -304,6 +297,105 @@ namespace engine::proctree::detail {
             return &kPaperSkin;
         }
 
+        struct FlakeTone {
+            const char* species;
+            double tones[3][3];
+        };
+        const FlakeTone kFlaked[] = {
+            {"Lacebark Pine", {{0.86, 0.95, 0.77}, {1.2, 1.28, 1.34}, {0.94, 0.82, 0.83}}},
+            {"Chinese Elm", {{0.86, 0.9, 0.9}, {1.24, 1.0, 0.76}, {0.93, 1.0, 0.94}}},
+            {"Chinese Zelkova", {{0.87, 0.9, 0.9}, {1.24, 0.98, 0.77}, {0.96, 1.0, 0.98}}},
+            {"Japanese Stewartia", {{0.85, 0.86, 0.9}, {1.25, 1.03, 0.84}, {1.02, 0.84, 0.72}}},
+            {"Guava", {{0.94, 0.9, 0.85}, {1.05, 1.16, 1.02}, {1.1, 0.97, 0.83}}},
+            {"Strawberry Guava", {{0.94, 0.9, 0.85}, {1.05, 1.16, 1.02}, {1.1, 0.97, 0.83}}},
+            {"Chinese Quince", {{0.88, 0.9, 0.86}, {1.19, 1.1, 0.84}, {0.88, 1.0, 0.8}}},
+            {"Leopard Tree", {{0.76, 0.78, 0.76}, {1.14, 1.12, 1.05}, {0.98, 0.98, 0.91}}},
+            {"Commiphora leptophloeos", {{1.13, 0.94, 0.78}, {0.84, 1.03, 0.82}, {1.02, 0.94, 0.8}}},
+            {"Queensland Kauri", {{1.28, 1.29, 1.36}, {1.32, 1.12, 0.94}, {1.42, 1.37, 1.35}}},
+            {"Dahurian Birch", {{1.27, 1.31, 1.33}, {0.6, 0.48, 0.42}, {1.06, 0.95, 0.87}}},
+            {"Ant Tree", {{1.3, 1.31, 1.3}, {1.62, 1.55, 1.38}, {1.44, 1.42, 1.36}}},
+            {"White Kirkia", {{0.9, 0.9, 0.9}, {1.1, 1.08, 1.03}, {0.99, 0.98, 0.95}}},
+        };
+        const FlakeTone kPlanes[] = {
+            {"American Sycamore", {{0.62, 0.56, 0.52}, {1.08, 1.1, 1.14}, {0.92, 0.9, 0.84}}},
+            {"Oriental Plane", {{0.72, 0.7, 0.64}, {1.32, 1.27, 1.06}, {1.02, 1.03, 0.9}}},
+            {"Sycamore Maple", {{0.9, 0.91, 0.92}, {1.17, 1.02, 0.91}, {1.02, 1.0, 0.97}}},
+        };
+        const double kFlakes[3][3] = {
+            {0.87, 0.88, 0.89}, {1.13, 1.1, 1.04}, {1.01, 0.97, 0.92}};
+
+        bool flakeBark(BarkSample& s, NoiseSource& noise, double u, double v,
+                       const char* typeKey, const Recipe& p, double grooveScale,
+                       double grooveDepth) {
+            const FlakeTone* plane =
+                same(typeKey, "lace") ? nullptr : nullptr;
+            (void)plane;
+            const bool isPlane = same(typeKey, "lace") &&
+                                 (same(p.species, "American Sycamore") ||
+                                  same(p.species, "Oriental Plane") ||
+                                  same(p.species, "Sycamore Maple"));
+            if (!same(typeKey, "mottled") && !isPlane) return false;
+            const double* tones[3] = {kFlakes[0], kFlakes[1], kFlakes[2]};
+            if (isPlane) {
+                for (const FlakeTone& ft : kPlanes) {
+                    if (same(p.species, ft.species)) {
+                        tones[0] = ft.tones[0];
+                        tones[1] = ft.tones[1];
+                        tones[2] = ft.tones[2];
+                        break;
+                    }
+                }
+            } else {
+                for (const FlakeTone& ft : kFlaked) {
+                    if (same(p.species, ft.species)) {
+                        tones[0] = ft.tones[0];
+                        tones[1] = ft.tones[1];
+                        tones[2] = ft.tones[2];
+                        break;
+                    }
+                }
+            }
+            auto period = [&](double n) {
+                return math::jsMin(
+                    239.0,
+                    math::jsMax(2.0, math::jsRound(
+                                        n / (isPlane ? 0.8
+                                                     : (grooveScale != 0.0 ? grooveScale : 1.0)))));
+            };
+            const double depth = isPlane ? 1.0 : (grooveDepth != 0.0 ? grooveDepth : 1.0);
+            const double drift = s.drift, grain = s.grain, chip = s.chip, grit = s.grit;
+            const double scar = s.scar;
+            const double x = u + 0.024 * drift + 0.017 * grain + 0.011 * chip;
+            const double y = v + 0.021 * grain + 0.013 * chip;
+            const double age =
+                0.5 * noise.noise(x, y, period(6.0), period(5.0)) +
+                0.35 * noise.noise(x, y, period(15.0), period(12.0)) +
+                0.15 * noise.noise(x, y, period(31.0), period(25.0)) +
+                0.07 * chip + 0.05 * grit;
+            const double fresh = smooth01((age - 0.565) * 34.0);
+            const double worn = smooth01((age - 0.45) * 30.0) * (1.0 - fresh);
+            const double rim =
+                math::jsMax(smooth01(1.0 - std::fabs(age - 0.565) * 46.0),
+                            0.7 * smooth01(1.0 - std::fabs(age - 0.45) * 52.0));
+            const double lip = smooth01(1.0 - std::fabs(age - 0.541) * 50.0);
+            const double seam =
+                smooth01(1.0 - 7.0 * noise.cells(x, y, period(13.0), period(11.0))) *
+                (1.0 - fresh) * clamp01(0.3 + 2.0 * grain);
+            s.groove = clamp01(0.42 * rim + 0.33 * seam);
+            s.relief = scar + depth * (0.13 * (1.0 - fresh) - 0.05 * worn +
+                                       0.08 * lip + 0.05 * chip - 0.17 * rim - 0.1 * seam);
+            s.stain = 0.12 * drift + 0.09 * chip + 0.05 * lip - 0.1 * rim;
+            s.hasStain = true;
+            s.fleck = 0.0;
+            const double old = 1.0 - worn - fresh;
+            for (int c = 0; c < 3; c++) {
+                s.tint[c] = old * tones[0][c] + fresh * tones[1][c] + worn * tones[2][c];
+            }
+            s.hasTint = true;
+            s.peelRoughness = -0.1 * fresh;
+            return true;
+        }
+
         double lenses(NoiseSource& noise, double u, double v, double cols, double rows,
                       double density) {
             const double x = u * cols, y = v * rows;
@@ -405,6 +497,7 @@ namespace engine::proctree::detail {
             s.stain = 0.17 * grain + 0.12 * drift +
                       (redOak ? 0.34 * lip : ginkgo ? 0.21 * bend : 0.12 * splinter) +
                       (block ? 0.23 * (cross - 0.5) : 0.0);
+            s.hasStain = true;
             s.fleck = shag ? lip : check * checks;
             if (same(pattern, "Douglas Fir")) {
                 s.relief += depth * (0.17 * lip - 0.21 * seam);
@@ -509,6 +602,7 @@ namespace engine::proctree::detail {
             s.stain = 0.12 * bloom + 0.07 * pane + 0.09 * film + 0.2 * lamina -
                       0.24 * edge * skin->contrast -
                       (curl ? 0.27 : 0.16) * pores;
+            s.hasStain = true;
             s.fleck = 0.0;
             for (int c = 0; c < 3; c++) {
                 s.tint[c] = 1.0 + skin->contrast *
@@ -724,13 +818,13 @@ namespace engine::proctree::detail {
                 lift = 0.41 * dome + 0.095 * chip;
                 stain = 0.19 * grain + 0.23 * (dome - 0.5) + 0.22 * chip;
             } else if (same(tr, "Norway Spruce") || same(tr, "Black Spruce") ||
-                       same(tr, "Norfolk Island Pine") || same(tr, "Paran\xE1 Pine") ||
+                       same(tr, "Norfolk Island Pine") || same(tr, "Paran\xC3\xA1 Pine") ||
                        same(tr, "Sitka Spruce") || same(tr, "West Himalayan Spruce") ||
                        same(tr, "Bunya Pine") || same(tr, "Mountain Pine") ||
                        same(tr, "White Spruce") || same(tr, "Red Spruce") ||
                        same(tr, "Engelmann Spruce") || same(tr, "Serbian Spruce") ||
                        same(tr, "Oriental Spruce") || same(tr, "Blue Spruce")) {
-                const bool horizontal = same(pattern, "Paran\xE1 Pine");
+                const bool horizontal = same(pattern, "Paran\xC3\xA1 Pine");
                 const double layer =
                     noise.noise(x, y, period2(horizontal ? 12.0 : 24.0),
                                 period2(horizontal ? 31.0 : 22.0));
@@ -915,6 +1009,7 @@ namespace engine::proctree::detail {
             s.groove = clamp01(channel);
             s.relief = s.scar + depth * (lift - 0.56 * channel + 0.1 * (face - 0.5));
             s.stain = stain;
+            s.hasStain = true;
             s.fleck = fleck;
         }
 
@@ -1142,6 +1237,7 @@ namespace engine::proctree::detail {
             s.groove = clamp01(cutVal);
             s.relief = s.scar + depth * (lift - 0.57 * cutVal);
             s.stain = colour;
+            s.hasStain = true;
             s.fleck = flake;
             if (hasPewter) {
                 s.tint[0] = pewter[0];
@@ -1298,6 +1394,9 @@ namespace engine::proctree::detail {
                 } else if (evergreenBark(s, *noisePtr, u, v, p, typeKey, grooveScale,
                                          grooveDepth)) {
                     /* sculpted */
+                } else if (flakeBark(s, *noisePtr, u, v, typeKey, p, grooveScale,
+                                     grooveDepth)) {
+                    /* scales */
                 } else if (fractureProfile(pattern, typeKey) != nullptr) {
                     fractures(s, *noisePtr, typeKey, pattern, grooveScale, grooveDepth);
                 } else {
@@ -1417,83 +1516,167 @@ namespace engine::proctree::detail {
                     double tintBuf[3] = {1.0, 1.0, 1.0};
                     const double* layerTint = nullptr;
 
-                    /* Shipped tree/shrub recipes all reach the stain branch:
-                       barkField's sculptors always set stain for them. */
-                    const double roughness = fineSkin ? 0.24 : 1.0;
-                    const double fissure = smooth01((groove - 0.36) * 2.4);
-                    const double fibres =
-                        (0.21 * fibre +
-                         (same(typeKey, "stringybark") ? 0.21 : 0.16) * thread +
-                         0.1 * streak) *
-                        roughness;
-                    h = 0.46 + relief - socket + fibres + 0.07 * pore -
-                        0.12 * fissure;
-                    cavity = clamp01(0.51 * groove + 0.39 * fissure +
-                                     0.1 * roughness * flake);
-                    exposed = clamp01(0.48 * groove + 0.72 * underLayer +
-                                      0.11 * grain);
-                    ash = clamp01(0.21 + 0.29 * grain + 0.27 * drift -
-                                  0.51 * cavity) *
-                          (same(typeKey, "ironbark") ? 0.2
-                           : tones ? 0.22
-                           : fineSkin ? 0.45
-                                      : 0.74);
-                    value = 0.94 + stain + 0.16 * grain + 0.11 * drift +
-                            fibres + 0.11 * flake + 0.12 * chip + 0.32 * relief;
-                    if (tones != nullptr) layerTint = tones;
-                    if (same(typeKey, "smooth") &&
-                        same(p.species, "Quiver Tree")) {
-                        tintBuf[0] = 1.02;
-                        tintBuf[1] = 0.88 + 0.21 * underLayer;
-                        tintBuf[2] = 0.74 + 0.52 * underLayer;
-                        layerTint = tintBuf;
-                    } else if (same(typeKey, "fibrous") &&
-                               same(p.species, "English Yew")) {
-                        tintBuf[0] = 1.08 - 0.24 * underLayer;
-                        tintBuf[1] = 0.96 + 0.14 * underLayer;
-                        tintBuf[2] = 0.91 + 0.24 * underLayer;
-                        layerTint = tintBuf;
-                    } else if (same(typeKey, "paper") &&
-                               same(p.species, "River Birch")) {
-                        tintBuf[0] = 0.95 - 0.09 * underLayer;
-                        tintBuf[1] = 1.18 - 0.38 * underLayer;
-                        tintBuf[2] = 1.43 - 0.61 * underLayer;
-                        layerTint = tintBuf;
-                    } else if (same(typeKey, "lace") ||
-                               same(typeKey, "spotted")) {
-                        if (tones != nullptr) {
-                            layerTint = tones;
-                        } else {
-                            tintBuf[0] = 0.98 + 0.13 * underLayer;
-                            tintBuf[1] = 1.0;
-                            tintBuf[2] = 0.98 - 0.22 * underLayer;
+                    if (sample.hasStain) {
+                        const double roughness = fineSkin ? 0.24 : 1.0;
+                        const double fissure = smooth01((groove - 0.36) * 2.4);
+                        const double fibres =
+                            (0.21 * fibre +
+                             (same(typeKey, "stringybark") ? 0.21 : 0.16) * thread +
+                             0.1 * streak) *
+                            roughness;
+                        h = 0.46 + relief - socket + fibres + 0.07 * pore -
+                            0.12 * fissure;
+                        cavity = clamp01(0.51 * groove + 0.39 * fissure +
+                                         0.1 * roughness * flake);
+                        exposed = clamp01(0.48 * groove + 0.72 * underLayer +
+                                          0.11 * grain);
+                        ash = clamp01(0.21 + 0.29 * grain + 0.27 * drift -
+                                      0.51 * cavity) *
+                              (same(typeKey, "ironbark") ? 0.2
+                               : tones ? 0.22
+                               : fineSkin ? 0.45
+                                          : 0.74);
+                        value = 0.94 + stain + 0.16 * grain + 0.11 * drift +
+                                fibres + 0.11 * flake + 0.12 * chip + 0.32 * relief;
+                        if (tones != nullptr) layerTint = tones;
+                        if (same(typeKey, "smooth") &&
+                            same(p.species, "Quiver Tree")) {
+                            tintBuf[0] = 1.02;
+                            tintBuf[1] = 0.88 + 0.21 * underLayer;
+                            tintBuf[2] = 0.74 + 0.52 * underLayer;
+                            layerTint = tintBuf;
+                        } else if (same(typeKey, "fibrous") &&
+                                   same(p.species, "English Yew")) {
+                            tintBuf[0] = 1.08 - 0.24 * underLayer;
+                            tintBuf[1] = 0.96 + 0.14 * underLayer;
+                            tintBuf[2] = 0.91 + 0.24 * underLayer;
+                            layerTint = tintBuf;
+                        } else if (same(typeKey, "paper") &&
+                                   same(p.species, "River Birch")) {
+                            tintBuf[0] = 0.95 - 0.09 * underLayer;
+                            tintBuf[1] = 1.18 - 0.38 * underLayer;
+                            tintBuf[2] = 1.43 - 0.61 * underLayer;
+                            layerTint = tintBuf;
+                        } else if (same(typeKey, "lace") ||
+                                   same(typeKey, "spotted")) {
+                            if (tones != nullptr) {
+                                layerTint = tones;
+                            } else {
+                                tintBuf[0] = 0.98 + 0.13 * underLayer;
+                                tintBuf[1] = 1.0;
+                                tintBuf[2] = 0.98 - 0.22 * underLayer;
+                                layerTint = tintBuf;
+                            }
+                        } else if (same(typeKey, "satin") &&
+                                   same(p.species, "Tibetan Cherry")) {
+                            tintBuf[0] = 1.0;
+                            tintBuf[1] = 0.92 + 0.75 * underLayer;
+                            tintBuf[2] = 0.89 + 0.93 * underLayer;
+                            layerTint = tintBuf;
+                        } else if (same(typeKey, "satin") &&
+                                   same(p.species, "Striped Maple")) {
+                            tintBuf[0] = 1.0;
+                            tintBuf[1] = 1.0 - 0.09 * underLayer;
+                            tintBuf[2] = 1.0 + 0.65 * underLayer;
                             layerTint = tintBuf;
                         }
-                    } else if (same(typeKey, "satin") &&
-                               same(p.species, "Tibetan Cherry")) {
-                        tintBuf[0] = 1.0;
-                        tintBuf[1] = 0.92 + 0.75 * underLayer;
-                        tintBuf[2] = 0.89 + 0.93 * underLayer;
+                        if (snakebark) {
+                            const double rust =
+                                smooth01((chip + 0.32 * grit - 0.36) * 8.0);
+                            tintBuf[0] = 1.0 + 0.09 * rust;
+                            tintBuf[1] = 1.0;
+                            tintBuf[2] = 1.0 + 0.55 * underLayer - 0.07 * rust;
+                            layerTint = tintBuf;
+                        }
+                        if (ink != 0.0 && layerTint != nullptr) {
+                            tintBuf[0] = layerTint[0] * (1.0 - 0.1 * ink);
+                            tintBuf[1] = layerTint[1] * (1.0 - 0.38 * ink);
+                            tintBuf[2] = layerTint[2] * (1.0 - 0.56 * ink);
+                            layerTint = tintBuf;
+                        }
+                    } else if (same(typeKey, "paper")) {
+                        const double yy =
+                            v + 0.022 * drift + 0.008 * grain + 0.002 * grit;
+                        const double slit = smooth01(
+                            (noise.noise(u + 0.01 * chip, yy, 22.0, 173.0) +
+                             0.1 * dust + 0.16 * flake - 0.735) *
+                            7.0);
+                        const double peel =
+                            noise.noise(x, yy, 9.0, 18.0) + 0.31 * chip +
+                            0.21 * grit + 0.14 * pore;
+                        const double scar = smooth01((peel - 0.71) * 11.0);
+                        const double crease =
+                            noise.noise(u, yy + 0.002 * pore, 7.0, 89.0);
+                        const double strip =
+                            smooth01((crease + chip * 0.24 - 0.72) * 12.0);
+                        const double curl =
+                            (1.0 - smooth01(std::fabs(crease - 0.77) * 19.0)) *
+                            smooth01(0.47 + grain + chip);
+                        const double lip =
+                            1.0 - smooth01(std::fabs(peel - 0.69) * 22.0);
+                        h = 0.48 + 0.14 * grain - 0.31 * slit - 0.4 * scar +
+                            0.19 * lip + 0.055 * fibre + 0.17 * curl - 0.11 * strip;
+                        cavity =
+                            clamp01(0.88 * scar + 0.63 * slit + 0.24 * strip);
+                        exposed = 0.52 * scar + 0.24 * slit + 0.18 * strip;
+                        value = 1.01 + 0.26 * drift + 0.13 * chip + 0.17 * lip -
+                                0.19 * scar + 0.19 * curl;
+                    } else if (same(typeKey, "rainbow")) {
+                        static const double layers[6][3] = {
+                            {0.79, 1.03, 0.66}, {0.55, 0.82, 0.6}, {0.55, 0.74, 1.13},
+                            {0.78, 0.63, 0.98}, {1.36, 0.77, 0.47}, {0.82, 0.48, 0.56}};
+                        double top = 0.0, near = 1.0;
+                        for (int s = 1; s < 6; s++) {
+                            const double strip =
+                                0.46 * noise.noise(x + 0.171 * s, y + 0.37 * s, 9.0, 2.0) +
+                                0.54 * noise.noise(x + 0.31 * s, y + 0.23 * s, 27.0, 2.0) +
+                                0.13 * streak + 0.09 * fibre + 0.02 * flake;
+                            const double past = strip - 0.585 - 0.012 * s;
+                            if (past > 0.0) {
+                                top = static_cast<double>(s);
+                                near = past;
+                            } else {
+                                near = math::jsMin(near, -past);
+                            }
+                        }
+                        tintBuf[0] = layers[static_cast<int>(top)][0];
+                        tintBuf[1] = layers[static_cast<int>(top)][1];
+                        tintBuf[2] = layers[static_cast<int>(top)][2];
                         layerTint = tintBuf;
-                    } else if (same(typeKey, "satin") &&
-                               same(p.species, "Striped Maple")) {
-                        tintBuf[0] = 1.0;
-                        tintBuf[1] = 1.0 - 0.09 * underLayer;
-                        tintBuf[2] = 1.0 + 0.65 * underLayer;
-                        layerTint = tintBuf;
-                    }
-                    if (snakebark) {
-                        const double rust = smooth01((chip + 0.32 * grit - 0.36) * 8.0);
-                        tintBuf[0] = 1.0 + 0.09 * rust;
-                        tintBuf[1] = 1.0;
-                        tintBuf[2] = 1.0 + 0.55 * underLayer - 0.07 * rust;
-                        layerTint = tintBuf;
-                    }
-                    if (ink != 0.0 && layerTint != nullptr) {
-                        tintBuf[0] = layerTint[0] * (1.0 - 0.1 * ink);
-                        tintBuf[1] = layerTint[1] * (1.0 - 0.38 * ink);
-                        tintBuf[2] = layerTint[2] * (1.0 - 0.56 * ink);
-                        layerTint = tintBuf;
+                        const double edge2 = 1.0 - smooth01(near * 34.0);
+                        h = 0.57 - 0.021 * top + 0.08 * edge2 + 0.05 * fibre +
+                            0.03 * thread;
+                        cavity = 0.13 * edge2;
+                        exposed = 0.0;
+                        value = 0.99 + 0.2 * drift + 0.16 * grain + 0.42 * streak +
+                                0.2 * fibre;
+                    } else if (same(typeKey, "ringed")) {
+                        const double ring =
+                            v * 13.0 + 0.23 * std::sin(v * 12.0 * math::kPi) +
+                            0.11 * std::sin(v * 4.0 * math::kPi) + 0.26 * drift +
+                            0.13 * grain + 0.075 * chip + 0.035 * grit;
+                        const double seam = ring - std::floor(ring);
+                        const double scar = 1.0 - smooth01(seam * 4.7);
+                        const double tear = smooth01(
+                            (fibre + thread * 0.35 + 0.24 * chip - 0.27) * 8.0);
+                        h = 0.32 + 0.29 * seam - 0.37 * scar + 0.18 * fibre -
+                            0.14 * tear;
+                        cavity = 0.68 * scar + 0.24 * tear;
+                        exposed = 0.39 * tear + 0.28 * scar;
+                        value = 0.79 + 0.36 * seam + 0.31 * grain + 0.18 * thread +
+                                0.26 * fibre + 0.24 * flake;
+                    } else {
+                        const double line =
+                            (1.0 - smooth01(std::fabs(fibre + 0.05 * thread) * 14.0)) *
+                            smooth01(2.0 * chip + 0.57);
+                        const double scar = smooth01(
+                            (noise.noise(x, y, 14.0, 92.0) + 0.12 * grit - 0.77) * 7.0);
+                        h = 0.44 + 0.16 * grain + 0.19 * streak + 0.09 * fibre +
+                            0.09 * thread - 0.17 * line - 0.14 * scar;
+                        cavity = 0.34 * line + 0.23 * scar;
+                        ash = 0.31 + 0.43 * drift;
+                        value = 0.97 + 0.36 * drift + 0.2 * chip + 0.19 * grain +
+                                0.18 * streak + 0.12 * flake;
                     }
 
                     h += socket;

@@ -386,6 +386,11 @@ upstream catalog (49,360 executed JS lines across 311 files, 3,382 functions;
 ~32k beyond the ~20k already ported), in five port phases plus game-side
 rendering.
 
+Note: its Phase A replaced the generated 40-species table in
+`ProcThreeTreeRecipe.cpp` (and the 100 mineral recipes in
+`ProcThreeTreeMineralRecipe.cpp`) with the decoded full-catalog table in
+`ProcThreeTreeCatalog.cpp`; the shipped species generate identically.
+
 ## 6. Risks and quirks
 
 - **Parity bar.** Geometry ≤ 1e-4 against JS is realistic; texture maps only

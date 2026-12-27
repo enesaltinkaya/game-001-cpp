@@ -7,6 +7,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -415,6 +416,64 @@ namespace engine::proctree::detail {
         }
     }  // namespace
 
+    namespace {
+        /* A generated table record read with an optional key prefix, so one
+           style record serves both its flower (prefix "") and fruit (prefix
+           "fruit.") halves, the way JS destructures `const { fruit, ...flower }`. */
+        struct RecView {
+            const PlantRecord* rec = nullptr;
+            const char* prefix = "";
+            std::string full(const char* key) const {
+                std::string s(prefix ? prefix : "");
+                s += key;
+                return s;
+            }
+            double num(const char* key, double fallback = 0.0) const {
+                if (!rec) return fallback;
+                return rec->num(full(key).c_str(), fallback);
+            }
+            Opt opt(const char* key) const {
+                if (!rec) return std::nullopt;
+                return rec->opt(full(key).c_str());
+            }
+            const char* str(const char* key) const {
+                if (!rec) return nullptr;
+                return rec->str(full(key).c_str());
+            }
+            bool has(const char* key) const {
+                if (!rec) return false;
+                return rec->has(full(key).c_str());
+            }
+            bool flag(const char* key) const {
+                if (!rec || !rec->has(full(key).c_str())) return false;
+                const std::string k = full(key);
+                const Opt v = rec->opt(k.c_str());
+                if (v) return *v != 0.0;
+                const char* s = rec->str(k.c_str());
+                return s != nullptr && *s != '\0';
+            }
+        };
+
+        /* plants/shrub-blooms.js shrubOrgans(): what a shrub shows, if its
+           species has a bloom style. */
+        struct ShrubOrgans {
+            bool valid = false;
+            bool none = false;
+            bool fruit = false;
+            bool flower = false;
+            bool both = false;
+            const PlantRecord* style = nullptr;
+        };
+
+        inline void acrossAxis(const math::Vec3& axis, math::Vec3& u, math::Vec3& v) {
+            const math::Vec3 up(0.0, 1.0, 0.0);
+            u.crossVectors(up, axis);
+            if (u.lengthSq() < 1e-4) u.set(1.0, 0.0, 0.0);
+            u.normalize();
+            v.crossVectors(axis, u);
+        }
+    }  // namespace
+
     struct TreeGrow {
         TreeGrow(const Recipe& recipe, const Profile& prof, uint32_t s)
             : stored(recipe), p(stored), profile(prof), seed(s) {}
@@ -423,6 +482,10 @@ namespace engine::proctree::detail {
         const Recipe& p;
         const Profile& profile;
         uint32_t seed;
+        const PlantRecord* shrubStyleRec = nullptr;
+        const PlantRecord* shrubHabitRec = nullptr;
+        const PlantRecord* shrubProfileRec = nullptr;
+        const PlantRecord* shrubLeafRec = nullptr;
         NoiseSource surfaceNoise{0u};
         BarkField barkRelief{};
         double h = 0.0;
@@ -591,6 +654,11 @@ namespace engine::proctree::detail {
         bool site = false;
         bool ends = false;
         bool fruiting = false;
+        FruitSpec fruitSpec;
+        bool hasFruitSpec = false;
+        std::vector<FruitTip> fruitTips;
+        std::vector<FruitLimb> fruitLimbs;
+        FruitClusters fruitClusters;
         bool cropTips = false;
         bool petals = false;
         bool cymes = false;
@@ -799,6 +867,7 @@ namespace engine::proctree::detail {
 
         void buildScaffold();
         void shrubStem(int i, double a);
+        void cane(int i, double a);
         void featherFrond(const math::Vec3& origin, double azimuth, double u);
         void fanBlade(const math::Vec3& base,
                       math::Vec3 dir,
@@ -807,41 +876,11 @@ namespace engine::proctree::detail {
                       double shade,
                       bool dry = false);
         void montereyBranch(double angle, double u);
+        void scales(const Path& line, double tint);
+        void araucaria(int i, double offset);
         void peelBark();
 
-        struct ShrubStyle {
-            const char* species = nullptr;
-            const char* form = nullptr;
-            double cm = 0.0, count = 0.0;
-            const char* head = nullptr;
-            double cards = 0.0;
-            double rise = 0.0;
-            bool hasRise = false;
-            double lift = 0.0;
-            bool hasLift = false;
-            double apart = 0.0;
-            double lean = 0.0;
-            bool hasLean = false;
-            double w = 0.0;
-            bool hasW = false;
-            double cup = 0.0;
-            bool hasCup = false;
-            double along = 0.0;
-            bool hasAlong = false;
-            double planes = 2.0;
-            double tone = 1.5;
-            double round = 0.45;
-            double depth = 0.0;
-            bool hasDepth = false;
-            double seat = 1.0;
-            bool hasSeat = false;
-            double clear = 0.0;
-            bool hasClear = false;
-            bool hang = false;
-            bool hug = false;
-            bool hasSecond = false;
-        };
-        const ShrubStyle* shrubStyle(const char* species) const;
+        ShrubOrgans shrubOrgans() const;
         void bloomCard(const math::Vec3& base,
                        const math::Vec3& dir,
                        const math::Vec3& side,
@@ -852,16 +891,23 @@ namespace engine::proctree::detail {
                        const math::Vec3& normal,
                        double cup,
                        double round);
-        void arrangeShrub(const ShrubStyle& s,
+        void arrangeShrub(const RecView& s,
                           math::Vec3 node,
                           math::Vec3 out,
                           double unit,
                           int tile,
-                          double clear);
+                          double clear,
+                          bool both);
         void shrubBloom(const Path& shoot,
                         int m,
-                        const ShrubStyle& style,
+                        const ShrubOrgans& organs,
                         std::vector<math::Vec3>& placed);
+        void floweringSpray(const char* kind,
+                            const math::Vec3& tip,
+                            double a,
+                            double scale,
+                            double light,
+                            double spike);
         void inflorescences(const Path& line,
                             double count,
                             double from,
@@ -884,7 +930,7 @@ namespace engine::proctree::detail {
                    double tint,
                    double w,
                    bool blossom = false,
-                   int flowerTile = 0);
+                   int flowerTile = -1);
         void bladeGrid(const math::Vec3& base,
                        const math::Vec3& dir,
                        const math::Vec3& side,
@@ -917,13 +963,13 @@ namespace engine::proctree::detail {
         bool crownSpire = false;
         bool crownPointed = false;
         bool crownFlat = false;
-        bool crownRosette = false;
-        bool crownTuft = false;
+        double crownRosette = 0.0;
+        double crownTuft = 0.0;
         bool crownBole = false;
-        double crownBoleWidths[3] = {1.0, 1.0, 1.0};
-        bool crownLowerDrop = false;
-        bool crownPlates = false;
-        bool crownParasol = false;
+        double crownBoleWidths[5] = {1.0, 1.0, 1.0, 1.0, 1.0};
+        double crownLowerDrop = 0.0;
+        double crownPlates = 0.0;
+        double crownParasol = 0.0;
         bool crownCurtain = false;
         double crownCurtainValue = 0.0;
         double crownFlatValue = 0.0;
@@ -934,7 +980,11 @@ namespace engine::proctree::detail {
         int crownStems = 0;
         bool crownRopes = false;
         const char* crownDraw = nullptr;
+        bool crownHasBladeRows = false;
         double crownBladeRows[2] = {0.0, 0.0};
+        double crownButtress = 0.0;
+        bool crownHasButtress = false;
+        double crownSag = 0.0;
 
         void setup();
         Path limb(const math::Vec3& origin,
@@ -1448,6 +1498,105 @@ namespace engine::proctree::detail {
             const char* head = spec.head ? spec.head : "one";
             const int n = spec.hasN ? static_cast<int>(spec.n[1]) : 1;
             const double r = spec.f != 0.0 ? spec.f : 0.4;
+            auto lamina = [&](const math::Vec3& at, const math::Vec3& axis,
+                              const math::Vec3& rayVec, double reach,
+                              double styleWide, double cupVal, double foldVal) {
+                static const std::pair<double, double> rows[5] = {
+                    {0.2, 0.44}, {0.45, 0.88}, {0.7, 1.0}, {0.9, 0.78}, {1.0, 0.36}};
+                math::Vec3 side;
+                side.crossVectors(axis, rayVec);
+                math::Vec3 pos = at.clone();
+                const int cols = 2;
+                double from = 0.0;
+                vertex(pos);
+                for (const auto& row : rows) {
+                    const double t = row.first, width = row.second;
+                    const double angle = cupVal + 0.0 * (t + from) * 0.5;
+                    pos.addScaledVector(rayVec, std::cos(angle) * (t - from) * reach);
+                    pos.addScaledVector(axis, std::sin(angle) * (t - from) * reach);
+                    const double half = width * styleWide * reach;
+                    for (int i = 0; i <= cols; i++) {
+                        const double x = (2.0 * i) / cols - 1.0;
+                        math::Vec3 edge = pos.clone();
+                        edge.addScaledVector(side, x * half);
+                        const double lift = std::fabs(x) * foldVal * half;
+                        edge.addScaledVector(axis, lift * std::cos(angle));
+                        edge.addScaledVector(rayVec, -lift * std::sin(angle));
+                        vertex(edge);
+                    }
+                    from = t;
+                }
+            };
+            auto openFlower = [&](const math::Vec3& at, const math::Vec3& axis,
+                                  double reach, double spin) {
+                const int petals = static_cast<int>(spec.petals);
+                auto ray = across(axis);
+                const int whorls = spec.hasWhorls ? static_cast<int>(spec.whorls) : 1;
+                for (int k = 0; k < whorls; k++) {
+                    const double s = 1.0 - 0.17 * k;
+                    for (int i = 0; i < petals; i++) {
+                        const double a = spin +
+                            ((static_cast<double>(i) + 0.5 * static_cast<double>(k)) *
+                             2.0 * math::kPi) /
+                                static_cast<double>(petals);
+                        const math::Vec3 dirVec = ray(a);
+                        lamina(at, axis, dirVec,
+                               reach * s * (1.0 + 0.05 * std::sin(i * 7.0 + spin)),
+                               spec.wide,
+                               spec.cup + 0.42 * k + 0.07 * std::sin(i * 5.0 + spin),
+                               spec.fold);
+                    }
+                }
+                if (spec.boss != nullptr) {
+                    math::Vec3 bAt = at.clone();
+                    bAt.addScaledVector(axis, reach * spec.bossAt);
+                    const double bSize = spec.bossSize;
+                    const double bHalf =
+                        spec.hasBossHeight ? spec.bossHeight : bSize;
+                    lathe(bAt, axis, {{-1.0, 0.0}, {-0.6, 0.8}, {0.35, 0.94}, {1.0, 0.0}},
+                          7, reach * bSize, reach * bHalf, 0.0, 0.0, 0.0);
+                }
+                if (spec.hasStamens) {
+                    const int count = static_cast<int>(spec.stamens[1]);
+                    auto ray2 = across(axis);
+                    for (int i = 0; i < count; i++) {
+                        const double t =
+                            std::sqrt((static_cast<double>(i) + 0.5) /
+                                      static_cast<double>(count));
+                        const double a = static_cast<double>(i) * turn;
+                        math::Vec3 to = at.clone();
+                        to.addScaledVector(axis,
+                                           reach * spec.stamen * (1.0 - 0.32 * t * t));
+                        to.addScaledVector(ray2(a), reach * spec.stamenSpread * t);
+                        filament(at, to, reach * spec.stamenWidth * 0.6, i);
+                    }
+                }
+            };
+            if (strIs(head, "flat")) {
+                const double hubZ = spec.stem != 0.0 ? spec.stem : 0.3;
+                const math::Vec3 hub{0.0, 0.0, hubZ};
+                const double reach = spec.r != 0.0 ? spec.r : 0.3;
+                stem(math::Vec3{0.0, 0.0, 0.0}, hub,
+                     spec.stemWidth != 0.0 ? spec.stemWidth : 0.014, 3);
+                const double rise = spec.hasRise ? spec.rise : 0.3;
+                for (int i = 0; i < n; i++) {
+                    const double t = (i + 0.5) / static_cast<double>(n);
+                    const double a = static_cast<double>(i) * turn;
+                    const double q = std::sqrt(t);
+                    const math::Vec3 at{reach * q * std::cos(a),
+                                        reach * q * std::sin(a),
+                                        hubZ + rise * (1.0 - 0.42 * q * q) +
+                                            0.02 * std::sin(i * 11.0)};
+                    math::Vec3 axis{0.5 * q * std::cos(a), 0.5 * q * std::sin(a), 1.0};
+                    axis.normalize();
+                    stem(hub, at, 0.007, 3);
+                    openFlower(at, axis, r * (0.94 + 0.1 * std::cos(i * 5.0)),
+                               static_cast<double>(i) * 1.9);
+                }
+                const double unit = 1.0 / math::jsMax(high, 2.0 * wide);
+                return FlowerSpanResult{unit, high * unit,
+                                        math::jsMin(0.5, math::jsMax(0.09, wide * unit))};
+            }
             if (strIs(head, "ball")) {
                 math::Vec3 hub(0.0, 0.0, spec.stem != 0.0 ? spec.stem : 0.3);
                 const double reach = spec.r != 0.0 ? spec.r : 0.3;
@@ -1545,7 +1694,8 @@ namespace engine::proctree::detail {
         if (crownSpire || crownRosette || crownTuft || crownBole || crownTiers != 0 ||
             crownLowerDrop)
             return 0.0;
-        if (crownHasForkStart || crownArch > 0.195 || p.shape == Shape::Needle ||
+        if ((crownHasForkStart && crownForkStart != 0.0) || crownArch > 0.195 ||
+            p.shape == Shape::Needle ||
             p.shape == Shape::Pine || p.shape == Shape::Scale)
             return 0.0;
         return 0.7;
@@ -1715,30 +1865,104 @@ namespace engine::proctree::detail {
         }
     }
 
+    ShrubOrgans TreeGrow::shrubOrgans() const {
+        ShrubOrgans o;
+        const PlantRecord* style = shrubStyleRec;
+        if (style == nullptr || p.shape != Shape::Bloom || p.organ != Organ::Native) return o;
+        o.valid = true;
+        o.style = style;
+        const RecView flowerRec{style, ""};
+        const RecView fruitRec{style, "fruit."};
+        const bool hasFruit = fruitRec.has("form");
+        // p.farmFruit is undefined for catalog recipes (no phenology calendar).
+        const bool profileBerries = RecView{shrubProfileRec, ""}.num("berries", 0.0) != 0.0;
+        const bool ripe = hasFruit && (fruitRec.flag("show") || profileBerries);
+        const bool open = flowerRec.has("form") && (!ripe || fruitRec.flag("both"));
+        if (!ripe && !open) {
+            o.none = true;
+            return o;
+        }
+        o.fruit = ripe;
+        o.flower = open;
+        o.both = ripe && open;
+        return o;
+    }
+
     void TreeGrow::shrubStem(int i, double a) {
         const Recipe& p = this->p;
         const Profile& profile = this->profile;
         const double h = this->h;
+        const math::Vec3 up(0.0, 1.0, 0.0);
         const char* kind = profile.shrubs.bloom;
-        const ShrubStyle* style =
-            (profile.shrubs.present && p.shape == Shape::Bloom &&
-             p.organ == Organ::Native && p.density > 0.0)
-                ? shrubStyle(p.species)
-                : nullptr;
+        const ShrubOrgans organs = shrubOrgans();
+        const RecView prof{shrubProfileRec, ""};
+        const RecView build{shrubHabitRec, ""};
+        const RecView orgStyle{organs.style, ""};
+
+        const double profileLeafSize = profile.shrubs.leafSize;
+        const bool fruitProfile = prof.num("berries", 0.0) != 0.0;
+        const double fruitNodes = prof.num("nodes", 0.0);
+        const double fruitBerries = prof.num("berries", 0.0);
+        const double fruitScaleVal = prof.num("fruitScale", 1.0);
+        const Opt flowerScaleOpt = prof.opt("flowerScale");
+        const double flowerScaleVal = flowerScaleOpt ? *flowerScaleOpt : 1.0;
+        const double flowerFrequency = prof.num("flowerFrequency", 1.0);
+        const double flowerDropVal = prof.num("flowerDrop", 0.0);
+        const Opt tubeLengthOpt = prof.opt("tubeLength");
+        const double tubeLengthVal = tubeLengthOpt ? *tubeLengthOpt : 1.08;
+        const bool hasTubeLength = tubeLengthOpt && *tubeLengthOpt != 0.0;
+        const Opt funnelOpt = prof.opt("funnel");
+        const bool hasFunnel = funnelOpt && *funnelOpt != 0.0;
+        const double funnelVal = funnelOpt ? *funnelOpt : 0.0;
+        const Opt bellScaleOpt = prof.opt("bellScale");
+        const double bellScaleVal = bellScaleOpt ? *bellScaleOpt : 1.0;
+        const bool hasBellScale = bellScaleOpt && *bellScaleOpt != 0.0;
+        const bool bellSpike = prof.flag("bellSpike");
+        const bool caudex = prof.flag("caudex");
+        const char* architecture = prof.str("architecture");
+        const double trailingVal = build.num("trailing", 1.0);
+        const double twigsVal = build.num("twigs", 1.0);
+        const double jointsVal = build.num("joints", 0.0);
+        const double lightBuild = build.num("light", 1.0);
+        const double stoutVal = build.num("stout", 1.0);
+
+        const bool bare = strIs(kind, "forsythia") && organs.valid && !organs.none;
+        const bool leafless = organs.valid && organs.flower && orgStyle.flag("leafless");
         std::vector<math::Vec3> placed;
+
         const double u = (i + 0.45) / p.branches;
+        const bool variantDefault = strIs(p.variant, "natural") || strIs(p.variant, "sparse") ||
+                                    strIs(p.variant, "compact") || strIs(p.variant, "spreading");
+        const char* habit = variantDefault ? architecture : p.variant;
+        const bool stool = p.cutHeight > 0.0 && p.habit != Habit::Uprooted;
+        const bool low = strIs(habit, "prostrate");
+        const bool arch = strIs(habit, "fountain");
+        const bool upright = strIs(habit, "columnar");
+        const bool vase = strIs(habit, "vase");
         const bool hedge = strIs(p.variant, "hedge");
+        const bool ber = strIs(p.species, "Ber");
+        const bool pilu = strIs(p.species, "Pilu");
+        const bool gugal = strIs(p.species, "Gugal");
+        const bool kerda = strIs(kind, "capparis");
+        const bool aak = strIs(kind, "calotropis");
         const bool box = strIs(p.species, "Common Box") && !hedge;
         const bool mound = box || strIs(kind, "rays") || strIs(kind, "single") ||
                            strIs(kind, "flat") || strIs(kind, "panicle");
+        const bool pendant = strIs(kind, "pendant");
+        const bool sparse = strIs(p.variant, "sparse");
+        const bool overlap = false;  // p.farmFruit is undefined for catalog recipes
         const double spread = p.spread * (strIs(p.variant, "compact")
                                                ? 0.7
                                                : strIs(p.variant, "spreading") ? 1.26
                                                                                 : 1.0);
         const double radialDistance = std::sqrt(u) * h * spread;
-        math::Vec3 origin = radial(a).multiplyScalar(radialDistance * 0.28);
+        const double originScale =
+            low ? 0.68 : vase ? 0.09 : arch ? 0.16 : hedge ? 0.53 : 0.28;
+        math::Vec3 origin = radial(a).multiplyScalar(radialDistance * originScale);
         origin.y = -0.008 * h;
+        if (kerda || gugal || aak) origin.multiplyScalar(0.44);
         origin.x += p.lean * h * 0.12;
+        if (hedge) origin.z *= 0.46;
         math::Vec3 step = radial(a).multiplyScalar(
             radialDistance * (0.58 + p.irregularity * r() * 0.17));
         step.y = h * (0.72 - (1.0 - p.lift) * u * 0.94 + 0.064 * r()) - origin.y;
@@ -1748,7 +1972,30 @@ namespace engine::proctree::detail {
             step.z = 0.41 * radialDistance * std::sin(a);
             step.y = h * (0.68 + 0.04 * r()) - origin.y;
         }
-        if (!hedge) {
+        if (low) {
+            step.multiplyScalar(1.94);
+            step.y = h * (0.35 - 0.29 * u + 0.046 * r()) * trailingVal;
+        } else if (arch) {
+            step.multiplyScalar(1.34);
+            step.y = h * (0.77 - 0.48 * u + 0.06 * r());
+            if (pilu) step.y -= h * 0.071;
+        } else if (vase) {
+            step.multiplyScalar(1.21);
+            step.y = h * (0.71 - 0.11 * u + 0.09 * r());
+        } else if (upright) {
+            step.multiplyScalar(0.47);
+            step.y = h * (0.78 - 0.21 * u + 0.08 * r());
+        } else if (strIs(habit, "cushion")) {
+            step.y = h * (0.63 * std::sqrt(1.0 - 0.93 * u) + 0.024 * r());
+        } else if (strIs(habit, "layered")) {
+            step.multiplyScalar(1.12);
+            step.y = h * (0.71 - 0.17 * std::floor(3.0 * u) + 0.04 * r());
+        }
+        // Retain the user's trained hedge and explicit habit overrides.
+        const bool habitMatchesArch =
+            habit == architecture || (habit != nullptr && architecture != nullptr &&
+                                      std::strcmp(habit, architecture) == 0);
+        if (habitMatchesArch && !hedge) {
             if (strIs(p.species, "Common Box")) {
                 step.y = h * (0.73 - 0.21 * u * u + 0.055 * r()) - origin.y;
             } else if (strIs(p.species, "Rosemary")) {
@@ -1759,89 +2006,576 @@ namespace engine::proctree::detail {
                 step.x *= 1.18;
                 step.z *= 1.18;
                 step.y = h * (0.74 - 0.32 * u + 0.19 * r()) - origin.y;
+            } else if (strIs(p.species, "Dwarf Birch")) {
+                step.x *= 1.19;
+                step.z *= 1.19;
+                step.y = h * (0.39 - 0.28 * u + 0.083 * r()) - origin.y;
             }
         }
-        const double twigs = strIs(p.species, "Rosemary") ? 0.2 : 1.0;
-        const double radius = p.radius * (0.3 + 0.18 * r()) * 0.74;
-        if (u > 0.24) {
-            const math::Vec3 o1 = at(trunkPath, 0.16);
-            const math::Vec3 o2 = at(trunkPath, 0.16);
-            limb(o1, origin.clone().sub(o2), radius * 1.3, 4, 5, 1, 0.03, 0.6);
+        if (ber && strIs(habit, "cushion")) {
+            step.x *= 1.58;
+            step.z *= 1.58;
         }
-        const Path cane = limb(origin, step, radius, 10, 7, 1, -0.046);
-        const unsigned long hex = std::strtoul(p.leaf + 1, nullptr, 16);
+        if (kerda || gugal) {
+            step.x *= 1.24;
+            step.z *= 1.24;
+            if (kerda) step.y *= 0.94;
+        }
+        const double radiusFactor =
+            (gugal ? 0.72 : kerda ? 0.55 : 0.3) + 0.18 * r();
+        const double radiusMul =
+            (gugal || kerda || pilu || ber || aak || caudex) ? 1.0 : 0.74 * stoutVal;
+        const double radius = p.radius * radiusFactor * radiusMul;
+        if (caudex) {
+            origin.copy(at(trunkPath, 0.98 - 0.38 * u));
+            step.y = math::jsMax(0.13 * h, step.y - origin.y);
+        } else if (u > 0.24) {
+            const math::Vec3 o1 = at(trunkPath, 0.16);
+            limb(o1, origin.clone().sub(at(trunkPath, 0.16)), radius * (stool ? 1.5 : 1.3),
+                 4, stool ? 7 : 5, 1, 0.03, stool ? 0.86 : 0.6);
+        }
+        const double archHeight =
+            arch ? (pilu ? 0.36 : 0.48) : vase ? -0.22 : low ? 0.04 : -0.046;
+        const Path cane = limb(origin, step, radius, 10, 7, 1, archHeight);
+        if (jointsVal != 0.0) {
+            const double jointRadius = radius * jointsVal;
+            for (int k = 1; k < 10; k++) {
+                const math::Vec3 joint = at(cane, static_cast<double>(k) / 10.0);
+                const math::Vec3 next = at(cane, math::jsMin(1.0, (k + 0.16) / 10.0));
+                const math::Vec3 back = joint.clone().sub(next).multiplyScalar(0.7);
+                limb(joint, back, jointRadius * (1.1 - 0.45 * k / 10.0), 2, 7, 3, 0.0, 0.7);
+                limb(joint, next.clone().sub(joint).multiplyScalar(0.7),
+                     jointRadius * (1.1 - 0.45 * k / 10.0), 2, 7, 3, 0.0, 0.7);
+            }
+        }
+        const unsigned long hex = p.leaf ? std::strtoul(p.leaf + 1, nullptr, 16) : 0ul;
         const double lr = static_cast<double>((hex >> 16) & 255ul);
         const double lg = static_cast<double>((hex >> 8) & 255ul);
         const double lb = static_cast<double>(hex & 255ul);
         const double luma = (0.3 * lr + 0.59 * lg + 0.11 * lb) / 255.0;
-        const double lively = math::jsMin(
-            1.45, math::jsMax(1.0, std::pow(0.37 / math::jsMax(luma, 0.05), 0.85)));
-        const double skirt[2] = {0.07, 0.16};
-        for (int k = 0; k < 2; k++) {
+        const double lively =
+            math::jsMin(1.45, math::jsMax(1.0, std::pow(0.37 / math::jsMax(luma, 0.05), 0.85))) *
+            lightBuild;
+        // Low side shoots clothe the foot of the canes, which otherwise stand bare.
+        const bool skirtNone = low || caudex || build.flag("leggy") || ber || pilu ||
+                               kerda || gugal || aak || strIs(kind, "catkin");
+        double skirt[4] = {0.07, 0.16, 0.0, 0.0};
+        int skirtCount = skirtNone ? 0 : 2;
+        if (!skirtNone && arch) {
+            skirt[0] = 0.04;
+            skirt[1] = 0.09;
+            skirt[2] = 0.15;
+            skirt[3] = 0.22;
+            skirtCount = 4;
+        }
+        for (int k = 0; k < skirtCount; k++) {
             const double t = skirt[k];
             const math::Vec3 base = at(cane, t);
-            math::Vec3 reach = radial(a + (k % 2 ? 1.0 : -1.0) * (0.5 + 0.5 * r()))
-                                   .multiplyScalar(h * spread * (0.27 + 0.13 * r()));
+            const double reachAngle = a + (k % 2 ? 1.0 : -1.0) * (0.5 + 0.5 * r());
+            math::Vec3 reach = radial(reachAngle).multiplyScalar(
+                h * spread * (0.27 + 0.13 * r()));
+            if (hedge) reach.z *= 0.46;
             reach.y = math::jsMax(h * (0.03 + 0.05 * r()), 0.05 * h - base.y);
-            const Path low = limb(base, reach, radius * 0.24, 5, 3, 2, 0.16);
-            spray(low, base, 0.84 * lively, 1.3, 0.2);
+            const Path skirtPath = limb(base, reach, radius * 0.24, 5, 3, 2, 0.16);
+            if (bare) {
+                shrubBloom(skirtPath, k, organs, placed);
+            } else if (!leafless) {
+                const double amount =
+                    (sparse ? 0.4 : 1.0) *
+                    (strIs(kind, "bracts") ? 0.6 : arch ? 1.6 : 1.3);
+                spray(skirtPath, base, 0.84 * lively, amount, 0.2);
+            }
         }
-        for (int k = 0; k < static_cast<int>(p.forks); k++) {
+        for (int k = 0; static_cast<double>(k) < p.forks; k++) {
             const double v = (k + 0.72 + 0.2 * r()) / p.forks;
             const math::Vec3 start = at(cane, p.start + (1.0 - p.start) * v);
             const double angle =
                 a + (k % 2 ? 1.0 : -1.0) * (1.38 - 0.83 * v + 0.43 * r());
             math::Vec3 branch = radial(angle).multiplyScalar(
                 h * spread * (0.67 - 0.5 * v + 0.15 * r()));
+            if (hedge) branch.z *= 0.46;
             branch.y = h * (0.012 + 0.23 * p.lift + 0.074 * r() - 0.115 * u + 0.08 * v);
             if (box) {
                 const double y = 0.5 + 0.39 * std::cos(math::kPi * u) + 0.105 * (v - 0.5);
                 const double ratio = (y - 0.5) / 0.5;
                 const double reach =
                     spread * 0.86 * std::sqrt(math::jsMax(0.0, 1.0 - ratio * ratio));
-                math::Vec3 end = radial(a + (k % 2 ? 1.0 : -1.0) * (0.21 + 0.32 * u))
-                                     .multiplyScalar(h * reach);
-                end.y = y * h;
-                branch.copy(end).sub(start);
+                const math::Vec3 end =
+                    radial(a + (k % 2 ? 1.0 : -1.0) * (0.21 + 0.32 * u))
+                        .multiplyScalar(h * reach);
+                branch.copy(end);
+                branch.y = y * h;
+                branch.sub(start);
             }
-            const Path fork = limb(start, branch, radius * (0.56 - 0.35 * v), 6, 5, 2, 0.11);
-            for (int m = 0; m < 5; m++) {
-                const math::Vec3 base = at(fork, 0.18 + 0.18 * m);
+            if (low) {
+                branch.multiplyScalar(1.3);
+                branch.y = h * (0.043 + 0.062 * v) * trailingVal;
+            } else if (arch) {
+                branch.y += h * (0.16 - 0.35 * v) * u;
+            } else if (upright) {
+                branch.multiplyScalar(0.57);
+                branch.y += 0.126 * h;
+            } else if (vase) {
+                branch.y += h * 0.055;
+            } else if (strIs(habit, "layered")) {
+                branch.y *= 0.47;
+            }
+            if (gugal) branch.y *= 0.73;
+            if (ber && strIs(habit, "cushion")) {
+                branch.y = h * (0.36 - 0.38 * u + 0.058 * r());
+                branch.x *= 1.23;
+                branch.z *= 1.23;
+                // A lone fork must not carry one tuft far outside the mound.
+                const double reach =
+                    std::hypot(start.x + branch.x, start.z + branch.z) / (0.96 * h);
+                if (reach > 1.0) {
+                    branch.x = (start.x + branch.x) / reach - start.x;
+                    branch.z = (start.z + branch.z) / reach - start.z;
+                }
+            }
+            if (pilu && arch) {
+                branch.y -= h * (0.02 + 0.24 * u);
+                branch.multiplyScalar(1.28);
+            }
+            if (kerda) branch.y += h * (0.023 + 0.067 * r());
+            if (pilu || ber) branch.y = math::jsMax(branch.y, 0.085 * h - start.y);
+            const double forkArch =
+                arch ? (pilu ? 0.22 : 0.36) : pendant ? 0.29 : low ? 0.015 : 0.11;
+            const Path fork = limb(start, branch,
+                                   radius * (0.56 - 0.35 * v) * (kerda ? 0.65 : 1.0),
+                                   6, 5, 2, forkArch);
+            if (ber || gugal || kerda) {
+                // Woody spurs belong to the branch, even with all foliage removed.
+                for (double t : {0.36, 0.72}) {
+                    math::Vec3 spur =
+                        radial(angle + (t < 0.5 ? 1.4 : -1.4))
+                            .multiplyScalar(h * (gugal ? 0.036 : 0.014));
+                    spur.y = h * 0.009 * r();
+                    limb(at(fork, t), spur, h * 0.0011, 2, 3, 3, ber ? -0.14 : 0.0);
+                }
+            }
+            if (aak) {
+                // Opposite, broad leaves sit in pairs below the terminal flower cluster.
+                const double light = 0.76 + 0.27 * v;
+                spray(fork, start, light, sparse ? 0.21 : 0.42);
+                if (organs.valid) shrubBloom(fork, 2, organs, placed);
+                if (organs.valid || p.shape != Shape::Bloom ||
+                    leafRand() > p.density * 0.48)
+                    continue;
+                for (int n = 0; n < 8; n++) {
+                    const double bearing = n * 2.4 + angle;
+                    const math::Vec3 dir = radial(bearing)
+                                               .addScaledVector(up, 0.39 + n * 0.26)
+                                               .normalize();
+                    blade(at(fork, 1.0 - n * 0.012), dir,
+                          radial(bearing + math::kPi / 2.0), h * p.leafSize * 0.064,
+                          start, light * 1.45, 0.51, true);
+                }
+                continue;
+            }
+            const int shoots = kerda ? 9 : gugal ? 3 : 5;
+            for (int m = 0; m < shoots; m++) {
+                const math::Vec3 base =
+                    at(fork, shoots == 5 ? 0.18 + 0.18 * m
+                                         : (0.9 * (m + 1)) / shoots);
                 math::Vec3 twig = radial(angle + m * 2.4).multiplyScalar(
                     h * (0.092 + 0.048 * r()));
                 twig.y = h * (0.066 + 0.082 * p.lift + 0.076 * r() - 0.063 * u);
+                if (pendant) twig.y *= 1.0 - (1.75 * m) / 4.0;
+                if (fruitProfile && m >= 3) twig.multiplyScalar(1.33);
+                if (strIs(kind, "bracts") && m == 4) twig.multiplyScalar(1.62);
+                if (hasBellScale && m >= 3) twig.multiplyScalar(1.28);
                 if (box) twig.multiplyScalar(0.58);
-                const Path shoot = limb(base, twig, math::jsMax(0.0004, radius * 0.14) * twigs,
-                                        3, 3, 3, 0.04, 0.0);
+                if (low) twig.y += 0.052 * h * (build.flag("trailing") ? -0.7 : 1.0);
+                if (arch) twig.y -= 0.055 * h * v;
+                if (hedge) twig.z *= 0.55;
+                if (ber && strIs(habit, "cushion")) twig.y *= 0.68;
+                if (pilu) {
+                    twig.multiplyScalar(0.68);
+                    twig.y = math::jsMax(0.059 * h - base.y,
+                                         -h * (0.19 + 0.29 * u + 0.11 * r()));
+                }
+                if (kerda) {
+                    twig.multiplyScalar(1.28);
+                    twig.y = h * (0.097 + 0.11 * r() - 0.094 * u);
+                }
+                // A card brings its own stem. Shoots keep theirs when it shows, below a
+                // tuft at the tip or without any leaves.
+                const bool leafy =
+                    !tipSpray &&
+                    (strIs(kind, "forsythia") ? (m == 0) : (!leafless || m > 2));
+                const int shootSegments = (pilu || kerda) ? 6 : 3;
+                const bool shootSpecial = kerda || gugal || pilu;
+                const bool shootTerminal = !shootSpecial && cards && leafy;
+                const int shootLevel = shootSpecial ? 2 : 3;
+                const double shootArch = pilu ? 0.21 : 0.04;
+                const double shootEndRatio = kerda ? 0.42 : 0.0;
+                const Path shoot =
+                    limb(base, twig,
+                         math::jsMax(0.0004, radius * (gugal ? 0.19 : 0.14)) * twigsVal,
+                         shootSegments, 3, shootLevel, shootArch, shootEndRatio, false,
+                         nullptr, nullptr, nullptr, shootTerminal);
                 const double light = (0.84 + 0.33 * v + 0.15 * r()) * lively;
-                const double sprayAmount =
-                    (strIs(p.variant, "sparse") ? 0.43 : 1.0) *
-                    (strIs(kind, "globe") ? 0.6
-                     : strIs(kind, "bracts") ? (m == 4 ? 0.19 : 0.64)
-                                               : 1.26);
-                spray(shoot, base, light, sprayAmount);
-                if (m == 0) spray(fork, start, light, 0.97);
-                if (style != nullptr) {
-                    shrubBloom(shoot, m, *style, placed);
+                if (strIs(kind, "catkin")) {
+                    if (p.density == 0.0) continue;
+                    if (organs.valid) {
+                        shrubBloom(shoot, m, organs, placed);
+                        continue;
+                    }
+                    // Bare spring shoots: alternate silver buds seated directly on wood.
+                    for (int n = 0; n < 5; n++) {
+                        const math::Vec3 joint = at(shoot, 0.23 + n * 0.18);
+                        const double bearing = angle + n * 2.4;
+                        const math::Vec3 dir =
+                            radial(bearing).addScaledVector(up, 1.8).normalize();
+                        blade(joint, dir, radial(bearing + math::kPi / 2.0),
+                              h * 0.014, base, 1.22, 0.36, true, 1);
+                    }
                     continue;
                 }
-                const math::Vec3 tip = shoot.pts.back();
-                const double unit = h * p.leafSize * 0.1;
-                if (!kind || p.shape != Shape::Bloom || p.density == 0.0) continue;
-                const double odds = strIs(kind, "sphere") ? 0.18
-                                    : strIs(kind, "protea") ? 0.1
-                                    : strIs(kind, "candle") ? 0.085
-                                    : strIs(kind, "single") ? 0.87
-                                    : strIs(kind, "spire") ? 0.88
-                                    : strIs(kind, "pendant") ? 0.78
-                                    : 0.26;
-                if (leafRand() > odds * (0.34 + v) * p.density) continue;
-                const double scale = unit * (strIs(kind, "single") ? 1.56
-                                             : strIs(kind, "spire") ? 1.84
-                                             : strIs(kind, "panicle") ? 1.32
-                                                                      : 1.0);
-                const bool spike = strIs(kind, "spire") || strIs(kind, "panicle") ||
-                                   strIs(kind, "candle");
+                if (kerda) {
+                    // Mature caper shoots photosynthesise without a leaf canopy.
+                    for (int n = 0; n < 3; n++) {
+                        const double bearing = angle + n * 2.4 + m;
+                        const math::Vec3 joint = at(shoot, 0.26 + n * 0.28);
+                        math::Vec3 ray =
+                            radial(bearing).multiplyScalar(h * (0.064 + r() * 0.026));
+                        ray.y = h * (0.037 + 0.065 * r());
+                        const Path tipLine =
+                            limb(joint, ray, h * 0.00123, 3, 3, 3, 0.045, 0.35);
+                        if (p.density == 0.0 ||
+                            leafRand() > p.density * (sparse ? 0.035 : 0.137))
+                            continue;
+                        const math::Vec3 dir = radial(bearing)
+                                                   .addScaledVector(up, 0.58 + j())
+                                                   .normalize();
+                        const math::Vec3 side = radial(bearing + math::kPi / 2.0);
+                        for (int plane = 0; plane < 2; plane++) {
+                            const math::Vec3 pside =
+                                side.clone().applyAxisAngle(dir, (plane * math::kPi) / 2.0);
+                            blade(at(tipLine, 0.76), dir, pside,
+                                  h * p.leafSize * 0.111, joint, light * 1.49, 0.49,
+                                  true, plane);
+                        }
+                    }
+                    continue;
+                }
+                if (gugal) {
+                    if (leafRand() < (sparse ? 0.26 : 0.64))
+                        spray(shoot, base, light, 0.28);
+                    continue;
+                }
+                if (strIs(kind, "forsythia") && organs.valid) {
+                    if (m == 0) {
+                        if (bare) shrubBloom(fork, m, organs, placed);
+                        else spray(shoot, base, light, 0.5);
+                    }
+                    shrubBloom(shoot, m, organs, placed);
+                    continue;
+                }
+                if (strIs(kind, "forsythia") && p.shape == Shape::Bloom) {
+                    if (m == 0) spray(shoot, base, light, 0.24);
+                    for (int node = 1; node <= 5; node++) {
+                        if (leafRand() > p.density * (sparse ? 0.32 : 0.82)) continue;
+                        const math::Vec3 joint = at(shoot, node / 5.0);
+                        const double bearing = angle + node * 2.4;
+                        const math::Vec3 axis = radial(bearing)
+                                                    .addScaledVector(up, 0.34 * j())
+                                                    .normalize();
+                        const math::Vec3 side = radial(bearing + math::kPi / 2.0);
+                        const double size = h * p.leafSize * 0.095;
+                        for (int n = 0; n < 4; n++) {
+                            math::Vec3 ray =
+                                side.clone().applyAxisAngle(axis, (n * math::kPi) / 2.0);
+                            ray.addScaledVector(axis, 0.62).normalize();
+                            const math::Vec3 across =
+                                axis.clone().cross(ray).normalize();
+                            blade(joint, ray, across, size, joint, light, 0.31, true,
+                                  n % 2);
+                        }
+                    }
+                    continue;
+                }
+                if (!leafless || m > 2)
+                    spray(shoot, base, light,
+                          (sparse ? 0.43 : 1.0) *
+                              (strIs(kind, "globe")
+                                   ? 0.6
+                                   : strIs(kind, "bracts") ? (m == 4 ? 0.19 : 0.64)
+                                                           : 1.26));
+                if (m == 0 && leafless)
+                    shrubBloom(fork, m, organs, placed);
+                else if (m == 0)
+                    spray(fork, start, light, 0.97);
+                if (organs.valid) {
+                    shrubBloom(shoot, m, organs, placed);
+                    continue;
+                }
+                const math::Vec3 tip = shoot.back();
+                const double unit = h * p.leafSize * 0.1 * flowerScaleVal;
+                if (strIs(kind, "rings") || strIs(kind, "cylinder")) {
+                    // Always grow the flower stalk on the same shoots. Foliage edits
+                    // must not advance the wood RNG or move subsequent branches.
+                    if (m < 3 || (i + 2 * k + m) % 4 == 0) continue;
+                    const bool ring = strIs(kind, "rings");
+                    const math::Vec3 axis =
+                        radial(angle)
+                            .multiplyScalar(ring ? 0.22 : 0.79)
+                            .addScaledVector(up, 1.0)
+                            .normalize();
+                    const math::Vec3 side = radial(angle + math::kPi / 2.0);
+                    const double length =
+                        h * profileLeafSize * 0.1 * (ring ? 5.3 : 3.8);
+                    const Path spikeLine =
+                        limb(tip, axis.clone().multiplyScalar(length), radius * 0.094, 4,
+                             3, 3, 0.0);
+                    if (p.shape != Shape::Bloom || p.density == 0.0 ||
+                        leafRand() > 0.83 * p.density * (sparse ? 0.46 : 1.0))
+                        continue;
+                    const int count = ring ? 36 : 64;
+                    for (int kk = 0; kk < count; kk++) {
+                        const double tt = ring ? 0.2 + 0.34 * std::floor(kk / 12.0)
+                                               : 0.09 + (0.9 * kk) / 64.0;
+                        const math::Vec3 joint = at(spikeLine, tt);
+                        math::Vec3 ray =
+                            side.clone().applyAxisAngle(axis, 2.4 * kk);
+                        ray.addScaledVector(axis, ring ? 0.43 : 0.13).normalize();
+                        const math::Vec3 acrossR =
+                            ray.clone().cross(axis).normalize();
+                        const double w = ring ? 0.16 : 0.096;
+                        const double size =
+                            unit * (ring ? 1.36 : 0.89) * (1.0 + 0.14 * j());
+                        blade(joint, ray, acrossR, size, tip, 1.38 * light, w, true,
+                              0);
+                    }
+                    continue;
+                }
+                if (kind == nullptr || *kind == '\0' || p.shape != Shape::Bloom ||
+                    p.density == 0.0)
+                    continue;
+                if (strIs(kind, "berries") && !fruitProfile) {
+                    // Sea buckthorn's petalless flowers sit tight against the shoot.
+                    if (m >= 3)
+                        blade(tip, up, radial(angle), unit * 0.18, tip, light, 0.32,
+                              true, 0);
+                    continue;
+                }
+                if (strIs(kind, "lacecap")) {
+                    if (m < 3 ||
+                        leafRand() > 0.41 * p.density * (sparse ? 0.5 : 1.0))
+                        continue;
+                    // Guelder rose has a flat head with much larger marginal florets.
+                    for (int n = 0; n < 24; n++) {
+                        const bool rim = n >= 16;
+                        const double aa = angle + (rim ? (n * math::kPi) / 4.0 : n * 2.4);
+                        const double spreadR = rim ? 1.29 : 0.98 * std::sqrt(n / 16.0);
+                        math::Vec3 point = tip.clone().addScaledVector(
+                            radial(aa), unit * spreadR);
+                        point.y += (rim ? 0.48 : 0.82 - n * 0.016) * unit;
+                        const math::Vec3 reach = point.clone().sub(tip);
+                        const math::Vec3 side = radial(aa + math::kPi / 2.0);
+                        const double length = reach.length();
+                        math::Vec3 dir = reach.clone().normalize();
+                        blade(tip, dir, side, length * 1.04, tip, light, 0.037, true,
+                              1);
+                        blade(point, up, side, unit * (rim ? 1.45 : 0.71), tip,
+                              light * 1.31, 0.52, true, 0);
+                    }
+                    continue;
+                }
+                if (strIs(kind, "pincushion")) {
+                    if (m < 4 ||
+                        leafRand() > 0.64 * p.density * (sparse ? 0.46 : 1.0))
+                        continue;
+                    // Long curved styles carry a small contrasting tip. Two segments
+                    // give each one a bend, with the outer row curving most strongly.
+                    for (int n = 0; n < 37; n++) {
+                        const double tt = std::sqrt((n + 0.5) / 37.0);
+                        const double bearing = n * 2.4 + angle;
+                        const math::Vec3 side = radial(bearing + math::kPi / 2.0);
+                        math::Vec3 ray = radial(bearing);
+                        const math::Vec3 first =
+                            ray.clone().multiplyScalar(1.63 * tt).addScaledVector(up, 1.0)
+                                .normalize();
+                        const math::Vec3 joint =
+                            tip.clone().addScaledVector(first, unit * 0.89);
+                        blade(tip, first, side, unit * 0.934, tip, light, 0.134, true,
+                              0);
+                        const math::Vec3 second =
+                            ray.multiplyScalar(0.39 * tt).addScaledVector(up, 1.0)
+                                .normalize();
+                        const double length = unit * (0.964 + 0.18 * j());
+                        blade(joint, second, side, length, tip, light * 1.23, 0.094,
+                              true, 0);
+                        const math::Vec3 end =
+                            joint.clone().addScaledVector(second, length * 0.89);
+                        blade(end, second, side, unit * 0.284, tip, light * 1.47,
+                              0.424, true, 1);
+                    }
+                    continue;
+                }
+                if (strIs(kind, "bracts")) {
+                    // Poinsettia colour comes from large leaves around a terminal bud.
+                    if (m < 4 || leafRand() > 0.89 * p.density) continue;
+                    for (int n = 0; n < 10; n++) {
+                        const double bearing = angle + 2.4 * n;
+                        math::Vec3 dir = radial(bearing);
+                        dir.y = 0.04 + 0.083 * n;
+                        dir.normalize();
+                        blade(tip, dir, radial(bearing + math::kPi / 2.0),
+                              unit * (2.24 - 0.138 * n), tip, light, 0.314, true,
+                              n % 2);
+                    }
+                    continue;
+                }
+                // Divide the two organ tiles between berries and late flowers on separate shoots.
+                if (fruitProfile && !(overlap && (i + k + m) % 3 == 0)) {
+                    // Axillary whorls for beautyberries, or a single terminal corymb.
+                    if (m < 3 ||
+                        leafRand() > 0.81 * p.density * (sparse ? 0.45 : 1.0))
+                        continue;
+                    const bool raceme = strIs(p.species, "Chokecherry");
+                    for (int n = 0; static_cast<double>(n) < fruitNodes; n++) {
+                        const math::Vec3 joint = at(shoot, 1.0 - n * 0.205);
+                        Path racemePath;
+                        math::Vec3 racemeEnd;
+                        if (raceme) {
+                            // Fruits alternate along a hanging rachis rather than a terminal ball.
+                            racemeEnd = joint.clone()
+                                            .addScaledVector(radial(angle + n), 0.027)
+                                            .addScaledVector(up, -0.125);
+                            math::Vec3 axis = racemeEnd.clone().sub(joint);
+                            blade(joint, axis.normalize(),
+                                  radial(angle + n + math::kPi / 2.0), 0.128, tip,
+                                  light, 0.016, true, 0);
+                            racemePath.pts = {joint, racemeEnd};
+                        }
+                        for (int kk = 0; static_cast<double>(kk) < fruitBerries; kk++) {
+                            const double bearing = angle + 2.4 * kk + n;
+                            math::Vec3 dir = radial(bearing);
+                            dir.y = fruitNodes == 1.0 ? 0.78 - 0.087 * kk
+                                                      : -0.36 + 0.22 * (kk % 3);
+                            dir.normalize();
+                            const double size =
+                                unit * fruitScaleVal *
+                                (fruitBerries < 4.0 ? 1.04 : 0.676) *
+                                (1.0 + 0.12 * j());
+                            const math::Vec3 side = radial(bearing + math::kPi / 2.0);
+                            for (int plane = 0; plane < 2; plane++) {
+                                const math::Vec3 p =
+                                    raceme ? at(racemePath, (kk + 1) / fruitBerries)
+                                           : joint;
+                                const math::Vec3 pside =
+                                    side.clone().applyAxisAngle(dir,
+                                                                (plane * math::kPi) / 2.0);
+                                blade(p, dir, pside, size, tip, light * 1.29, 0.415,
+                                      true, overlap ? 0 : kk % 2);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (strIs(kind, "bells") || strIs(kind, "trumpets")) {
+                    if (m >= 3 &&
+                        leafRand() < 0.48 * p.density * (sparse ? 0.48 : 1.0))
+                        floweringSpray(kind, tip, angle, unit * bellScaleVal, light,
+                                       bellSpike ? 1.0 : 0.0);
+                    continue;
+                }
+                if (strIs(kind, "lantern")) {
+                    if (m < 3 ||
+                        leafRand() > 0.32 * p.density * (sparse ? 0.48 : 1.0))
+                        continue;
+                    // Pendant pink filaments above a shorter, yellow fertile half.
+                    const math::Vec3 down =
+                        radial(angle).multiplyScalar(0.23).sub(up).normalize();
+                    for (int n = 0; n < 24; n++) {
+                        const double tt = n / 24.0;
+                        const math::Vec3 point = tip.clone().addScaledVector(
+                            down, unit * (0.44 + 2.5 * tt));
+                        const math::Vec3 dir =
+                            radial(n * 2.4 + angle)
+                                .addScaledVector(down, 0.46)
+                                .normalize();
+                        const math::Vec3 side = dir.clone().cross(down).normalize();
+                        blade(point, dir, side, unit * (tt < 0.62 ? 0.96 : 0.64), tip,
+                              light * 1.4, 0.29, true, tt < 0.62 ? 0 : 1);
+                    }
+                    continue;
+                }
+                if (strIs(kind, "rays")) {
+                    if (m >= 2 &&
+                        leafRand() < 0.55 * p.density * (sparse ? 0.48 : 1.0)) {
+                        // Hold a single composite head above the silvery mound.
+                        math::Vec3 dir = radial(angle + j());
+                        const double riseJ = 0.33 + j() * 0.6;
+                        dir.addScaledVector(up, riseJ).normalize();
+                        const math::Vec3 side = dir.clone().cross(up).normalize();
+                        blade(tip, up, side, unit * 2.75, tip, light, 0.05, true, 1);
+                        const math::Vec3 end =
+                            tip.clone().addScaledVector(up, unit * 2.39);
+                        blade(end, dir, side, unit * 1.57, tip, light * 1.44, 0.53,
+                              true, 0);
+                    }
+                    continue;
+                }
+                const double odds =
+                    pendant ? 0.78
+                    : strIs(kind, "sphere") ? 0.18
+                    : strIs(kind, "protea") ? 0.1
+                    : strIs(kind, "candle") ? 0.085
+                    : strIs(kind, "single") ? 0.87
+                    : strIs(kind, "spire") ? 0.88
+                                            : 0.26;
+                if (leafRand() >
+                    odds * (0.34 + v) * p.density * (sparse ? 0.48 : 1.0) *
+                        flowerFrequency)
+                    continue;
+                const double scale =
+                    unit * (strIs(kind, "single")
+                                ? 1.56
+                                : strIs(kind, "spire") ? 1.84
+                                                       : strIs(kind, "panicle") ? 1.32
+                                                                                : 1.0);
+                // Flower heads use the second atlas row. Spiral florets make domes,
+                // upright spikes, flat cymes and rings of bracts on the same stems.
+                if (pendant) {
+                    math::Vec3 down;
+                    down.x = 0.09 * j();
+                    down.y = -1.0;
+                    down.z = 0.09 * j();
+                    down.normalize();
+                    const math::Vec3 side = radial(a + j());
+                    const double length = tubeLengthVal * scale;
+                    if (hasFunnel) {
+                        for (int q = 0; q < 3; q++)
+                            blade(tip, down, radial(a + (q * math::kPi) / 3.0), length,
+                                  tip, light * 1.37, funnelVal, true, 0);
+                        continue;
+                    }
+                    const math::Vec3 base = tip.clone().addScaledVector(down, length);
+                    blade(tip, down, side, length + scale * 0.07, tip, light, 0.07,
+                          true, 0);
+                    if (hasTubeLength) {
+                        blade(tip, down, side.clone().cross(down).normalize(),
+                              length + scale * 0.07, tip, light, 0.07, true, 0);
+                    }
+                    for (int q = 0; q < 4; q++) {
+                        math::Vec3 outR = radial(a + (q * math::kPi) / 2.0);
+                        const math::Vec3 tangent = radial(a + ((q + 1) * math::kPi) / 2.0);
+                        math::Vec3 dir1 = outR.clone();
+                        dir1.addScaledVector(down, 0.68).normalize();
+                        blade(base, dir1, tangent, scale * 1.17, tip, light * 1.42,
+                              0.22, true, 0);
+                        math::Vec3 dir2 = down.clone();
+                        dir2.addScaledVector(dir1, 0.29).normalize();
+                        blade(base, dir2, tangent, scale * 1.25, tip, light * 1.58,
+                              0.32, true, 1);
+                    }
+                    continue;
+                }
+                const bool spikeKind = strIs(kind, "spire") || strIs(kind, "panicle") ||
+                                       strIs(kind, "candle");
                 const int count = strIs(kind, "sphere") ? 58
                                   : strIs(kind, "spire") ? 13
                                   : strIs(kind, "panicle") ? 14
@@ -1851,40 +2585,50 @@ namespace engine::proctree::detail {
                                   : strIs(kind, "protea") ? 56
                                   : strIs(kind, "single") ? 3
                                   : strIs(kind, "cluster") ? 5 : 0;
+                if (flowerDropVal != 0.0)
+                    blade(tip, up.clone().negate(), radial(a), scale * flowerDropVal,
+                          tip, light, 0.036, true, 0);
                 for (int f = 0; f < count; f++) {
                     const double t = (f + 0.5) / count;
                     const double bearing = f * 2.4 + a + j() * 0.18;
                     math::Vec3 direction = radial(bearing);
                     math::Vec3 point = tip.clone();
                     double size = 1.24;
-                    double w = 0.55;
-                    bool hasTile = false;
-                    int tile = 0;
-                    if (strIs(kind, "sphere")) {
+                    double width = 0.55;
+                    int tile = -1;
+                    if (strIs(p.species, "American Elderberry")) {
+                        // Place florets in a shallow disc before tilting their individual cards.
+                        point.addScaledVector(direction,
+                                               scale * 1.55 * std::sqrt(t));
+                        point.y += scale * (0.44 - 0.24 * t);
+                        direction.y = 1.3;
+                        size = 0.76;
+                    } else if (strIs(kind, "sphere")) {
                         const double y = 2.0 * t - 1.0;
-                        direction.multiplyScalar(
-                            std::sqrt(math::jsMax(0.0, 1.0 - y * y)));
+                        direction.multiplyScalar(std::sqrt(1.0 - y * y));
                         direction.y = y;
-                        point.addScaledVector(math::Vec3(0.0, 1.0, 0.0), 0.88 * scale);
+                        point.addScaledVector(
+                            up, (flowerDropVal != 0.0 ? -flowerDropVal : 0.88) * scale);
                         size = 1.12;
-                    } else if (spike) {
+                        width = flowerDropVal != 0.0 ? 0.499 : 0.226;
+                    } else if (spikeKind) {
                         point.y += scale * t * (strIs(kind, "candle") ? 3.3 : 2.1);
                         size = strIs(kind, "candle") ? 1.04
                                : strIs(kind, "spire") ? 0.62
-                               : 1.45 - 0.68 * t;
+                                                      : 1.45 - 0.68 * t;
                         direction.y = 0.34;
                     } else if (strIs(kind, "protea")) {
+                        // A pale domed brush inside a ring of overlapping pink bracts.
                         const bool core = f < 30;
                         const double rad =
                             core ? std::sqrt(static_cast<double>(f) / 30.0) * 0.88
                                  : 0.86 + (0.38 * (f - 30)) / 26.0;
                         point.addScaledVector(direction, scale * rad);
-                        direction.multiplyScalar(core ? 0.09
-                                                      : 0.15 + (0.5 * (f - 30)) / 26.0);
+                        direction.multiplyScalar(
+                            core ? 0.09 : 0.15 + (0.5 * (f - 30)) / 26.0);
                         direction.y = 1.0;
                         size = core ? 2.1 - 0.52 * rad * rad : 1.83;
-                        w = core ? 0.112 : 0.234;
-                        hasTile = true;
+                        width = core ? 0.112 : 0.234;
                         tile = core ? 1 : 0;
                     } else {
                         direction.y = strIs(kind, "flat") ? 2.0 : 1.5 - t * 1.4;
@@ -1892,67 +2636,229 @@ namespace engine::proctree::detail {
                             point.addScaledVector(
                                 direction,
                                 scale * std::sqrt(t) *
-                                    ((strIs(kind, "globe") || strIs(kind, "flat")) ? 1.37
-                                                                                    : 0.96));
+                                    ((strIs(kind, "globe") || strIs(kind, "flat"))
+                                         ? 1.37
+                                         : 0.96));
                             point.y += scale * (strIs(kind, "flat") ? 0.69 - 0.34 * t
                                                                     : 1.16 * (1.0 - t));
                         }
                         size = strIs(kind, "globe") ? 0.98
                                : strIs(kind, "flat") ? 1.01
                                : strIs(kind, "single") ? 1.42
-                               : 1.24;
+                                                       : 1.24;
                     }
                     const math::Vec3 dir = direction.normalize();
-                    const math::Vec3 side = radial(bearing + math::kPi / 2.0)
-                                                .applyAxisAngle(dir, 0.46 * j());
+                    const double spinJ = 0.46 * j();
+                    math::Vec3 side = radial(bearing + math::kPi / 2.0);
+                    side.applyAxisAngle(dir, spinJ);
                     const double length = scale * size * (1.0 + 0.19 * j());
-                    point.addScaledVector(math::Vec3(0.0, 1.0, 0.0), 0.08 * scale);
-                    const int flowerTile = hasTile ? tile : static_cast<int>(leaves % 2u);
-                    blade(point, dir, side, length, tip, light * 1.24, w, true, flowerTile);
+                    point.addScaledVector(up, 0.08 * scale);
+                    blade(point, dir, side, length, tip, light * 1.24, width, true,
+                          overlap ? 1 : tile);
                 }
             }
         }
     }
 
-    const TreeGrow::ShrubStyle* TreeGrow::shrubStyle(const char* species) const {
-        static const ShrubStyle styles[] = {
-            {.species = "Bigleaf Hydrangea",
-             .form = "patch",
-             .cm = 19.0,
-             .count = 62.0,
-             .head = "globe",
-             .cards = 12.0,
-             .rise = 0.8,
-             .hasRise = true,
-             .lift = 0.1,
-             .hasLift = true,
-             .apart = 0.8},
-            {.species = "Common Heather",
-             .form = "spike",
-             .cm = 5.4,
-             .count = 560.0,
-             .lean = 0.55,
-             .hasLean = true,
-             .w = 0.15,
-             .hasW = true},
-            {.species = "Mountain Laurel",
-             .form = "patch",
-             .cm = 12.0,
-             .count = 58.0,
-             .head = "dome",
-             .cards = 8.0},
-            {.species = "Rosemary",
-             .form = "face",
-             .cm = 2.5,
-             .count = 1100.0,
-             .cup = 0.2,
-             .hasCup = true,
-             .along = 4.0,
-             .hasAlong = true},
+    void TreeGrow::floweringSpray(const char* kind,
+                                  const math::Vec3& tip,
+                                  double a,
+                                  double scale,
+                                  double light,
+                                  double spike) {
+        const math::Vec3 up(0.0, 1.0, 0.0);
+        const bool bells = strIs(kind, "bells");
+        const int count = bells ? 10 : 6;
+        const math::Vec3 outward = radial(a);
+        math::Vec3 last = tip;
+        for (int i = 0; i < count; i++) {
+            const double t = (i + 1.0) / count;
+            const double bearing = a + 2.4 * i;
+            math::Vec3 point = tip.clone();
+            math::Vec3 dir = radial(bearing);
+            if (bells) {
+                if (spike != 0.0) {
+                    point.addScaledVector(outward, scale * 0.48 * t);
+                    point.y += scale * 2.6 * t;
+                } else {
+                    point.addScaledVector(outward, scale * 1.8 * t);
+                    point.y += scale * (0.48 * std::sin(math::kPi * t) - 0.98 * t * t);
+                }
+                math::Vec3 stalk = point.clone().sub(last);
+                const double length = stalk.length();
+                stalk.normalize();
+                blade(last, stalk, radial(a + math::kPi / 2.0), length * 1.1, tip,
+                      light, 0.086, true, 1);
+                last = point;
+                dir.y = spike != 0.0 ? -0.52 : -1.8;
+            } else {
+                dir.y = 0.2 + 0.93 * t;
+                dir.addScaledVector(outward, 0.65);
+            }
+            dir.normalize();
+            const math::Vec3 cross = dir.clone().cross(up).normalize();
+            const double length =
+                scale * (bells ? 0.84 - 0.28 * t : 1.6 + 0.32 * j());
+            for (int plane = 0; plane < 2; plane++) {
+                const math::Vec3 side =
+                    cross.clone().applyAxisAngle(dir, (plane * math::kPi) / 2.0);
+                blade(point, dir, side, length, tip, light * 1.26,
+                      bells ? 0.34 : 0.24, true, bells ? 0 : plane);
+            }
+        }
+    }
+
+    void TreeGrow::cane(int i, double a) {
+        // plants/woody-shoots.js cane(): one basal cane per branch for the
+        // native woody-leaf species (Common Ninebark, American Elderberry,
+        // Black Chokeberry, Winterberry, Serviceberry, Staghorn Sumac).
+        const Recipe& p = this->p;
+        const double h = this->h;
+        const char* name = p.species;
+        const bool elder = strIs(name, "American Elderberry");
+        const bool service = strIs(name, "Serviceberry");
+        const bool sumac = strIs(name, "Staghorn Sumac");
+        const bool bare = strIs(name, "Winterberry");
+        const bool choke = strIs(name, "Black Chokeberry");
+        const double turn = 2.39996;
+        auto ray = [](double ang, double rr, double yy) {
+            return math::Vec3(std::cos(ang) * rr, yy, std::sin(ang) * rr);
         };
-        for (const ShrubStyle& s : styles)
-            if (strIs(species, s.species)) return &s;
-        return nullptr;
+        const double lengthScale =
+            strIs(name, "Common Ninebark") ? 0.49 / 0.4
+            : strIs(name, "American Elderberry") ? 1.37 / 0.4
+            : strIs(name, "Black Chokeberry") ? 0.47 / 0.4
+            : strIs(name, "Staghorn Sumac") ? 1.39 / 0.4
+            : strIs(name, "Winterberry") ? 1.0
+                                           : 1.0;
+        const double spread = std::sqrt((i + 0.5) / p.branches);
+        // Ninebark opens into a fountain. Fruiting thickets stay more upright.
+        const bool fountain = strIs(name, "Common Ninebark");
+        const double reach = p.spread * spread * (0.79 + 0.12 * r()) *
+                             (fountain ? 1.42 : choke ? 1.25 : 1.0);
+        const double rise =
+            0.77 - (fountain ? 0.42 : 0.24) * spread * spread + 0.09 * r();
+        const double radius =
+            p.radius * ((sumac ? 0.46 : elder ? 0.33 : 0.22) + 0.12 * r()) *
+            (choke ? 0.8 : 1.0);
+        // Suckers emerge independently from a shallow horizontal root.
+        const double run = (sumac ? 0.17 : choke ? 0.104 : 0.04) * spread * h;
+        const Path root =
+            limb(at(trunkPath, 0.12), ray(a, run, -0.009 * h), radius, 4, 5, 1,
+                 -0.06, 0.94);
+        const Path stem =
+            limb(at(root, 1.0), ray(a, h * reach - run, h * rise), radius, 10, 8,
+                 1, fountain ? 0.3 : elder ? 0.19 : 0.055, 0.23);
+
+        auto head = [&](const Path& path, double t, double angle) {
+            math::Vec3 axis = ray(angle, 0.13, 1.0);
+            if (service || choke) axis.setY(-0.86).add(ray(angle, 0.45, 0.0));
+            if (p.detail == Detail::Closeup && choke)
+                axis.copy(ray(angle, 1.0, -0.42));
+            if (bare) axis.copy(ray(angle, 1.0, 0.4));
+            const double size =
+                service ? 0.029
+                : strIs(name, "Common Ninebark") ? 0.057
+                : elder ? 0.083
+                : choke ? 0.047
+                : bare ? 0.011
+                : sumac ? 0.05 : 0.0;
+            const math::Vec3 anchor = at(path, t);
+            const math::Vec3 side = ray(angle + math::kPi / 2.0, 1.0, 0.0);
+            const double length = h * size * (1.0 + 0.13 * j());
+            // Balanced cutouts need depth even when the viewer looks down the row.
+            if (p.detail != Detail::Closeup) {
+                const math::Vec3 dir1 = axis.clone().normalize();
+                const math::Vec3 side1 = side.clone().cross(axis).normalize();
+                blade(anchor, dir1, side1, length, path.front(), 1.22,
+                      sumac ? 0.19 : 0.5, true, 0);
+            }
+            blade(anchor, axis.clone().normalize(), side, length, path.front(),
+                  1.32, sumac ? 0.19 : 0.5, true, 0);
+        };
+
+        const bool display =
+            p.detail == Detail::Closeup &&
+            (choke || strIs(name, "Common Ninebark"));
+        const double odds =
+            display ? 0.97 : sumac ? 0.77 : choke ? 0.62 : elder ? -0.08 : 0.71;
+        // Leaves stand along this part of every shoot. An elder leaves the end
+        // bare below its flat heads.
+        const double first = sumac ? 0.64 : 0.12;
+        const double span = sumac ? 0.2 : elder ? 0.49 : choke ? 0.64 : 0.84;
+
+        auto dress = [&](const Path& path, double angle) {
+            if (p.density == 0.0) return;
+            if (bare) {
+                // Winterberry fruits bare; p.season.woodyId is undefined here.
+                for (int k = 0; k < 8; k++)
+                    head(path, 0.09 + k * 0.12 + 0.035 * j(), angle + k * turn);
+                return;
+            }
+            const double raw =
+                p.density * (service ? 5.0 : elder ? 5.0 : sumac ? 12.0 : 13.0);
+            const double count =
+                math::jsMax(2.0, math::jsRound(raw));
+            for (int k = 0; static_cast<double>(k) < count; k++) {
+                // Leave the end of the shoot bare below the upright fruit spike.
+                const double t = first + (span * k) / count;
+                const double theta =
+                    angle + (elder ? (k * math::kPi) / 2.0 : k * turn) +
+                    0.26 * j();
+                const int sides = elder ? 2 : 1;
+                for (int sideIdx = 0; sideIdx < sides; sideIdx++) {
+                    const double az = theta + sideIdx * math::kPi;
+                    const double yTerm =
+                        (sumac ? -0.52 + (0.55 * k) / count
+                               : fountain ? 0.12
+                                          : 0.32) +
+                        (fountain ? 1.1 : 0.38) * j();
+                    const math::Vec3 axis =
+                        ray(az, 1.0, yTerm).normalize();
+                    const double length =
+                        h * (p.leafSize * lengthScale) * 0.1 *
+                        (1.0 + 0.19 * j());
+                    const double tint = 1.19 + 0.16 * j();
+                    blade(at(path, t), axis, ray(az + math::kPi / 2.0, 1.0, 0.0),
+                          length, path.front(), tint, width);
+                }
+            }
+            if (j() < odds) head(path, 1.0, angle);
+        };
+
+        if (!sumac && !bare) dress(stem, a);
+        for (int k = 0; static_cast<double>(k) < p.forks; k++) {
+            const double t =
+                (sumac ? 0.58 : 0.22) +
+                ((sumac ? 0.4 : 0.76) * (k + 0.5)) / p.forks;
+            const double angle =
+                a + (k % 2 ? 1.0 : -1.0) * (1.02 + 0.75 * r());
+            const math::Vec3 start = at(stem, t);
+            const double height =
+                sumac ? h * (0.84 + 0.09 * r()) - start.y
+                      : h * (0.17 + 0.1 * r());
+            const double lateral =
+                h * (sumac ? 0.22 : 0.123) * (0.94 + 0.36 * r());
+            const Path fork =
+                limb(start, ray(angle, lateral, height),
+                     radius * (sumac ? 0.6 - 0.13 * t : 0.45 - 0.21 * t), 6, 6,
+                     2, elder ? 0.23 : sumac ? 0.32 : 0.08, 0.21);
+            dress(fork, angle);
+            const int shoots = sumac ? 3 : service ? 7 : elder ? 3 : bare ? 2 : 4;
+            for (int m = 0; m < shoots; m++) {
+                const double az = angle + turn * m + r();
+                const math::Vec3 base =
+                    at(fork, 0.31 + (0.68 * (m + 0.5)) / shoots);
+                const double twigLen = h * (sumac ? 0.11 : 0.078);
+                const double twigY = h * (0.071 + 0.049 * r());
+                const Path twig =
+                    limb(base, ray(az, twigLen, twigY),
+                         radius * (sumac ? 0.27 : 0.105), 4, 4, 3,
+                         sumac ? 0.32 : 0.045, 0.0, false, nullptr, nullptr,
+                         nullptr, true);
+                dress(twig, az);
+            }
+        }
     }
 
     void TreeGrow::bloomCard(const math::Vec3& base,
@@ -2012,106 +2918,345 @@ namespace engine::proctree::detail {
         leaves++;
     }
 
-    void TreeGrow::arrangeShrub(const ShrubStyle& s,
+    void TreeGrow::arrangeShrub(const RecView& s,
                                 math::Vec3 node,
                                 math::Vec3 out,
                                 double unit,
                                 int tile,
-                                double clear) {
+                                double clear,
+                                bool both) {
         const math::Vec3 up(0.0, 1.0, 0.0);
         const double turn = math::kPi * (3.0 - std::sqrt(5.0));
-        const double size = s.cm * 0.0122 * unit * (0.88 + 0.24 * leafRand());
+        const double size = s.num("cm", 0.0) * 0.0122 * unit * (0.88 + 0.24 * leafRand());
+        const Opt wOpt = s.opt("w");
         double w = 0.5;
-        if (s.hasW) w = s.w;
-        else if (strIs(s.form, "spike")) w = 0.17;
-        else if (strIs(s.form, "tube")) w = 0.24;
-        else if (strIs(s.form, "bracts")) w = 0.4;
-        else if (strIs(s.form, "brush")) w = 1.0;
-        else if (strIs(s.form, "panicle")) w = 0.36;
-        const double tone = s.tone;
-        auto across = [&](const math::Vec3& axis, math::Vec3& u, math::Vec3& v) {
-            u.crossVectors(up, axis);
-            if (u.lengthSq() < 1e-4) u.set(1.0, 0.0, 0.0);
-            u.normalize();
-            v.crossVectors(axis, u);
-        };
+        if (wOpt)
+            w = *wOpt;
+        else {
+            const char* form = s.str("form");
+            if (strIs(form, "spike")) w = 0.17;
+            else if (strIs(form, "tube")) w = 0.24;
+            else if (strIs(form, "bracts")) w = 0.4;
+            else if (strIs(form, "brush")) w = 1.0;
+            else if (strIs(form, "panicle")) w = 0.36;
+            else w = 0.5;
+        }
+        const Opt toneOpt = s.opt("tone");
+        const double tone = toneOpt ? *toneOpt : 1.5;
+        const char* form = s.str("form");
+        // Nested `second` style object (keys "second.*" on the record).
+        std::string secondPrefix = std::string(s.prefix) + "second.";
+        const RecView sec{s.rec, secondPrefix.c_str()};
+        const bool hasSecond = sec.has("form");
+        const Opt roundOpt = s.opt("round");
+        const double roundVal = roundOpt ? *roundOpt : 0.45;
+
         auto stalk = [&](const math::Vec3& from, const math::Vec3& to, double width) {
             math::Vec3 axis = to.clone().sub(from);
             const double length = axis.length();
-            if (length < 1e-5 || tile == 3 || s.hasSecond) return;
+            if (length < 1e-5 || tile == 3 || both || hasSecond) return;
             axis.divideScalar(length);
             math::Vec3 u, v;
-            across(axis, u, v);
-            bloomCard(from, axis, u, length * 1.04, width * size / length, 3, 0.95,
+            acrossAxis(axis, u, v);
+            bloomCard(from, axis, u, length * 1.04, (width * size) / length, 3, 0.95,
                       out, 0.0, 0.5);
         };
-        auto facing = [&](const math::Vec3& axis, const math::Vec3& centre, double width,
-                          double tint, int id, double cup, double spin) {
+        auto facing = [&](const math::Vec3& axis,
+                          const math::Vec3& centre,
+                          double width,
+                          double tint,
+                          int id,
+                          double cup,
+                          double spin) {
             math::Vec3 u, v;
-            across(axis, u, v);
-            const math::Vec3 dir = v.clone()
-                                       .multiplyScalar(std::cos(spin))
-                                       .addScaledVector(u, std::sin(spin));
-            const math::Vec3 side = axis.clone().cross(dir);
+            acrossAxis(axis, u, v);
+            math::Vec3 dir = v.clone()
+                                 .multiplyScalar(std::cos(spin))
+                                 .addScaledVector(u, std::sin(spin));
+            const math::Vec3 side = math::Vec3().crossVectors(axis, dir);
             const math::Vec3 normal =
                 axis.clone().addScaledVector(up, 0.5).normalize();
             bloomCard(centre.clone().addScaledVector(dir, -width / 2.0), dir, side,
                       width, 0.5, id, tint, normal, cup, -cup * 1.5);
         };
-        auto crossed = [&](const math::Vec3& base, const math::Vec3& dir, double length,
-                           double half, int id, double tint, int planes, double spin) {
+        auto crossed = [&](const math::Vec3& base,
+                           const math::Vec3& dir,
+                           double length,
+                           double half,
+                           int id,
+                           double tint,
+                           double planes,
+                           double spin) {
             math::Vec3 u, v;
-            across(dir, u, v);
+            acrossAxis(dir, u, v);
             const math::Vec3 normal = out.clone().addScaledVector(up, 0.7).normalize();
-            for (int k = 0; k < planes; k++) {
-                const double a = spin + k * math::kPi / planes;
-                const math::Vec3 side = u.clone()
-                                            .multiplyScalar(std::cos(a))
-                                            .addScaledVector(v, std::sin(a));
+            for (int k = 0; static_cast<double>(k) < planes; k++) {
+                const double aa = spin + (k * math::kPi) / planes;
+                const math::Vec3 side =
+                    u.clone().multiplyScalar(std::cos(aa)).addScaledVector(v, std::sin(aa));
                 bloomCard(base, dir, side, length, half, id, tint, normal, 0.0,
-                          s.round);
+                          roundVal);
             }
         };
+        const Opt liftOpt = s.opt("lift");
+        const double liftBase = liftOpt ? *liftOpt : 0.0;
         const double lift =
-            (s.hasLift ? s.lift : 0.0) * size +
-            ((s.hasAlong || s.hang) ? 0.0 : clear);
-        if (s.hang && !s.hasAlong)
-            node.addScaledVector(out, clear * 1.3);
-        else if (s.hasAlong && !s.hug)
+            liftBase * size + ((s.flag("along") || s.flag("hang")) ? 0.0 : clear);
+        // A raceme hangs in front of the leaves, not among them.
+        if (s.flag("hang") && !s.flag("along"))
+            node.addScaledVector(out, clear * s.num("stand", 1.3));
+        else if (s.flag("along") && !s.flag("hug"))
             node.addScaledVector(out, clear * 0.8);
 
-        if (strIs(s.form, "patch")) {
-            const char* shape = s.head ? s.head : "dome";
-            const int n = static_cast<int>(s.cards);
-            const double depth =
-                s.hasDepth ? s.depth
-                           : strIs(shape, "globe") ? 1.0
-                           : strIs(shape, "cone") ? 1.7
-                           : strIs(shape, "flat") ? 0.3
-                                                   : 0.62;
-            const double R = size / 2.0;
+        const char* place = s.str("place");
+        const char* placeKind = place;
+        if (placeKind == nullptr) {
+            if (strIs(form, "spike") || strIs(form, "tube") || strIs(form, "brush") ||
+                strIs(form, "panicle"))
+                placeKind = "axis";
+            else if (strIs(form, "bead"))
+                placeKind = "beads";
+            else if (strIs(form, "puff"))
+                placeKind = "ball";
+            else if (strIs(form, "patch"))
+                placeKind = "head";
+            else if (strIs(form, "berry") || strIs(form, "capsule"))
+                placeKind = "fruit";
+            else
+                placeKind = "open";
+        }
+        const Opt n1Opt = s.opt("n1");
+        const double n1 = n1Opt ? *n1Opt : 1.0;
+        if (strIs(placeKind, "open")) {
+            for (int i = 0; static_cast<double>(i) < n1; i++) {
+                math::Vec3 axis = out.clone().addScaledVector(up, s.num("rise", 0.35));
+                if (n1 > 1.0)
+                    axis.addScaledVector(radial(i * turn + leafRand()), 0.75)
+                        .addScaledVector(up, i ? 0.0 : 0.4);
+                axis.normalize();
+                const double gather =
+                    n1 > 1.0 ? s.num("gather", 0.55) : 0.12;
+                const math::Vec3 centre =
+                    node.clone().addScaledVector(axis, lift + size * gather);
+                if (lift != 0.0 || n1 > 1.0) stalk(node, centre, 0.03);
+                const double tint = tone * (0.95 + 0.1 * leafRand());
+                const double cup = s.num("cup", 0.16) * 0.55;
+                const double spin = leafRand() * 6.0;
+                facing(axis, centre, size, tint, tile, cup, spin);
+                if (s.flag("column"))
+                    crossed(centre.clone().addScaledVector(axis, -size * 0.08), axis,
+                            size * s.num("column", 0.0), 0.16, 3, tone, 2.0, 0.0);
+            }
+            return;
+        }
+        if (strIs(placeKind, "ball")) {
+            for (int i = 0; static_cast<double>(i) < n1; i++) {
+                math::Vec3 axis =
+                    out.clone().addScaledVector(up, s.num("rise", 0.6)).normalize();
+                if (n1 > 1.0)
+                    axis.addScaledVector(radial(i * turn), 0.8).normalize();
+                const double gather =
+                    n1 > 1.0 ? 0.3 + 0.5 * i / n1 : 0.4;
+                const math::Vec3 centre =
+                    node.clone().addScaledVector(axis, lift + size * gather);
+                if (lift != 0.0) stalk(node, centre, 0.03);
+                // Three upright discs about one line keep a full round outline from every side.
+                if (s.flag("flat"))
+                    facing(axis, centre, size, tone, tile, 0.12, i);
+                else
+                    crossed(centre.clone().addScaledVector(up, -size / 2.0), up, size,
+                            0.5, tile, tone, 3.0, i);
+            }
+            return;
+        }
+        if (strIs(placeKind, "axis")) {
+            for (int i = 0; static_cast<double>(i) < n1; i++) {
+                math::Vec3 spread;
+                if (n1 > 1.0 && !(s.flag("leader") && i == 0))
+                    spread = radial(i * turn + leafRand());
+                math::Vec3 dir =
+                    s.flag("hang")
+                        ? up.clone().multiplyScalar(-s.num("hang", 0.0))
+                        : up.clone().multiplyScalar(s.num("rise", 1.0));
+                dir.addScaledVector(out, s.num("lean", 0.35));
+                dir.addScaledVector(spread, n1 > 1.0 ? s.num("fan", 0.6) : 0.0);
+                dir.normalize();
+                math::Vec3 base = strIs(form, "tube")
+                                      ? node.clone().addScaledVector(dir, lift)
+                                      : node.clone();
+                // `stand` lifts an upright cluster on its own stalk, clear of the leaves.
+                if (s.flag("stand") && !s.flag("hang")) {
+                    base.addScaledVector(dir, clear * s.num("stand", 1.0));
+                    stalk(node, base, 0.03);
+                }
+                const double length =
+                    size * (n1 > 1.0 ? 1.0 - s.num("vary", 0.3) * (i / n1) : 1.0);
+                // Nodding bells hang side by side, each from its own arched pedicel.
+                if (s.flag("pedicel")) {
+                    base.addScaledVector(spread, size * s.num("pedicel", 0.0));
+                    base.addScaledVector(up, size * (0.45 + 0.3 * leafRand()));
+                    stalk(node, base, 0.05);
+                }
+                const double tint = tone * (0.94 + 0.1 * leafRand());
+                const double planes = s.num("planes", 2.0);
+                const double spin = leafRand() * 3.0;
+                crossed(base, dir, length, w, tile, tint, planes, spin);
+                // A tube aimed at the viewer still shows its open mouth.
+                if (hasSecond) {
+                    const math::Vec3 mouth =
+                        base.clone().addScaledVector(dir, length * 0.9);
+                    facing(dir, mouth, length * 2.3 * w, tone, 3, 0.05, i);
+                }
+            }
+            return;
+        }
+        if (strIs(placeKind, "column")) {
+            // A round spike: curved panels close a cylinder under a domed tip.
+            const double panels = s.num("panels", 6.0);
             const math::Vec3 axis =
-                (s.hang ? up.clone().negate()
-                        : up.clone()
-                              .multiplyScalar(s.hasRise ? s.rise : 1.1)
-                              .addScaledVector(out, 0.55))
+                up.clone().addScaledVector(out, s.num("lean", 0.12)).normalize();
+            math::Vec3 u, v;
+            acrossAxis(axis, u, v);
+            const double R = size * w * 0.95, body = size - R * 0.85;
+            const double half = R * std::sin(math::kPi / panels) * 1.75;
+            const double bulge = R * (1.0 - std::cos(math::kPi / panels)) * 2.8;
+            for (int i = 0; static_cast<double>(i) < panels; i++) {
+                const double aa = (i * 2.0 * math::kPi) / panels;
+                const math::Vec3 ring =
+                    u.clone().multiplyScalar(std::cos(aa)).addScaledVector(v, std::sin(aa));
+                const math::Vec3 side = math::Vec3().crossVectors(axis, ring);
+                const math::Vec3 normal =
+                    ring.clone().addScaledVector(up, 0.35).normalize();
+                bloomCard(node.clone().addScaledVector(ring, R), axis, side, body,
+                          half / body, tile, tone, normal, -bulge / body, 0.6);
+                // Rounded scales lean together over the top and meet at the tip.
+                const math::Vec3 arc =
+                    axis.clone().multiplyScalar(0.5).sub(ring).normalize();
+                const math::Vec3 crown =
+                    ring.clone().addScaledVector(axis, 1.2).normalize();
+                const math::Vec3 mid = node.clone()
+                                           .addScaledVector(axis, body + R * 0.2)
+                                           .addScaledVector(ring, R * 0.46);
+                bloomCard(mid.clone().addScaledVector(arc, -R * 0.68), arc, side,
+                          R * 1.36, 0.5, 3, tone * 0.95, crown, -0.07, 0.6);
+            }
+            // Full-length cross sections carry the loose outer styles.
+            for (int k = 0; k < 4; k++) {
+                const math::Vec3 side =
+                    u.clone()
+                        .multiplyScalar(std::cos((k * math::kPi) / 4.0))
+                        .addScaledVector(v, std::sin((k * math::kPi) / 4.0));
+                math::Vec3 front = math::Vec3().crossVectors(side, axis);
+                if (front.dot(out) < 0.0) front.negate();
+                const math::Vec3 normal = front.clone()
+                                              .addScaledVector(out, 0.5)
+                                              .addScaledVector(up, 0.4)
+                                              .normalize();
+                bloomCard(node, axis, side, body, (size / body) * w * 1.19, tile,
+                          tone, normal, 0.0, 0.3);
+            }
+            return;
+        }
+        if (strIs(placeKind, "beads")) {
+            // Separate round berries, each a front and a back shell, about a stalk.
+            const double nVal = math::jsMax(
+                1.0, math::jsRound(s.num("n", 3.0) * (0.75 + 0.5 * leafRand())));
+            const int n = static_cast<int>(nVal);
+            const double spin = 6.0 * leafRand();
+            const math::Vec3 axis =
+                up.clone()
+                    .multiplyScalar(s.flag("hang") ? -s.num("hang", 0.0)
+                                                   : s.num("rise", 1.0))
+                    .addScaledVector(out, 0.7)
                     .normalize();
             math::Vec3 u, v;
-            across(axis, u, v);
+            acrossAxis(axis, u, v);
+            const double R =
+                n < 2 ? 0.0 : size * s.num("gather", 0.56) * std::sqrt(nVal);
+            const math::Vec3 centre =
+                node.clone().addScaledVector(axis, lift + size * 0.45);
+            if (lift != 0.0) stalk(node, centre, 0.12);
+            for (int i = 0; i < n; i++) {
+                const double aa = spin + i * turn;
+                const double q = n < 2 ? 0.0 : std::sqrt((i + 0.3) / nVal);
+                const math::Vec3 ring =
+                    u.clone().multiplyScalar(std::cos(aa)).addScaledVector(v, std::sin(aa));
+                const math::Vec3 point =
+                    centre.clone()
+                        .addScaledVector(ring, R * q)
+                        .addScaledVector(axis,
+                                         R * s.num("depth", 0.7) *
+                                             std::sqrt(1.0 - q * q));
+                const math::Vec3 front =
+                    ring.clone().multiplyScalar(q).addScaledVector(out, 0.8).normalize();
+                const double k = size * (0.88 + 0.2 * leafRand());
+                const double tint = tone * (0.92 + 0.14 * leafRand());
+                for (int faceIdx = 0; faceIdx < 2; faceIdx++) {
+                    const math::Vec3 face = faceIdx ? front.clone().negate() : front;
+                    math::Vec3 pu, pw;
+                    acrossAxis(face, pu, pw);
+                    const math::Vec3 base =
+                        point.clone()
+                            .addScaledVector(face, 0.44 * k)
+                            .addScaledVector(pw, -k / 2.0);
+                    const math::Vec3 side = math::Vec3().crossVectors(face, pw);
+                    bloomCard(base, pw, side, k, 0.5, tile, tint, face, -0.44, 1.0);
+                }
+            }
+            return;
+        }
+        if (strIs(placeKind, "whorls")) {
+            // Ball-like whorls threaded on an extension of the shoot.
+            const double n = n1Opt ? *n1Opt : 3.0;
+            const math::Vec3 axis =
+                out.clone().multiplyScalar(0.18).addScaledVector(up, 1.0).normalize();
+            const double length = size * s.num("pitch", 1.15) * n;
+            crossed(node, axis, length, 0.02, 3, 1.0, 2.0, 0.0);
+            for (int i = 0; static_cast<double>(i) < n; i++) {
+                const double k = 1.0 - 0.2 * i;
+                const math::Vec3 centre =
+                    node.clone().addScaledVector(axis, (length * (i + 0.55)) / n);
+                facing(axis, centre, size * k, tone, tile, 0.2, i);
+                crossed(centre.clone().addScaledVector(axis, -size * k / 2.0), axis,
+                        size * k, 0.5, tile, tone, 2.0, i);
+            }
+            return;
+        }
+        if (strIs(placeKind, "head")) {
+            const char* shape = s.str("head");
+            if (shape == nullptr) shape = "dome";
+            const double n = s.num("cards", 9.0);
+            const Opt depthOpt = s.opt("depth");
+            const double depth =
+                depthOpt
+                    ? *depthOpt
+                    : (strIs(shape, "globe") ? 1.0
+                       : strIs(shape, "cone") ? 1.7
+                       : strIs(shape, "flat") ? 0.3 : 0.62);
+            const double R = size / 2.0;
+            const math::Vec3 axis =
+                s.flag("hang")
+                    ? up.clone().negate()
+                    : up.clone()
+                          .multiplyScalar(s.num("rise", 1.1))
+                          .addScaledVector(out, 0.55)
+                          .normalize();
+            math::Vec3 u, v;
+            acrossAxis(axis, u, v);
             const math::Vec3 centre = node.clone().addScaledVector(
                 axis, lift + (strIs(shape, "globe") ? R * 0.8 : R * 0.25));
             stalk(node, centre, 0.04);
             const double spin = leafRand() * 6.0;
-            for (int i = 0; i < n; i++) {
+            for (int i = 0; static_cast<double>(i) < n; i++) {
                 const double t = (i + 0.5) / n;
-                const double a = spin + i * turn;
-                const math::Vec3 ring = u.clone()
-                                            .multiplyScalar(std::cos(a))
-                                            .addScaledVector(v, std::sin(a));
-                math::Vec3 point = centre;
-                math::Vec3 normal = ring;
+                const double aa = spin + i * turn;
+                const math::Vec3 ring =
+                    u.clone().multiplyScalar(std::cos(aa)).addScaledVector(v, std::sin(aa));
+                math::Vec3 point = centre.clone();
+                math::Vec3 normal = ring.clone();
                 double patch;
                 if (strIs(shape, "cone")) {
+                    // Rows get shorter towards the tip, so share the cards by area.
                     const double y = 1.0 - std::pow(1.0 - t, 0.68);
                     const double r = R * (1.0 - 0.8 * y);
                     point.addScaledVector(ring, r * 0.6)
@@ -2127,56 +3272,117 @@ namespace engine::proctree::detail {
                 } else {
                     const double y = 1.0 - t * (strIs(shape, "globe") ? 1.72 : 1.02);
                     const double r = std::sqrt(math::jsMax(0.0, 1.0 - y * y));
-                    normal = ring.clone().multiplyScalar(r).addScaledVector(axis, y);
+                    normal.multiplyScalar(r).addScaledVector(axis, y);
                     point.addScaledVector(ring, R * 0.78 * r)
                         .addScaledVector(axis, R * 0.78 * y * depth);
                     patch = R * (strIs(shape, "globe") ? 1.24 : 1.12) *
                             std::sqrt(11.0 / n);
                 }
                 normal.normalize();
-                facing(normal, point, patch,
-                       tone * (0.93 + 0.12 * leafRand()), tile, -0.2, a);
+                const double tint = tone * (0.93 + 0.12 * leafRand());
+                facing(normal, point, patch, tint, tile, -0.2, aa);
+            }
+            const Opt raysOpt = s.opt("rays");
+            if (raysOpt && *raysOpt != 0.0) {
+                const double rays = *raysOpt;
+                // Separate sterile florets in one plane around a lacecap.
+                for (int i = 0; static_cast<double>(i) < rays; i++) {
+                    const double aa = spin + (i * 2.0 * math::kPi) / rays;
+                    const math::Vec3 ring =
+                        u.clone().multiplyScalar(std::cos(aa)).addScaledVector(v, std::sin(aa));
+                    const math::Vec3 normal =
+                        axis.clone().addScaledVector(ring, 0.35).normalize();
+                    const math::Vec3 centre2 = centre.clone()
+                                                   .addScaledVector(ring, R * 1.18)
+                                                   .addScaledVector(axis, R * 0.16);
+                    facing(normal, centre2, R * 0.66, tone * 1.04, 3, 0.05, aa);
+                }
             }
             return;
         }
-        if (strIs(s.form, "spike") || strIs(s.form, "tube") ||
-            strIs(s.form, "brush") || strIs(s.form, "panicle")) {
-            const math::Vec3 dir =
-                up.clone()
-                    .multiplyScalar(s.hang ? -s.hang : (s.hasRise ? s.rise : 1.0))
-                    .addScaledVector(out, s.hasLean ? s.lean : 0.35)
-                    .normalize();
-            const math::Vec3 base =
-                strIs(s.form, "tube") ? node.clone().addScaledVector(dir, lift)
-                                       : node.clone();
-            const double tint = tone * (0.94 + 0.1 * leafRand());
-            const double spin = leafRand() * 3.0;
-            crossed(base, dir, size, w, tile, tint, static_cast<int>(s.planes),
-                    spin);
+        if (strIs(placeKind, "goblet")) {
+            const math::Vec3 axis =
+                up.clone().multiplyScalar(1.1).addScaledVector(out, 0.5).normalize();
+            math::Vec3 u, v;
+            acrossAxis(axis, u, v);
+            const double rows = s.num("rows", 2.0);
+            const double n = s.num("cards", 7.0);
+            const math::Vec3 base = node.clone().addScaledVector(axis, lift);
+            const double openVal = s.num("open", 0.9);
+            for (int row = 0; static_cast<double>(row) < rows; row++) {
+                for (int i = 0; static_cast<double>(i) < n; i++) {
+                    const double aa = ((i + row * 0.5) * 2.0 * math::kPi) / n;
+                    const math::Vec3 ring =
+                        u.clone().multiplyScalar(std::cos(aa)).addScaledVector(v, std::sin(aa));
+                    const double open = openVal * (1.0 - 0.42 * row / rows);
+                    const math::Vec3 dir =
+                        axis.clone().addScaledVector(ring, open).normalize();
+                    const math::Vec3 side =
+                        math::Vec3().crossVectors(axis, ring).normalize();
+                    const math::Vec3 normal =
+                        ring.clone().multiplyScalar(0.5).addScaledVector(up, 0.8).normalize();
+                    bloomCard(base.clone().addScaledVector(ring, size * 0.06), dir,
+                              side, size * (0.62 - 0.05 * row), w, tile,
+                              tone * (1.0 - 0.08 * row), normal, 0.13, -0.2);
+                }
+            }
+            if (hasSecond && !s.flag("dome")) {
+                const double k = sec.num("scale", 0.6);
+                crossed(base, axis, size * k, 0.5 * sec.num("stretch", 1.0), 3, tone,
+                        2.0, 0.0);
+                facing(axis, base.clone().addScaledVector(axis, size * k * 0.62),
+                       size * k * 0.92, tone, 3, -0.3, 0.0);
+            }
+            if (s.flag("dome")) {
+                // A raised cone of silky florets fills the bowl of a large protea.
+                const double k = size * s.num("dome", 0.0);
+                for (int i = 0; i < 6; i++) {
+                    const math::Vec3 ring =
+                        u.clone()
+                            .multiplyScalar(std::cos(i * math::kPi / 3.0))
+                            .addScaledVector(v, std::sin(i * math::kPi / 3.0));
+                    const math::Vec3 normal =
+                        ring.clone().addScaledVector(axis, 1.35).normalize();
+                    const math::Vec3 dir =
+                        axis.clone().addScaledVector(normal, -axis.dot(normal)).normalize();
+                    const math::Vec3 side = math::Vec3().crossVectors(normal, dir);
+                    const math::Vec3 normal2 = normal.clone()
+                                                   .addScaledVector(up, 0.4)
+                                                   .normalize();
+                    bloomCard(base.clone()
+                                  .addScaledVector(ring, k * 0.6)
+                                  .addScaledVector(axis, k * 0.52),
+                              dir, side, k * 0.8, 0.52, 3, tone, normal2, -0.24, 0.5);
+                }
+            }
             return;
         }
-        const math::Vec3 axis =
-            out.clone()
-                .addScaledVector(up, s.hasRise ? s.rise : 0.35)
-                .normalize();
-        const math::Vec3 centre =
-            node.clone().addScaledVector(axis, lift + size * 0.12);
-        facing(axis, centre, size, tone * (0.95 + 0.1 * leafRand()), tile,
-               (s.hasCup ? s.cup : 0.16) * 0.55, leafRand() * 6.0);
+        if (strIs(placeKind, "fruit")) {
+            for (int i = 0; static_cast<double>(i) < n1; i++) {
+                const double hangVal = s.has("hang") ? s.num("hang", 0.0) : 0.7;
+                math::Vec3 dir = up.clone()
+                                     .multiplyScalar(-hangVal)
+                                     .addScaledVector(out, 0.5);
+                if (n1 > 1.0) dir.addScaledVector(radial(i * turn + leafRand()), 0.75);
+                dir.normalize();
+                const double tint = tone * (0.92 + 0.14 * leafRand());
+                const double planes = s.num("planes", 2.0);
+                const double spin = leafRand() * 3.0;
+                crossed(node, dir, size, w, tile, tint, planes, spin);
+            }
+            return;
+        }
     }
 
     void TreeGrow::shrubBloom(const Path& shoot,
                               int m,
-                              const ShrubStyle& style,
+                              const ShrubOrgans& organs,
                               std::vector<math::Vec3>& placed) {
-        const Recipe& p = this->p;
-        const Profile& profile = this->profile;
-        if (p.density == 0.0) return;
-        const math::Vec3& tip = shoot.pts.back();
+        if (p.density == 0.0 || organs.none || !organs.valid) return;
+        const math::Vec3 tip = shoot.back();
         const double h = p.height;
         const double unit =
-            h / profile.shrubs.height *
-            (p.leafSize / profile.shrubs.leafSize) /
+            (h / profile.shrubs.height) * (p.leafSize / profile.shrubs.leafSize) /
             (strIs(p.species, "Bigleaf Hydrangea")
                  ? 1.85
                  : strIs(p.species, "King Protea") ? 1.42 : 1.0);
@@ -2185,49 +3391,67 @@ namespace engine::proctree::detail {
                        tip.z / (p.spread * 1.15)) /
             h;
         const double reach = math::jsClamp01((exposed - 0.4) * 3.0);
+        // Hold terminal heads clear of the last leaves.
         const double clear = h * p.leafSize * 0.156 * 0.42;
-        const double shoots = profile.shrubs.branches * 6.0;
-        const double from = style.hasAlong ? 0.0 : 2.0;
-        if (m < from) return;
-        const int sites =
-            style.hasAlong ? static_cast<int>(style.along) : 1;
-        const double chance =
-            style.count / (shoots * (5.0 - from) * static_cast<double>(sites) * 0.42) *
-            reach * (p.density / 1.15) * (strIs(p.variant, "sparse") ? 0.46 : 1.0);
-        for (int k = 0; k < sites; k++) {
-            if (leafRand() >= chance) continue;
-            const math::Vec3 node =
-                style.hasAlong
-                    ? at(shoot, 0.12 + 0.86 *
-                                   (static_cast<double>(k) + 0.7 * leafRand()) /
-                                   static_cast<double>(sites))
-                    : at(shoot, style.hasSeat ? style.seat : 1.0);
-            if (style.hasClear && node.y < style.clear * h) continue;
-            if (style.apart > 0.0) {
-                bool blocked = false;
-                const double limit =
-                    style.apart * style.cm * 0.0122 * unit;
-                for (const math::Vec3& other : placed) {
-                    if (node.distanceTo(other) < limit) {
-                        blocked = true;
-                        break;
+        const double shoots = profile.shrubs.branches * p.forks;
+        const double turn = math::kPi * (3.0 - std::sqrt(5.0));
+        const RecView flower{organs.style, ""};
+        const RecView fruit{organs.style, "fruit."};
+        for (int idx = 0; idx < 2; idx++) {
+            if (idx == 0 && !organs.fruit) continue;
+            if (idx == 1 && !organs.flower) continue;
+            const RecView& s = idx == 0 ? fruit : flower;
+            const int tile = idx == 0 ? 2 : (organs.both ? 3 : 2);
+            const bool hasAlong = s.flag("along");
+            const int from = hasAlong ? 0 : 2;
+            if (m < from) continue;
+            const double sitesVal = hasAlong ? s.num("along", 1.0) : 1.0;
+            const bool even = s.flag("even");
+            const double show = even ? 1.0 : reach;
+            // Counts describe the whole native plant, before thinning inner shoots.
+            const double chance =
+                (s.num("count", 60.0) /
+                 (shoots * (5.0 - from) * sitesVal * 0.42)) *
+                show * (p.density / 1.15) *
+                (strIs(p.variant, "sparse") ? 0.46 : 1.0) *
+                (organs.both ? 0.6 : 1.0);
+            for (int k = 0; static_cast<double>(k) < sitesVal; k++) {
+                if (leafRand() >= chance) continue;
+                const math::Vec3 node =
+                    hasAlong ? at(shoot, 0.12 + (0.86 * (k + 0.7 * leafRand())) / sitesVal)
+                             : at(shoot, s.num("seat", 1.0));
+                // Fruit on a drooping shoot would otherwise lie on the ground.
+                if (s.flag("clear") && node.y < s.num("clear", 0.0) * h) continue;
+                // Large heads on one cane keep their distance instead of stacking up.
+                if (s.flag("apart")) {
+                    const double limit =
+                        s.num("apart", 0.0) * s.num("cm", 0.0) * 0.0122 * unit;
+                    bool blocked = false;
+                    for (const math::Vec3& other : placed) {
+                        if (node.distanceTo(other) < limit) {
+                            blocked = true;
+                            break;
+                        }
                     }
+                    if (blocked) continue;
+                    placed.push_back(node);
                 }
-                if (blocked) continue;
-                placed.push_back(node);
+                math::Vec3 out(tip.x, 0.55 * math::jsMax(0.0, tip.y - 0.35 * h), tip.z);
+                if (out.lengthSq() < 1e-8) out.set(0.3, 0.0, 1.0);
+                out.normalize();
+                if (s.flag("around")) {
+                    // Sessile flowers face away from their own twig, on every side of it.
+                    const math::Vec3 axis =
+                        shoot.back().clone().sub(shoot.front()).normalize();
+                    math::Vec3 u, v;
+                    acrossAxis(axis, u, v);
+                    const double aa = k * turn + 6.0 * leafRand();
+                    out.copy(u).multiplyScalar(std::cos(aa)).addScaledVector(v, std::sin(aa));
+                } else if (hasAlong) {
+                    out.addScaledVector(radial(k * turn + 6.0 * leafRand()), 0.6).normalize();
+                }
+                arrangeShrub(s, node, out, unit, tile, clear, organs.both);
             }
-            math::Vec3 out(tip.x,
-                           0.55 * math::jsMax(0.0, tip.y - 0.35 * h), tip.z);
-            if (out.lengthSq() < 1e-8) out.set(0.3, 0.0, 1.0);
-            out.normalize();
-            if (style.hasAlong) {
-                const double turn = math::kPi * (3.0 - std::sqrt(5.0));
-                out.addScaledVector(
-                        radial(static_cast<double>(k) * turn + 6.0 * leafRand()),
-                        0.6)
-                    .normalize();
-            }
-            arrangeShrub(style, node, out, unit, 2, clear);
         }
     }
 
@@ -2242,7 +3466,9 @@ namespace engine::proctree::detail {
         const Profile& profile = this->profile;
         if (!blossoms || !reproductive || cards || p.density == 0.0) return;
         count *= bloomRate * math::jsMin(1.4, p.density) * share;
-        const FlowerSpanResult span = flowerSpan(profile.flower);
+        FlowerSpec flowerSpec = profile.flower;
+        fillFlowerExtra(p.species, flowerSpec);
+        const FlowerSpanResult span = flowerSpan(flowerSpec);
         const double half = span.width;
         const int heads = static_cast<int>(std::floor(count + flowerRng()));
         const math::Vec3 up(0.0, 1.0, 0.0);
@@ -2369,14 +3595,18 @@ namespace engine::proctree::detail {
         narrow = p.spread < 0.2;
         coast = strIs(p.species, "Monterey Cypress");
         if (coast) coastVec = radial((p.windAngle.value_or(0.0) * math::kPi) / 180.0);
-        form = strIs(p.species, "Golden Wattle");
-        if (form) {
-            formArms = 5;
-            formHeight = 0.74;
-            formReach = 0.43;
-            formDrop = 0.22;
-            formBend = 0.55;
-            formFill = true;
+        form = false;
+        formArms = formHeight = formReach = formDrop = formBend = 0.0;
+        formFill = formBasal = false;
+        if (const PlantRecord* formRec = plantRecordFind("aussieForm", p.species)) {
+            form = true;
+            formArms = formRec->num("arms");
+            formHeight = formRec->num("height");
+            formReach = formRec->num("reach");
+            formDrop = formRec->num("drop");
+            formBend = formRec->num("bend");
+            formFill = formRec->num("fill") != 0.0;
+            formBasal = formRec->num("basal") != 0.0;
         }
         pineShoots = profile.pine.present;
         broadleaf = false;
@@ -2384,46 +3614,86 @@ namespace engine::proctree::detail {
         broadUpper = 1.0;
         broadFork = 0.0;
         broadTip = 0.0;
-        auto broad = [&](double lower, double upper, double fork, double tip) {
-            broadleaf = true;
-            broadLower = lower;
-            broadUpper = upper;
-            broadFork = fork;
-            broadTip = tip;
-        };
-        if (strIs(p.species, "English Oak") || strIs(p.species, "Sugar Maple") ||
-            strIs(p.species, "European Beech") || strIs(p.species, "Common Box") ||
-            strIs(p.species, "Marula"))
-            broad(1.21, 1.05, 0.76, -0.08);
-        else if (strIs(p.species, "American Tulip Tree") || strIs(p.species, "Rosemary"))
-            broad(1.1, 1.18, 0.92, 0.06);
-        else if (strIs(p.species, "Big Sagebrush"))
-            broad(1.11, 0.94, 0.81, 0.21);
-        else if (strIs(p.species, "Flat-top Acacia"))
-            broad(1.08, 0.96, 0.99, 0.09);
-        else if (strIs(p.species, "Golden Wattle"))
-            broad(1.12, 1.16, 0.77, -0.36);
-        else if (strIs(p.species, "Fever Tree"))
-            broad(1.16, 1.16, 0.7, 0.035);
-        crownForm = strIs(p.species, "Scots Pine") ||
-                    strIs(p.species, "Rocky Mountain Bristlecone Pine");
-        if (strIs(p.species, "Scots Pine")) {
-            crownStem = 0.94;
-            crownArch = 0.02;
-            crownForkLift = 0.4;
-            crownWidths[0] = 0.62; crownWidths[1] = 0.82; crownWidths[2] = 1.0;
-            crownWidths[3] = 0.9; crownWidths[4] = 0.5;
-            crownTiers = 5;
-            crownDomed = true;
-        } else if (strIs(p.species, "Rocky Mountain Bristlecone Pine")) {
-            crownStem = 0.86;
-            crownArch = 0.06;
-            crownForkLift = 0.8;
-            crownWidths[0] = 1.048; crownWidths[1] = 1.155; crownWidths[2] = 0.86;
-            crownWidths[3] = 0.78585; crownWidths[4] = 0.3174;
-            crownTiers = 6;
-            crownDomed = true;
+        crownForm = false;
+        crownStem = 0.0;
+        crownArch = 0.0;
+        crownForkLift = 1.0;
+        crownWidths[0] = crownWidths[1] = crownWidths[2] = crownWidths[3] =
+            crownWidths[4] = 1.0;
+        crownTiers = 0;
+        crownDomed = crownSpire = crownPointed = crownFlat = false;
+        crownRosette = crownTuft = crownLowerDrop = crownPlates = crownParasol = 0.0;
+        crownBole = false;
+        crownBoleWidths[0] = crownBoleWidths[1] = crownBoleWidths[2] =
+            crownBoleWidths[3] = crownBoleWidths[4] = 1.0;
+        crownCurtain = false;
+        crownCurtainValue = crownFlatValue = crownDomeValue = 0.0;
+        crownHasDome = false;
+        crownForkStart = 0.0;
+        crownHasForkStart = false;
+        crownStems = 0;
+        crownRopes = false;
+        crownDraw = nullptr;
+        crownHasBladeRows = false;
+        crownBladeRows[0] = crownBladeRows[1] = 0.0;
+        crownButtress = 0.0;
+        crownHasButtress = false;
+        crownSag = 0.0;
+        const PlantRecord* crownRec = plantRecordFind("crown", p.species);
+        if (crownRec != nullptr) {
+            crownForm = true;
+            crownStem = crownRec->num("stem");
+            crownArch = crownRec->num("arch");
+            crownForkLift = crownRec->num("forkLift", 1.0);
+            crownWidths[0] = crownRec->num("widths0", 1.0);
+            crownWidths[1] = crownRec->num("widths1", 1.0);
+            crownWidths[2] = crownRec->num("widths2", 1.0);
+            crownWidths[3] = crownRec->num("widths3", 1.0);
+            crownWidths[4] = crownRec->num("widths4", 1.0);
+            crownTiers =
+                crownRec->has("tiers") ? static_cast<int>(crownRec->num("tiers")) : 0;
+            crownDomed = crownRec->num("domed") != 0.0;
+            crownSpire = crownRec->num("spire") != 0.0;
+            crownPointed = crownRec->num("pointed") != 0.0;
+            crownFlat = crownRec->num("flat") != 0.0;
+            crownFlatValue = crownRec->num("flat");
+            crownRosette = crownRec->num("rosette");
+            crownTuft = crownRec->num("tuft");
+            crownBole = crownRec->has("bole");
+            crownBoleWidths[0] = crownRec->num("bole0", 1.0);
+            crownBoleWidths[1] = crownRec->num("bole1", 1.0);
+            crownBoleWidths[2] = crownRec->num("bole2", 1.0);
+            crownBoleWidths[3] = crownRec->num("bole3", 1.0);
+            crownBoleWidths[4] = crownRec->num("bole4", 1.0);
+            crownLowerDrop = crownRec->num("lowerDrop");
+            crownPlates = crownRec->num("plates");
+            crownParasol = crownRec->num("parasol");
+            crownCurtainValue = crownRec->num("curtain");
+            crownCurtain = crownRec->has("curtain") && crownCurtainValue != 0.0;
+            crownSag = crownRec->num("sag");
+            crownStems =
+                crownRec->has("stems") ? static_cast<int>(crownRec->num("stems")) : 0;
+            crownRopes = crownRec->has("ropes");
+            crownDraw = crownRec->str("draw");
+            crownHasBladeRows = crownRec->has("bladeRows0");
+            crownBladeRows[0] = crownRec->num("bladeRows0");
+            crownBladeRows[1] = crownRec->num("bladeRows1");
+            crownButtress = crownRec->num("buttress");
+            crownHasButtress = crownRec->has("buttress");
+            crownHasDome = crownRec->has("dome");
+            crownDomeValue = crownRec->num("dome");
+            crownHasForkStart = crownRec->has("forkStart");
+            crownForkStart = crownRec->num("forkStart");
         }
+        const PlantRecord* broadRec = plantRecordFind("broadleaf", p.species);
+        if (broadRec != nullptr) {
+            broadleaf = true;
+            broadLower = broadRec->num("lower", 1.0);
+            broadUpper = broadRec->num("upper", 1.0);
+            broadFork = broadRec->num("fork");
+            broadTip = broadRec->num("tip");
+        }
+        if (crownSpire) spruce = true;
         palm = strIs(p.species, "Coconut Palm") || strIs(p.species, "Date Palm") ||
                strIs(p.species, "California Fan Palm") || strIs(p.species, "Bismarck Palm");
         fanPalm = strIs(p.species, "California Fan Palm") || strIs(p.species, "Bismarck Palm");
@@ -2439,10 +3709,10 @@ namespace engine::proctree::detail {
         cabbage = strIs(p.species, "Cabbage Tree");
         joshua = cabbage || strIs(p.species, "Joshua Tree");
         puzzle = strIs(p.species, "Monkey Puzzle");
-        dragon = strIs(p.species, "Dragon's Blood Tree");
+        dragon = strIs(p.species, "Dragon's Blood Tree") || crownRosette != 0.0;
         norfolk = strIs(p.species, "Norfolk Island Pine");
         parana = strIs(p.species, "Paraná Pine");
-        tuft = false;
+        tuft = crownTuft != 0.0;
         coconut = strIs(p.species, "Coconut Palm");
         date = strIs(p.species, "Canary Island Date Palm");
         silverFern = strIs(p.species, "Silver Tree Fern");
@@ -2452,6 +3722,7 @@ namespace engine::proctree::detail {
         wine = strIs(p.species, "Chilean Wine Palm");
         seaGrape = strIs(p.species, "Sea Grape");
         ghaf = strIs(p.species, "Ghaf Tree");
+        willow = ghaf || crownCurtain || strIs(p.species, "Weeping Willow");
         argan = strIs(p.species, "Argan Tree");
         apple = strIs(p.species, "Apple Tree");
         orange = strIs(p.species, "Sweet Orange");
@@ -2524,8 +3795,13 @@ namespace engine::proctree::detail {
                    !strIs(p.species, "Cabbage Tree") && !strIs(p.species, "Joshua Tree") &&
                    !strIs(p.species, "Dragon's Blood Tree") && !strIs(p.species, "Quiver Tree") &&
                    !strIs(p.species, "Rhizophora racemosa") && !strIs(p.species, "Bald Cypress");
-        native = false;
-        canes = false;
+        native = strIs(p.species, "Serviceberry") || strIs(p.species, "Common Ninebark") ||
+                 strIs(p.species, "American Elderberry") ||
+                 strIs(p.species, "Black Chokeberry") || strIs(p.species, "Winterberry") ||
+                 strIs(p.species, "Staghorn Sumac") || strIs(p.species, "Black Cherry");
+        canes = native && p.shape == Shape::Bloom &&
+                (bush || strIs(p.species, "Serviceberry") ||
+                 strIs(p.species, "Staghorn Sumac"));
         sprig = conifer && p.arrangement == Arrangement::Native;
         blossoms = profile.hasFlower;
         organShape = blossoms ? Shape::None : profile.organShape;
@@ -2534,6 +3810,7 @@ namespace engine::proctree::detail {
         ulmo = false;
         flowerShape = !blossoms && (p.shape == Shape::Flame || p.shape == Shape::Magnolia ||
                                     p.shape == Shape::Floss);
+        axillary = bloom && profileAxillary;
         organAtlas = mixedFlowers || plumes || bloom || flowerShape ||
                      (blossoms && profile.floweringShape);
         reproductive = true;
@@ -2567,6 +3844,8 @@ namespace engine::proctree::detail {
         site = false;
         ends = false;
         fruiting = false;
+        hasFruitSpec = treeFruitSpec(p, fruitSpec);
+        fruiting = hasFruitSpec;
         cropTips = false;
         petals = false;
         cymes = false;
@@ -2843,7 +4122,11 @@ namespace engine::proctree::detail {
             level ? jsMax(0.01, jsMin(0.5, p.tipRadius != 0.0 ? p.tipRadius : 0.027)) : 0.027;
         const bool knee = false;
         const bool swelling = !level && strIs(p.species, "Water Tupelo");
-        const double plank = !level ? (kapok || fig || tualang ? 1.0 : crownBole ? 0.0 : 0.0) : 0.0;
+        const double plank =
+            !level ? (kapok || fig || tualang ? 1.0
+                     : crownHasButtress ? crownButtress
+                                       : (swelling ? 0.0 : 0.0))
+                   : 0.0;
         if (plank != 0.0) parent->plank = plank;
         const double lobes =
             palm ? 0.07
@@ -2891,6 +4174,19 @@ namespace engine::proctree::detail {
                 rad = radius * (1.04 - 0.28 * t + 0.149 * std::pow(t, 7.0) +
                                 0.18 * std::pow(1.0 - t, 8.0));
             if (!level && bristle) rad = radius * (1.0 - 0.79 * t - 0.18 * std::pow(t, 5.0));
+            if (!level && crownBole) {
+                const double tt = t * 4.0;
+                const int bi = static_cast<int>(jsMin(std::floor(tt), 3.0));
+                const double reachW =
+                    crownBoleWidths[bi] +
+                    (tt - static_cast<double>(bi)) *
+                        (crownBoleWidths[bi + 1] - crownBoleWidths[bi]);
+                rad = radius * reachW * (1.0 - 0.98 * std::pow(t, 16.0));
+            }
+            if (!level && yew) rad = radius * (1.11 - 0.95 * std::pow(t, 0.81));
+            if (!level && baobab)
+                rad = radius * (1.75 - 0.76 * t + 0.13 * std::sin(math::kPi * t * 1.9)) *
+                      (1.0 - 0.98 * std::pow(t, 10.0));
             if (swelling) rad *= 1.0 + 0.85 * std::exp(-std::pow(t / 0.15, 1.6));
             if (landing && strIs(landing, "base")) rad *= 1.0 + 0.3 * std::exp(-t * 15.0);
             const double flare = level ? 0.0 : p.flare * (palm ? 0.6 : 1.0) * std::exp(-t * 20.0);
@@ -3025,7 +4321,9 @@ namespace engine::proctree::detail {
                           (level ? tipFloor > 0.1 || (blunt && level < 3 && endRatio > 0.45)
                                  : p.habit == Habit::Pollarded && !palm && !bush);
         if (open || (level && (knee || tipFloor > 0.027))) {
-            tipCaps.push_back(open ? 2u : 1u);
+            if (tipCaps.size() <= static_cast<size_t>(id))
+                tipCaps.resize(static_cast<size_t>(id) + 1u, 0u);
+            tipCaps[static_cast<size_t>(id)] = open ? 2u : 1u;
             const uint32_t rim = start + static_cast<uint32_t>(extra + segments) *
                                          static_cast<uint32_t>(sides + 1);
             math::Vec3 tipDir = points[static_cast<size_t>(segments)].clone().sub(
@@ -3058,6 +4356,23 @@ namespace engine::proctree::detail {
             skirtTrunk(*parent, radius, 0.91 * p.barkScale, tileHeight, joints,
                        tightBark(p.barkType));
         if (hasJoin) fitJunction(join, start, static_cast<uint32_t>(sides), points, tileHeight, joints);
+        if (hasFruitSpec && !landing && !stubStart) {
+            if (level >= 2) {
+                FruitTip tip;
+                tip.base = axisPoints.back();
+                tip.branch = id;
+                fruitTips.push_back(tip);
+            } else {
+                FruitLimb fl;
+                fl.branch = id;
+                fl.start = start + static_cast<uint32_t>(extra) *
+                                      static_cast<uint32_t>(sides + 1);
+                fl.sides = static_cast<uint32_t>(sides);
+                fl.segments = static_cast<uint32_t>(segments);
+                fl.path = points;
+                fruitLimbs.push_back(std::move(fl));
+            }
+        }
         return axisPath;
     }
 
@@ -3074,30 +4389,39 @@ namespace engine::proctree::detail {
         profileLengthScale = profile.lengthScale.value_or(1.0);
         profileSplit = profile.split.value_or(0.3);
         profileFingers = profile.fingers.value_or(21.0);
-        profileBloom = 0.7;
-        profileBloomScale = 1.0;
-        profileBloomScalePresent = false;
-        profileTurned = false;
-        profileTurnedValue = 0.0;
-        profileSunTile = 0.0;
-        profileSunTilePresent = false;
-        profileUpright = 0.0;
-        profileJuvenile = false;
-        profileYouth = 0.0;
-        profileTipSpray = false;
+        const PlantRecord* extraRec = plantRecordFind("profileExtra", p.species);
+        const RecView extra{extraRec, ""};
+        profileBloom = extra.num("bloom", 0.7);
+        profileBloomScale = extra.num("bloomScale", 1.0);
+        profileBloomScalePresent = extra.has("bloomScale");
+        profileTurned = extra.has("turned") && extra.num("turned", 0.0) != 0.0;
+        profileTurnedValue = extra.num("turned", 0.0);
+        profileSunTile = extra.num("sunTile", 0.0);
+        profileSunTilePresent = extra.has("sunTile");
+        profileJuvenile = extra.flag("juvenile");
+        profileYouth = extra.num("youth", 0.0);
+        shrubStyleRec = plantRecordFind("shrubStyle", p.species);
+        shrubHabitRec = plantRecordFind("shrubHabit", p.species);
+        shrubProfileRec = plantRecordFind("shrubProfile", p.species);
+        shrubLeafRec = plantRecordFind("shrubLeaf", p.species);
+        profileTipSpray = extra.flag("tipSpray");
         profileTipSprayValue = 0.0;
-        profileAxillary = false;
-        profileAxillaryKind = nullptr;
+        profileUpright = extra.num("upright", 0.0);
+        zigzag = strIs(p.species, "Ber") || strIs(p.species, "Gugal") ||
+                 RecView{shrubHabitRec, ""}.flag("zigzag");
+        profileAxillaryKind = extra.str("axillary");
+        profileAxillary = profileAxillaryKind != nullptr;
+        axillary = bloom && profileAxillary;
         profileGumJuvenile = 0.0;
         profileGumJuvenilePresent = false;
         profileGumWax = false;
         profileGumWaxValue = 0.0;
-        profileBrush = false;
-        profileSprig = false;
-        profileTwigs = 0.0;
-        profileTwigsPresent = false;
+        profileBrush = extra.flag("brush");
+        profileSprig = extra.flag("sprig");
+        profileTwigs = extra.num("twigs", 0.0);
+        profileTwigsPresent = extra.has("twigs");
         profileBlunt = false;
-        profileMarks = nullptr;
+        profileMarks = extra.str("marks");
         profileShape = nullptr;
         profileOakPresent = false;
         profileOakKind = nullptr;
@@ -3135,10 +4459,12 @@ namespace engine::proctree::detail {
         profileTerminalPresent = profile.terminal.has_value();
         profileThin = profile.thin.value_or(1.0);
         profileThinPresent = profile.thin.has_value();
-        profileBurst = profile.pine.burst ? 1.0 : 0.0;
-        profileBurstPresent = profile.pine.present;
-        profileWeep = profile.pine.weep;
-        profileWeepPresent = profile.pine.present;
+        profileBurst = profile.spruce.present ? 0.0
+                         : profile.pine.present ? (profile.pine.burst ? 1.0 : 0.0)
+                         : profile.branchlet.burst ? 1.0 : 0.0;
+        profileBurstPresent = profile.pine.present || profile.branchlet.present;
+        profileWeep = profile.pine.present ? profile.pine.weep : profile.branchlet.weep;
+        profileWeepPresent = profile.pine.present || profile.branchlet.present;
         profileSpruceScale = profile.spruce.scale;
         profileSprucePresent = profile.spruce.present;
         profilePineScale = profile.pine.scale;
@@ -3161,6 +4487,10 @@ namespace engine::proctree::detail {
                                        : 1.56))
                          : 1.0;
         bladeRows = rows;
+        if (crownHasBladeRows && rows >= 2 && rows - 2 < 2) {
+            const double br = crownBladeRows[rows - 2];
+            if (br > 0.0) bladeRows = static_cast<int>(br);
+        }
         bladeCols = 2;
         sprayFraction = profileBrush ? 1.0
                                        : profileSprig ? 0.86
@@ -3168,7 +4498,9 @@ namespace engine::proctree::detail {
                                                             ? 0.62
                                                             : jsMin(0.65, h / 45.0);
         sprayScale = 0.0;
-        hasSprayRand = false;
+        if (!cards && profileTwigs > 0.0 && p.leafForm == LeafForm::Native)
+            sprayScale = profileTwigs;
+        hasSprayRand = sprayScale != 0.0;
         hasOrganRand = false;
         hasFlowerRand = false;
         hasBareRand = false;
@@ -3218,10 +4550,15 @@ namespace engine::proctree::detail {
                          bool blossom,
                          int flowerTile) {
         const Recipe& p = this->p;
+        if (flowerTile < 0) flowerTile = static_cast<int>(leaves % 2u);
         if (blossom && (!reproductive || (!hasBlossoms && p.organ != Organ::Native))) return;
         if (hasBareRand && !blossom && bareRng() < profile.flower.bare) {
             for (int i = 0; i < 3; i++) leafRand();
             return;
+        }
+        if (!blossom && profileJuvenile && profileYouth != 0.0) {
+            dir.addScaledVector(math::Vec3(0.0, 1.0, 0.0), -profileYouth * 1.38).normalize();
+            size *= 1.0 + 1.18 * profileYouth;
         }
         attachBlade(base);
         end.copy(base).addScaledVector(dir, size * 0.58);
@@ -3248,11 +4585,25 @@ namespace engine::proctree::detail {
                 .addScaledVector(dir, 0.32)
                 .normalize();
         }
+        if (profileTurned && !blossom) {
+            const double facing = (side.y * dir.z - side.z * dir.y) * base.x +
+                                  (side.x * dir.y - side.y * dir.x) * base.z +
+                                  (side.z * dir.x - side.x * dir.z) * 0.08 * h;
+            const bool odd =
+                std::fmod(static_cast<double>(leaves), profileTurnedValue) == 2.0;
+            if ((facing < 0.0) != odd) side.negate();
+        }
         const bool flowerRandOn = hasBlossoms && blossom;
-        const double r1 = flowerRandOn ? flowerRng() : leafRand();
+        const bool organRandOn = axillary && blossom;
+        auto bladeRand = [&]() -> double {
+            if (flowerRandOn) return flowerRng();
+            if (organRandOn) return organRng();
+            return leafRand();
+        };
+        const double r1 = bladeRand();
         const double shade =
             (0.945 + (r1 * 2.0 - 1.0) * (twig ? 0.074 : 0.22)) * tint;
-        const double r2 = flowerRandOn ? flowerRng() : leafRand();
+        const double r2 = bladeRand();
         const double ratio =
             (twig ? 0.25 + r2 * 0.23 : r2 * 0.63 + 0.06) * p.variation;
         color.copy(leafColor).lerp(tipColor, ratio);
@@ -3273,7 +4624,7 @@ namespace engine::proctree::detail {
             color.g = mean + (color.g - mean) * 0.22;
             color.b = mean + (color.b - mean) * 0.22;
         }
-        const double roll = flowerRandOn ? flowerRng() : leafRand();
+        const double roll = bladeRand();
         const double curl = (roll * 2.0 - 1.0) * 0.12 + 0.085;
         int variant = (mixedFlowers || plumes || axillary || hasBlossoms)
                           ? (blossom ? 2 + flowerTile : static_cast<int>(leaves % 2u))
@@ -3304,6 +4655,21 @@ namespace engine::proctree::detail {
                 roll * (extra || hasBlossoms || p.organ == Organ::None ? 2.0
                         : detail ? 3.0 : 4.0)));
         if (detail && variant == 3) variant = 2;
+        const bool sprayCard =
+            hasSprayRand && !blossom && leaves > 0 && sprayRng() < sprayFraction;
+        if (hasSprayRand && !blossom) {
+            variant = sprayCard ? 1 : 0;
+            if (sprayCard) {
+                size *= sprayScale;
+                w = sprayWidth;
+            }
+        }
+        if (profileSunTilePresent && !blossom && variant < 2) {
+            const double sun = base.y / h +
+                               0.7 * std::hypot(base.x, base.z) / (h * p.spread) +
+                               0.3 * (roll - 0.5);
+            variant = sun > profileSunTile ? 1 : 0;
+        }
         const bool organTile =
             variant >= 2 && (hasBlossoms || (organAtlas && p.organ == Organ::Native));
         placements.add(base, dir, side, size * w * 2.0, size,
@@ -3526,6 +4892,128 @@ namespace engine::proctree::detail {
                 profileLengthScale * bladeScale * (1.0 + j() * 0.31) *
                 (spruce || pine ? 1.36 : 1.0);
             blade(sprayBase, axis, across, size, cluster, localTint, width);
+            if (axillary && reproductive && i % group == 0 && t > 0.46) {
+                const bool ulmo = strIs(profileAxillaryKind, "ulmo");
+                const double chance = ulmo
+                    ? math::jsMin(1.0,
+                                  1.7 * std::hypot(sprayBase.x, sprayBase.z) /
+                                          (h * p.spread) +
+                                      math::jsMax(0.0, sprayBase.y / h - 0.75))
+                    : 1.0;
+                if (organRng() < p.organDensity * chance) {
+                    math::Vec3 facing;
+                    if (strIs(profileAxillaryKind, "longstalk")) {
+                        facing.copy(axis).multiplyScalar(0.27)
+                            .sub(math::Vec3(0.0, 1.0, 0.0))
+                            .normalize();
+                    } else if (ulmo) {
+                        facing.copy(axis).multiplyScalar(0.5);
+                        facing.add(math::Vec3(sprayBase.x, 0.0, sprayBase.z).normalize());
+                        facing.addScaledVector(math::Vec3(0.0, 1.0, 0.0), 0.6);
+                        facing.normalize();
+                    } else {
+                        facing.copy(axis)
+                            .addScaledVector(tangent, 0.68)
+                            .addScaledVector(math::Vec3(0.0, 1.0, 0.0), 0.34)
+                            .normalize();
+                    }
+                    math::Vec3 side = across.clone();
+                    side.addScaledVector(facing, -across.dot(facing)).normalize();
+                    blade(sprayBase, facing, side,
+                          size * p.organSize * (ulmo ? 1.3 : 1.0), cluster,
+                          localTint * (ulmo ? 1.9 : 1.0), 0.5, true);
+                }
+            }
+        }
+    }
+
+    void TreeGrow::scales(const Path& line, double tint) {
+        const Recipe& p = this->p;
+        if (cards) return;
+        const int count = static_cast<int>(jsRound(
+            p.density * responseSpacing * static_cast<double>(line.size() - 1u) *
+            (puzzle ? 8.0 : 6.0)));
+        const math::Vec3 up{0.0, 1.0, 0.0};
+        for (int m = 0; m < count; m++) {
+            const double t = (static_cast<double>(m) + leafRand()) / static_cast<double>(count);
+            const math::Vec3 base = at(line, t);
+            math::Vec3 dir = at(line, jsMin(1.0, t + 0.02));
+            dir.sub(base);
+            dir.normalize();
+            math::Vec3 normal = dir.clone();
+            if (std::fabs(dir.y) > 0.95) axis.set(1.0, 0.0, 0.0);
+            normal.cross(std::fabs(dir.y) > 0.95 ? axis : up);
+            normal.normalize();
+            normal.applyAxisAngle(dir, static_cast<double>(m) * 2.4 +
+                (puzzle ? 0.042 : 0.15) * j());
+            math::Vec3 side = dir.clone();
+            side.cross(normal);
+            const double size = p.leafSize * scale * (1.06 + 0.2 * j());
+            dir.addScaledVector(normal, 0.84);
+            dir.normalize();
+            blade(base, dir, side, size, line[0], tint, width);
+        }
+    }
+
+    void TreeGrow::araucaria(int i, double offset) {
+        const Recipe& p = this->p;
+        const int tier = i / 5;
+        const double tiers = std::ceil(p.branches / 5.0);
+        const double t = (static_cast<double>(tier) + 0.48 +
+                          r() * (parana ? 0.35 : 0.1)) / tiers;
+        const double a = offset + static_cast<double>(i) * 2.0 * math::kPi / 5.0 +
+                         static_cast<double>(tier) * 0.69 + r() * p.irregularity * 0.58;
+        const math::Vec3 start = at(trunkPath, p.start + (0.995 - p.start) * t);
+        const double span = h * p.spread *
+            (parana ? 1.13 - 0.85 * t : std::pow(1.0 - t, 0.74)) * (1.0 + 0.09 * r());
+        math::Vec3 step = radial(a);
+        step.multiplyScalar(span);
+        if (parana) {
+            step.y = (h * (0.831 + t * 0.1) - start.y) * (0.52 + p.lift);
+        } else {
+            step.y = span * (p.lift - 0.34 + 0.11 * r());
+        }
+        if (swept) step.x += span * 0.45;
+        const Path arm = limb(start, step,
+            p.radius * (parana ? 0.32 : 0.19) * (1.0 - 0.64 * t),
+            15, 8, 1, parana ? -0.132 : -0.067);
+        const int forks = static_cast<int>(p.forks);
+        for (int k = 0; k < forks; k++) {
+            const double f = (static_cast<double>(k) + 0.72) / p.forks;
+            const math::Vec3 origin = at(arm, parana ? 0.54 + 0.46 * f : f);
+            for (double sign : {-1.0, 1.0}) {
+                const double reach = parana
+                    ? h * (0.04 + 0.092 * (1.0 - f))
+                    : span * (0.31 - 0.21 * f) + h * 0.012;
+                math::Vec3 delta = radial(a + sign *
+                    (0.51 + 0.69 * (1.0 - f) + 0.12 * r()));
+                delta.multiplyScalar(reach);
+                if (parana) {
+                    delta.y = h * (0.052 + t * 0.01 + 0.029 * r()) +
+                              (arm.at(-1).y - origin.y) * 0.59;
+                } else {
+                    delta.y = reach * (0.13 - p.droop * 0.61 + 0.33 * r());
+                }
+                const bool terminalLine = cards && !sketchAxes && !parana;
+                const Path line = limb(origin, delta,
+                    p.radius * (parana ? 0.057 : 0.036), 5, 4,
+                    terminalLine ? 3 : 2, parana ? -0.12 : 0.085,
+                    0.0, false, nullptr, nullptr, nullptr, terminalLine);
+                if (parana) {
+                    for (double turn : {-1.0, 0.0, 1.0}) {
+                        math::Vec3 twig = radial(a + sign * 0.86 + turn * 1.17 + r() * 0.32);
+                        twig.multiplyScalar(h * (0.041 + 0.016 * r()));
+                        twig.y = h * (0.025 + 0.015 * r());
+                        const Path tip = limb(at(line, turn == 0.0 ? 1.0 : 0.7), twig,
+                            p.radius * 0.022, 3, 3, 3, -0.095,
+                            0.0, false, nullptr, nullptr, nullptr, true);
+                        if (conifer) spray(tip, tip[0], 0.82 + 0.36 * f);
+                        else scales(tip, 0.82 + 0.36 * f);
+                    }
+                } else {
+                    spray(line, origin, 0.78 + 0.32 * f, 1.15 - 0.4 * t);
+                }
+            }
         }
     }
 
@@ -3716,6 +5204,7 @@ namespace engine::proctree::detail {
         const Profile& profile = this->profile;
         const double h = this->h;
         auto r = [&]() { return rng() * 2.0 - 1.0; };
+        const Opt caudexOpt = RecView{shrubProfileRec, ""}.opt("caudex");
 
         // ── stem height ───────────────────────────────────────────────────
         stemHeight = crownForm ? crownStem : 0.97;
@@ -3746,7 +5235,7 @@ namespace engine::proctree::detail {
         if (dragon) stemHeight = 0.53;
         if (poinciana) stemHeight = 0.76;
         if (coast) stemHeight = 0.9 - 0.29 * p.coastalExposure.value_or(0.0);
-        if (bush) stemHeight = 0.028;
+        if (bush) stemHeight = caudexOpt ? *caudexOpt : 0.028;
         if (form) stemHeight = formHeight;
         if (!palm && p.habit == Habit::Pollarded) stemHeight = 0.51;
         if (p.habit == Habit::Charred) stemHeight *= 0.85;
@@ -3755,8 +5244,9 @@ namespace engine::proctree::detail {
             leader.addScaledVector(coastVec, h * 0.24 * p.coastalExposure.value_or(0.0));
         const math::Vec3 baseVec(0.0, 0.0, 0.0);
         trunkPath = limb(baseVec, leader, p.radius, 36, 32, 0, 0.0,
-                         pollarded ? 0.62 : 0.0, false, nullptr, nullptr, nullptr,
-                         false);
+                         pollarded ? 0.62
+                                   : (bush && caudexOpt && *caudexOpt != 0.0 ? 0.42 : 0.0),
+                         false, nullptr, nullptr, nullptr, false);
 
         // ── roots ─────────────────────────────────────────────────────────
         std::function<void(const Path&)> rootsFn = makeRoots();
@@ -3782,6 +5272,34 @@ namespace engine::proctree::detail {
         std::vector<Path> leaders;
         leaders.push_back(trunkPath);
         std::vector<double> stemAngles;
+        if (!drawnTrunk && crownStems > 1 && p.habit != Habit::Pollarded) {
+            stemAngles.resize(static_cast<size_t>(crownStems));
+            const double turn = r() * math::kPi;
+            for (int k = 1; k < crownStems; k++) {
+                const double heading =
+                    turn + (static_cast<double>(k) * 2.0 * math::kPi) /
+                               static_cast<double>(crownStems - 1) +
+                    0.3 * r();
+                math::Vec3 step = radial(heading);
+                stemAngles[static_cast<size_t>(k)] = heading;
+                step.multiplyScalar(h * p.spread * (0.4 + 0.24 * rng()));
+                step.y = h * stemHeight * (0.68 + 0.27 * rng());
+                step.x += h * p.lean;
+                const math::Vec3 foot = at(trunkPath, 0.004);
+                const OriginLink link = origins[foot.tag];
+                math::Vec3 dirXZ = step.clone();
+                dirXZ.setY(0.0);
+                dirXZ.normalize();
+                math::Vec3 root =
+                    foot.clone().addScaledVector(dirXZ, p.radius * (1.6 + 2.6 * rng()));
+                root.y = -0.01 * h;
+                root.tag = nextTag++;
+                origins[root.tag] = link;
+                const Path stemPath =
+                    limb(root, step, p.radius * (0.7 + 0.22 * rng()), 16, 12, 1, 0.1);
+                leaders.push_back(stemPath);
+            }
+        }
 
         // ── tiers ────────────────────────────────────────────────────────
         hasTiers = nativeBoughs &&
@@ -3824,6 +5342,10 @@ namespace engine::proctree::detail {
             double a = hasTiers
                            ? tiers[static_cast<size_t>(i)].angle + offset + r() * 0.22
                            : static_cast<double>(i) * 2.39996 + offset + r() * 0.44;
+            if (canes) {
+                cane(i, a);
+                continue;
+            }
             BoughResult forkResult;
             bool hasFork = false;
             if (hasBough) {
@@ -3839,7 +5361,11 @@ namespace engine::proctree::detail {
                 montereyBranch(a, u);
                 continue;
             }
-            if (traveller || tuft || quiver || norfolk || parana || joshua ||
+            if (parana) {
+                araucaria(i, offset);
+                continue;
+            }
+            if (traveller || tuft || quiver || norfolk || joshua ||
                 puzzle || dragon || waxPalm || featherBole || canes)
                 continue;
             if (fanPalm) {
@@ -3930,15 +5456,32 @@ namespace engine::proctree::detail {
                           : u;
             const double level =
                 nativeBoughs ? u + (tier - u) * (hasTiers ? 0.2 : 0.26) : tier;
-            const int stem = -1;
-            const int order = i;
-            const bool highest =
-                i + static_cast<int>(leaders.size()) >= p.branches;
-            const bool last = false;
-            (void)order;
+            const int leaderCount = static_cast<int>(leaders.size());
+            const int stem = stemAngles.empty() ? -1 : i % leaderCount;
+            const int order = static_cast<int>(std::floor(
+                static_cast<double>(i) / static_cast<double>(leaderCount)));
+            const bool highest = i + leaderCount >= p.branches;
+            const bool last = stem >= 0 && highest;
+            if (stem > 0) {
+                a = stemAngles[static_cast<size_t>(stem)] +
+                    (order % 2 ? -1.0 : 1.0) * (last ? 0.25 : 0.7) + 0.35 * r();
+            }
+            const double spread =
+                std::fmod(static_cast<double>(stem) * 0.618034 +
+                              static_cast<double>(order) * 0.38,
+                          1.0);
+            const double rung =
+                stem < 0
+                    ? 0.0
+                    : (static_cast<double>(order) + spread) /
+                          std::max(1.0, std::floor((p.branches - 1.0) /
+                                                   static_cast<double>(leaderCount)));
             const double t =
-                (highest && andean)
+                (last || (highest && andean))
                     ? 0.985
+                : stem >= 0
+                      ? std::max(p.start, 0.1) +
+                            (0.88 - std::max(p.start, 0.1)) * rung
                 : grandidier
                       ? 0.74 + 0.21 * p.start + u * (0.25 - 0.21 * p.start)
                 : crownBole ? p.start + (0.986 - p.start) * (0.33 + 0.67 * level)
@@ -4133,6 +5676,21 @@ namespace engine::proctree::detail {
                 d.x += reach * (mountainBirch ? 0.48 : 0.3);
             if (snow || lenga) d.x += reach * (snow ? 0.43 : 0.58);
             if (swept || blackPine) d.x += reach * (blackPine ? 0.36 : 0.56);
+            if (hasShell && !hasFork) {
+                const double jitter =
+                    last ? (stem != 0 ? 0.5 + 0.34 * spread : 0.9)
+                         : stem > 0 ? 0.1 + 0.62 * rung
+                         : stem != 0 ? u : 0.5 + 0.38 * rung;
+                math::Vec3 lim =
+                    shell.limb(a, jitter, reach / (h * p.spread * prof));
+                lim.sub(base);
+                d.lerp(lim, dome);
+            }
+            if (hasShell && !hasFork) {
+                math::Vec3 world = d.clone().add(base);
+                world = shell.trim(world, 1.0);
+                d.copy(world.sub(base));
+            }
 
             double radius;
             if (hasFork) {
@@ -4237,6 +5795,9 @@ namespace engine::proctree::detail {
                                                 : 0.47 + p.lift * 0.55 + r() * 0.52);
                 if (crownForm) forkDir.y *= crownForkLift;
                 if (broadleaf) forkDir.y *= broadFork + (1.0 - broadFork) * u * v;
+                if (crownPlates != 0.0)
+                    forkDir.y =
+                        extension * (crownPlates * (0.5 + r()) + 0.9 * std::pow(u, 5.0));
                 if (last && !stem) forkDir.y *= 0.5;
                 if (dome != 0.0)
                     forkDir.y *= crownFlat ? 0.4 : 1.0 - 0.55 * dome * (1.0 - u);
@@ -4289,6 +5850,15 @@ namespace engine::proctree::detail {
                 if (swept) forkDir.x += extension * 0.64;
                 if (spired && forkDir.y > 0)
                     forkDir.y *= 0.25 + 0.75 * tipScale;
+                if (hasShell && !hasFork)
+                    forkDir.clampLength(0.0, 1.25 * extension);
+                if (hasShell && !hasFork) {
+                    math::Vec3 world = anchor.clone().add(forkDir);
+                    world = shell.trim(world, (seaGrape || stem >= 0) ? 0.84 : 0.95);
+                    forkDir.copy(world.sub(anchor));
+                }
+                if (hasShell && crownParasol != 0.0)
+                    forkDir.y = math::jsMax(forkDir.y, 0.15 * extension);
                 const double forkWant = radius * (0.46 - 0.26 * v);
                 const double forkRad = math::jsMin(
                     forkWant, childOriginCap(taperRadius(radius, tAttach, 1, p.tipRadius)));
@@ -4373,6 +5943,9 @@ namespace engine::proctree::detail {
                     }
                     if (broadleaf)
                         step.y += len * broadTip * (0.38 + 0.62 * v) * (1.0 - 0.63 * u);
+                    if (crownPlates != 0.0)
+                        step.y =
+                            len * (crownPlates * (0.4 + 1.6 * r()) + 0.6 * std::pow(u, 5.0));
                     if (chain) step.y -= 0.3 * len;
                     if (bald || redwood) step.y -= len * (0.31 - 0.21 * q);
                     if (dawn)
@@ -4391,6 +5964,13 @@ namespace engine::proctree::detail {
                         step.x *= 0.48;
                         step.z *= 0.48;
                     }
+                    if (hasShell && !hasFork && !willow) {
+                        math::Vec3 world = step.clone().add(origin);
+                        world = shell.trim(world, (seaGrape || stem >= 0) ? 0.88 : 1.0);
+                        step.copy(world.sub(origin));
+                    }
+                    if (hasShell && crownParasol != 0.0)
+                        step.y = math::jsMax(step.y, 0.0);
                     const double shootWant = math::jsMax(
                         conifer ? 0.009 * math::jsMin(1.0, h / 13.0)
                                 : 0.0011 * scale,
@@ -4404,13 +5984,36 @@ namespace engine::proctree::detail {
                         : nativeBoughs ? -0.055
                                        : 0.16,
                         conifer ? 0.49 : 0.0, false, nullptr, nullptr, nullptr, true);
-                    spray(shoot, cluster, light,
-                          (tipSpray ? 0.59
-                           : willow ? 1.86
-                           : p.shape == Shape::Redbud ? 0.32
-                                                      : 1.0) *
-                              (0.4 + 0.6 * tipScale),
-                          0.0, false, tipScale);
+                    const double parasol = crownParasol;
+                    if (parasol != 0.0 && m < static_cast<int>(shoots) - 2) continue;
+                    const bool trumpetParasol =
+                        strIs(p.species, "Trumpet Tree") && p.shape == Shape::Maple &&
+                        p.organ == Organ::Native;
+                    if (parasol != 0.0 || trumpetParasol) {
+                        const math::Vec3 point = shoot.pts.back();
+                        const double phase = leafRand() * 2.0 * math::kPi;
+                        const double count = math::jsRound(
+                            (parasol != 0.0 ? parasol : 6.0) * p.density *
+                            responseSpacing);
+                        for (int n = 0; n < static_cast<int>(count); n++) {
+                            const double aa = phase + 2.4 * n;
+                            math::Vec3 axis = radial(aa).addScaledVector(
+                                math::Vec3(0.0, 1.0, 0.0),
+                                0.73 - 0.24 * n + j() * 0.18 - crownSag);
+                            axis.normalize();
+                            const math::Vec3 side = radial(aa + math::kPi / 2.0);
+                            const double bs = scale * p.leafSize * (1.69 + 0.28 * j());
+                            blade(point, axis, side, bs, cluster, light, width);
+                        }
+                    } else {
+                        spray(shoot, cluster, light,
+                              (tipSpray ? 0.59
+                               : willow ? 1.86
+                               : p.shape == Shape::Redbud ? 0.32
+                                                          : 1.0) *
+                                  (0.4 + 0.6 * tipScale),
+                              0.0, false, tipScale);
+                    }
                     if (blossoms)
                         inflorescences(shoot, profile.flower.per,
                                        profile.flower.hasAlong ? profile.flower.along[0] : 0.88,
@@ -4490,10 +6093,43 @@ namespace engine::proctree::detail {
             foliage.pos, static_cast<size_t>(foliage.count) * 3u,
             static_cast<size_t>(bladeStride), h, canopyLeafScale * canopyLeafScale * 0.48);
         peelBark();
+        /* Tip faces after every grid: planar UV / tip normals, side ring untouched. */
+        for (const TipPending& tip : tipPending) {
+            const uint32_t tipStart = wood.count;
+            for (uint32_t s = 0; s <= tip.sides; s++) {
+                const uint32_t src = tip.rim + s;
+                const double px = static_cast<double>(wood.pos[3u * src]);
+                const double py = static_cast<double>(wood.pos[3u * src + 1u]);
+                const double pz = static_cast<double>(wood.pos[3u * src + 2u]);
+                const double ox = px - tip.center.x;
+                const double oy = py - tip.center.y;
+                const double oz = pz - tip.center.z;
+                const double uLocal =
+                    ox * tip.tipU.x + oy * tip.tipU.y + oz * tip.tipU.z;
+                const double vLocal =
+                    ox * tip.tipV.x + oy * tip.tipV.y + oz * tip.tipV.z;
+                math::Color tipFaceColor;
+                tipFaceColor.setRGB(
+                    static_cast<double>(wood.tint[3u * src]),
+                    static_cast<double>(wood.tint[3u * src + 1u]),
+                    static_cast<double>(wood.tint[3u * src + 2u]));
+                wood.vertex(math::Vec3(px, py, pz), tip.tipDir,
+                            tip.phase + uLocal / tip.tileHeight,
+                            tip.phase + vLocal / tip.tileHeight, tipFaceColor);
+                tipSources.push_back(src);
+                skin.resize(wood.count + 1u);
+                skin[wood.count - 1u] = src < skin.size() ? skin[src] : 0.0f;
+            }
+            for (uint32_t s = 1; s + 1u < tip.sides; s++)
+                wood.tri(tipStart, tipStart + s, tipStart + s + 1u);
+        }
         shadeCanopy(wood.pos, wood.tint, static_cast<size_t>(wood.count) * 3u, vox, h,
                     false);
         shadeCanopy(foliage.pos, foliage.tint,
                     static_cast<size_t>(foliage.count) * 3u, vox, h, false);
+        if (hasFruitSpec)
+            growFruit(foliage, p, profile, seed, fruitSpec, fruitTips, fruitLimbs, wood,
+                      fruitClusters);
     }
 
     void generateTree(const Recipe& p,
@@ -4530,12 +6166,19 @@ namespace engine::proctree::detail {
         model.crownRigLinks = &g.blades;
         model.leafFrames = leafFrames.data();
         model.coniferShoots = g.conifer;
-        model.anchorShoots = g.cards || g.waxPalm || g.feather || g.traveller ||
-                             g.joshua || g.dragon || g.quiver || g.puzzle || g.kauri ||
-                             g.yellowwood || g.quadrijuga ||
-                             strIs(p.species, "Andean Oak");
+        model.anchorShoots =
+            g.cards || g.waxPalm || g.feather || g.traveller || g.joshua ||
+            g.dragon || g.quiver || g.puzzle || g.kauri || g.yellowwood ||
+            g.quadrijuga || strIs(p.species, "Andean Oak") ||
+            (g.shrubProfileRec != nullptr &&
+             RecView{g.shrubProfileRec, ""}.flag("anchorShoots"));
         model.bladeStride = 0;
         model.bladeCols = 0;
+        if (g.fruitClusters.present) {
+            model.clusterGrids = &g.fruitClusters.grids;
+            model.clusterMounts = &g.fruitClusters.mounts;
+            model.bladeStride = static_cast<uint32_t>(g.bladeStride / 3.0);
+        }
         model.pairedLeaflets = g.waxPalm || g.feather;
         model.branchCards = nullptr;
         model.shrub = profile.shrubs.present;

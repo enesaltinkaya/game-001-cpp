@@ -479,6 +479,7 @@ namespace engine::proctree::detail {
         for (size_t i = 0; i < leaf.height.size(); i++) {
             leaf.orm[i * 4u + 3u] = clamp8(255.0 * sat(static_cast<double>(leaf.height[i])));
         }
+        if (fruitPatch(p, profile)) paintFruitPatch(leaf);
         out.leafWidth = leafN;
         out.leafHeight = leafN;
         out.leafRgba = std::move(leaf.albedo);

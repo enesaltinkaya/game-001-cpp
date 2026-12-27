@@ -46,7 +46,7 @@ namespace engine::proctree {
         } else if (recipe.asset == Asset::Nature) {
             const Profile* profile = profileFind(recipe.species);
             if (!profile || !profile->nature.present) return false;
-            detail::generateNature(recipe, *profile, seedClamped, lodFactors, out);
+            if (!detail::generateNature(recipe, *profile, seedClamped, lodFactors, out)) return false;
         } else {
             const Profile* profile = profileFind(recipe.species);
             if (!profile) return false;

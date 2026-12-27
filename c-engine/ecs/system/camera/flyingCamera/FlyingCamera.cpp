@@ -27,6 +27,10 @@ static char flyingCameraLoadStatus(char* activeOut);
 
 static char flying;
 static char flyingFrame;
+// Middle-mouse toggle: fly forward on her own, the camera's answer to the
+// player's auto-run.
+static char autoFly;
+static char prevMiddleMouse;
 static float flySpeed           = 1;
 static float flySpeedMultiplier = 5;
 static float sensitivity        = 2;
@@ -100,6 +104,16 @@ void flyingCameraInit(u32 cameraEntity) {
 }
 
 void flyingCameraPreUpdate(u32 cameraEntity) {
+    // Middle-mouse toggles auto-fly while flying (same gesture as the player's
+    // auto-run, but it drives the camera). Read every frame so the edge state
+    // never goes stale across flying on/off.
+    const char middleDown = windowSystemIsMiddleMouseDown();
+    if (flying && middleDown && !prevMiddleMouse) {
+        autoFly = !autoFly;
+        utils::info("flying camera: auto-fly %s", autoFly ? "on" : "off");
+    }
+    prevMiddleMouse = middleDown;
+
     // Capture mouse delta once per render frame so that the fixed-timestep
     // loop in flyingCameraUpdate can apply rotation correctly across
     // multiple iterations (relative mouse delta is destructive — calling
@@ -327,11 +341,13 @@ void checkKeyboardMovement(u32 cameraEntity) {
         glm_vec3_muladds(temp, -flySpeed * flySpeedMultiplier * utils::timer.dt, transform->pos);
     }
 
-    if (input.repeating[KEY_W]) {
+    if (input.repeating[KEY_W] || autoFly) {
         glm_vec3_muladds(direction, flySpeed * flySpeedMultiplier * utils::timer.dt, transform->pos);
     }
+    if (input.repeating[KEY_W]) autoFly = 0;  // manual forward takes over
 
     if (input.repeating[KEY_S]) {
+        autoFly = 0;  // W/S cancel auto-fly, like they cancel the player's auto-run
         glm_vec3_muladds(direction, -flySpeed * flySpeedMultiplier * utils::timer.dt, transform->pos);
     }
 
@@ -403,6 +419,7 @@ void toggleFlying(u32 cameraEntity) {
     char wasFlying  = flying;
     stutterTestMode = false;
     shimmerTestMode = false;
+    autoFly         = 0;
     flying          = !flying;
     flyingFrame     = flying;
 
@@ -440,6 +457,7 @@ void cameraReset(u32 cameraEntity) {
 
     stutterTestMode = 0;
     shimmerTestMode = 0;
+    autoFly         = 0;
     flying          = 0;
     scanMode        = 0;
     windowSystemShowCursor();
@@ -447,6 +465,7 @@ void cameraReset(u32 cameraEntity) {
 }
 
 void toggleShimmerTest(u32 cameraEntity) {
+    autoFly         = 0;
     flying          = 0;
     shimmerTestMode = !shimmerTestMode;
 
@@ -467,6 +486,7 @@ void toggleStutterTest(u32 cameraEntity) {
     // cameraReset(camera);
     // }
 
+    autoFly          = 0;
     flying           = 0;
     shimmerTestMode  = 0;
     stutterTestMode  = !stutterTestMode;
@@ -592,6 +612,7 @@ void flyingCameraLoadForGameplay(void) {
     if (!flyingCameraLoadStatus(&savedActive)) return;
 
     char wasFlying  = flying;
+    autoFly         = 0;
     flying          = savedActive;
     flyingFrame     = flying;
     stutterTestMode = 0;

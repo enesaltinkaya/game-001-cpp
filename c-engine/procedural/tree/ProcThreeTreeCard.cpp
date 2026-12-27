@@ -31,9 +31,7 @@ namespace engine::proctree::detail {
         void growCards(const Recipe& p, uint32_t seed, bool mesh, CardSource& src) {
             const uint32_t count = p.density > 0.0 ? planeLayoutCount(p.planes) : 0u;
             const double height = p.height * (std::strcmp(p.variant, "short") == 0 ? 0.58 : 1.0);
-            /* cutoutReach(species) is 1 for every shipped card species (no
-               wild-plans girdle override). */
-            const double width = height * p.spread;
+            const double width = height * p.spread * wildPlanCutoutReach(p.species);
             JsRandom rng(seed);
             const uint32_t phase = static_cast<uint32_t>(std::floor(rng() * 4.0));
             const bool meshInset = mesh; /* isPatchMesh: true only for closeup patches */

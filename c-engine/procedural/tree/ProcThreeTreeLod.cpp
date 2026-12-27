@@ -198,6 +198,17 @@ namespace engine::proctree::detail {
                 hasAnchors = true;
             }
 
+            const std::vector<LodGrid>* woodGrids = model.woodGrids;
+            std::vector<uint8_t> hosts(woodGrids ? woodGrids->size() : 0u, 0);
+            const double crystals =
+                std::min(1.0, 1.25 * std::pow(factor, 0.3)) * 100.0;
+            auto keepBranch = [&](uint32_t index) -> bool {
+                if (!woodGrids || index >= woodGrids->size()) return true;
+                const uint32_t level = (*woodGrids)[index].flags;
+                if (level > 15u) return static_cast<double>(level - 16u) <= crystals;
+                return !distant || level < 3u || hosts[index] != 0;
+            };
+
             if (model.woodGrids && !model.woodGrids->empty()) {
                 const std::vector<LodGrid>& wood = *model.woodGrids;
                 const std::vector<float>* rigLinks = model.woodRigLinks;
@@ -208,7 +219,6 @@ namespace engine::proctree::detail {
 
                 /* Retain the exact path that carries each drawn joint, even when
                    the artist grafted to a fine twig normally omitted at range. */
-                std::vector<uint8_t> hosts(wood.size(), 0);
                 if (model.branchSketch && strokes && rigLinks) {
                     for (uint32_t g = 0; g < strokes->size(); g++) {
                         if (!(*strokes)[g]) continue;
@@ -220,15 +230,6 @@ namespace engine::proctree::detail {
                         }
                     }
                 }
-
-                /* Crystal facets are ranked from 16 up.  Thin out the smallest
-                   crystals before touching any host or main crystal. */
-                const double crystals = std::min(1.0, 1.25 * std::pow(factor, 0.3)) * 100.0;
-                auto keepBranch = [&](uint32_t index) -> bool {
-                    const uint32_t level = wood[index].flags;
-                    if (level > 15u) return static_cast<double>(level - 16u) <= crystals;
-                    return !distant || level < 3u || hosts[index] != 0;
-                };
 
                 /* Two segments turn the crooked Polylepis forks into straight poles. */
                 const double forkRows = model.polylepis ? 6.0 : distant ? 2.0 : 3.0;
@@ -537,6 +538,23 @@ namespace engine::proctree::detail {
                         drupe.w = 4u;
                         addGrid(drupe, true);
                         offset += 45u;
+                    }
+                }
+            }
+            /* tree-fruit.js growFruit(): the seasonal cluster grids follow the
+               blade grids; each mount owns the grids appended while it grew. */
+            if (model.clusterGrids && model.clusterMounts) {
+                const std::vector<FruitMount>& mounts = *model.clusterMounts;
+                const std::vector<LodGrid>& grids = *model.clusterGrids;
+                for (size_t i = 0; i < mounts.size(); i++) {
+                    const FruitMount& site = mounts[i];
+                    /* Large fruit outlives the thin shoot that carried it. */
+                    if (site.keep || keepBranch(static_cast<uint32_t>(site.branch))) {
+                        const uint32_t endGrid =
+                            (i + 1u < mounts.size()) ? mounts[i + 1u].gridStart
+                                                     : static_cast<uint32_t>(grids.size());
+                        patchesAt(site.start, site.gridStart, endGrid, nullptr, false,
+                                  model.clusterGrids);
                     }
                 }
             }
