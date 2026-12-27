@@ -3,13 +3,19 @@
 _Extend the in-engine generator from the 40 shipped species + 100 minerals to
 the **whole** upstream catalog: 2,237 assets at v2.27.0._
 
-**Status:** Phases A–D are done. All 354 non-tree nature assets and all 571
-card assets are byte-exact: 241/241 non-country cards and 330/330 country
-cards. The full catalog smoke is **2,237/2,237 ok, 0 false, 0 crash**. All 229
-catalog shrubs are byte-exact. Fruit trees are **52/52 geometry byte-exact**,
-51/52 maps byte-exact; Whau flower tiles retain a small libm residual (279
-bytes, maxCh 14), like the shipped Golden Wattle/Coconut flower tiles. Phase E
-is next. The Paraná Pine core delta is byte-exact.
+**Status:** Phases A–F are done. All 354 non-tree nature assets, all 571
+card assets (241/241 non-country cards and 330/330 country cards) and all
+1,187 catalog trees and shrubs (958 trees + 229 shrubs) are byte-exact against
+the v2.27.0 reference. The full catalog smoke is **2,237/2,237 ok, 0 false,
+0 crash**. Fruit trees are **52/52 geometry byte-exact**, 51/52 maps
+byte-exact; Whau flower tiles retain a small libm residual (279 bytes,
+maxCh 14), like the shipped Golden Wattle/Coconut flower tiles. Phase F adds
+the mineral / crystal material branch to `azgaar_props` and wires a 4-mineral
+prop group (114 variant rows; mineral specimens render through the new
+material path). Scattering the catalog's minerals is opt-in
+(`ENGINE_AZGAAR_MINERALS`), because scattering new species is a game decision;
+the optional impostor / wind / shader-preset renderer extras were not built.
+The open questions in §5 are resolved or explicitly deferred.
 
 **Decision:** **full catalog** — every asset family is in scope, nothing is
 dropped. Order by dependency (below), but the target is all 2,237 assets
@@ -20,14 +26,19 @@ game wiring, QuickJS removal and minerals. Read its §2 (why the port is smaller
 than it looks), §6 (risks/quirks) and §8 (how the numbers are measured) first;
 the method there is reused for every parity step here.
 
-**Resume here:** Phase E (core deltas). Phase D is complete: all UK draw
-modules, all Czechia draw modules and all seven New Zealand `drawTussock`
-forms are ported. The generic `drawFlowers()` / `fieldLeaves()` / required
-`fieldHeads` path is done. Phase C is complete. The Paraná Pine core delta is
-also byte-exact. Start with the Wollemi Pine leaf-map review and the remaining
-core gaps listed in §3 Phase E. The full v2.27.0 checkout is
-`/tmp2/ptree-upstream`; `/tmp2/ptree2` is a partial checkout. Dump/generator
-scripts and reference sets live in `/tmp2`.
+**Resume here:** Phases A–F are complete. Phases A–E closed the generator port:
+all nature assets, all card assets (including the UK, Czechia and New Zealand
+country draw modules), the generic `drawFlowers()` / `fieldLeaves()` /
+`fieldHeads` path and the full tree/shrub catalog are done. The tree/shrub
+sweep is **1,187/1,187 ok** and the catalog smoke is **2,237/2,237 ok**. Phase F
+adds the mineral material path in the `azgaar_props` shader and a mineral prop
+group; the generator port and the Phase F render path are closed. Remaining
+work is optional renderer features (impostors, wind, shader presets) and the
+game decision on scattering catalog species. The full v2.27.0 checkout is
+`/tmp2/ptree-src2`; `/tmp2/ptree-upstream` and `/tmp2/ptree2` are partial/older
+copies. Reference sets and harnesses live in `/tmp2` (they can be wiped by
+cleanup; the `ref_*` directories and `/tmp2/catalog_compare.cpp` are the
+current set).
 
 ---
 
@@ -168,6 +179,9 @@ Acceptance: same harness over every country asset; all generate cleanly.
 
 ### Phase E — core deltas (the Phase 1 omissions)
 
+**Status: done.** All core gaps below are closed and the full tree/shrub
+catalog is byte-exact (1,187/1,187).
+
 Close the gaps that the 40 shipped species never hit (listed in
 `plans/proctree-port.md` Phase 1 log):
 
@@ -188,12 +202,27 @@ branches are in the reference parity set.
 
 ### Phase F — game-side rendering (separate from the generator)
 
+**Status: done (mineral material path; optional extras deferred).**
+
 - Mineral / crystal material: upstream has a dedicated `mineralShader`
   (translucency, metal, fresnel); `azgaar_props` is matte vegetation. First pass
   reuses the props shader with the painted albedo; a proper look needs a mineral
   material path (per-instance flag + second shader or a shader branch).
+  **Implemented** as a shader branch: per-variant flags in
+  `PropVariantRange` (`PROPS_VARIANT_FLAG_MINERAL` / `_PAGES` / `_FACETS`) plus
+  `mineralClarity` / `mineralMetal` / `mineralRough` pushed in `PropPushConstants`;
+  `azgaar_props.frag` ports the upstream crystal look (Fresnel reflections,
+  metal F0, gem body with UV palette cells, sun specular cap, roughness /
+  metalness written to the G-buffer material target). It uses the IBL
+  environment map when enabled, else the upstream studio-surround fallback
+  derived from the sun colour.
 - Optional, only if the renderer wants them: impostors, wind, shader presets.
+  **Not built** (deferred; no catalog asset needs them for rendering).
 - Scattering the new species is a game decision, not part of the port.
+  **Left opt-in**: the rock scatter has an `ENGINE_AZGAAR_MINERALS` fraction
+  (default 0 = unchanged rocks only; `0.12` = ~12% of geology placements are
+  mineral specimens); `ENGINE_AZGAAR_MINERAL_PREVIEW=x,y,z[,variant]` places one
+  specimen for close-up verification.
 
 ## 4. Risks and quirks
 
@@ -224,12 +253,16 @@ branches are in the reference parity set.
 1. Compact recipe table: **decided in Phase A** — compiled-in chunked text
    table (`ProcThreeTreeCatalog.cpp`), decoded lazily into `Recipe`/`Profile`
    vectors on first lookup.  No packed asset file in `pak_0` (see §6).
-2. How much of `plants/countries/` duplicates the general `plants/` paths — is
-   it pure data on top of Phase B/C, or does it need its own geometry code?
-3. Does the game ever scatter the full catalog, or is this a library the game
-   picks from? (Affects only Phase F, not the generator port.)
-4. `reducedLeafWriter` / `leafFrames` (lod.js): `Mesh` carries no leaf frames
-   today — add them, or keep the omission if nothing in the catalog needs it?
+2. **Resolved in Phase D:** `plants/countries/` is data plus thin draw modules on
+   top of the Phase B/C geometry/paint primitives; all 330 country cards are
+   byte-exact, so no separate geometry code is needed.
+3. **Resolved for Phase F:** the catalog stays a library the game picks from.
+   The props table carries the shipped species plus a 4-mineral mineral group;
+   scattering the rest of the catalog (including the mineral specimens) remains
+   an opt-in game decision (`ENGINE_AZGAAR_MINERALS`).
+4. **Resolved in Phase E:** the full tree/shrub catalog is byte-exact without
+   `reducedLeafWriter` / `leafFrames`, so the omission stays (nothing in the
+   catalog needs leaf frames).
 
 ## 6. Progress log
 
@@ -773,7 +806,7 @@ the shipped shrubs still pass via the existing paths.
   and `TERM=xterm ./scripts/run.sh play hidden log 8000` boots cleanly with
   `48 cached, 0 generated` and `variant table built: 110 rows`.
 
-### Phase D — country draws (in progress)
+### Phase D — country draws (done)
 
 - **Country reference inventory rebuilt.** `/tmp2/classify_countries.mjs` writes
   `country_inventory.json` and `country_groups.txt`: 330 country card assets,
@@ -1047,4 +1080,169 @@ the shipped shrubs still pass via the existing paths.
   `/tmp2/ref_cards` **571 ok / 0 fail**. `/tmp2/catalog_smoke` reports
   **2,237 ok / 0 false / 0 crash**. `TERM=xterm ./scripts/build.sh` succeeds,
   and `TERM=xterm ./scripts/run.sh play hidden log 8000` boots cleanly with
-  `48 cached, 0 generated` and `variant table built: 110 rows`. Next: Phase E.
+  `48 cached, 0 generated` and `variant table built: 110 rows`.
+
+### Phase E — core deltas (done)
+
+- **Wollemi Pine complete.** Fixed the ranked-spray row selection in
+  `ProcThreeTreeConifer.cpp`: ranked layouts emit three rows, while rope layouts
+  emit five. The four-case branchlet reference now passes **4/4**, including
+  Wollemi geometry, bark and leaf maps.
+- **Full tree/shrub reference sweep rebuilt.** `/tmp2/gen_tree_cases.mjs` and
+  `/tmp2/catalog-ref.mjs` produced `/tmp2/ref_trees_shrubs` for all 958 trees and
+  229 shrubs. Parity is **804 ok / 383 fail**; all **229/229 shrubs** remain
+  byte-exact. `/tmp2/compare_trees_shrubs_gum_final.log` has the current report.
+- **Gum bark ported.** `ProcThreeTreeBark.cpp` now includes all 16 `gumSkin`
+  records and `shedBark()` styles (sheet/spots/powder/gallery), plus gum scar
+  shaping and paint tint. Scribbly Gum's 1024² gallery mask uses the upstream
+  seeded RNG. All 16 focused bark maps are byte-exact.
+- **Complete foliage profile data.** New generated
+  `ProcThreeTreeProfileData.cpp` contains 493 `profileExtra` records with all
+  non-base `foliageProfile()` fields, including `gumBlade`, `gumJuvenile`,
+  `gumWax`, `adultLength` and the original preset leaf size. It is loaded before
+  the older partial tables by `ProcThreeTreePlantTable.cpp`.
+- **Gum foliage and scaffold complete.** `ProcThreeTreeLeaves.cpp` ports
+  `gumBranchlet()` and adult spray stamping; `ProcThreeTreeGrow.cpp` ports the
+  separate gum random stream, leader/foliage placement, reduced gum forks,
+  gum-specific shoot axes, spray scale and ring-radius/UV rules. All **16/16
+  focused gum cases** pass at the raw source plan and at **0.06 / 0.0025 /
+  0.001** LODs, with byte-exact bark and leaf maps.
+- **Validation:** branchlets **4/4**, Paraná Pine **1/1**, cards **571/571**,
+  catalog smoke **2,237 ok / 0 false / 0 crash**. `TERM=xterm ./scripts/build.sh`
+  succeeds with only the known Mineral warnings. `TERM=xterm ./scripts/run.sh
+  play hidden log 8000` boots with **48 cached, 0 generated** and **110 rows**.
+  Next: the remaining habit, bark, leaf-shape and LOD gaps listed in §3 Phase E.
+- **Tree/shrub sweep progress (1,115 ok / 72 fail; shrubs 229/229).** Rebuilt
+  the wiped `/tmp2` tooling first: regenerated `/tmp2/catalog-ref.mjs` (the
+  upstream v2.27.0 reference dumper for `grow()`/`createMeshLOD()`/`generateMaps()`)
+  and `/tmp2/catalog_compare.cpp`, and regenerated `/tmp2/ref_trees_shrubs`
+  (1,187 cases) from `/tmp2/cases_trees_shrubs.json`; the new dump matches a
+  surviving Kōhūhū reference bin byte-for-byte. Closed the following core deltas:
+  - **Orchard fruit blades:** ported the `fruit` shoot-tip blade block and the
+    custom-organ (`extra`) blade conversion; all 9 catalog apple/citrus trees
+    (Apple Tree, Sweet Orange, Lemon, Peach, Pear, Avocado, Almond, Apricot,
+    Sweet Cherry) and Surinam Cherry now pass; Eastern Redbud and Golden Chain
+    Tree pass via the new `flowers()` crowns (redbud/raceme mixed flowers).
+  - **Conifer branchlet plans:** ported `cordShoot`/`fernShoot` (Silver Pine,
+    Kawaka, Pāhautea) and the three NZ giant bark skins (Kawaka, Pāhautea,
+    Hall’s Tōtara); Kōhūhū leaf map via `paintSprigs`.
+  - **NZ giant flowers / sprays:** ported `openShoots()` (`outer`/`crest` crown
+    blossom placement), `wood`/`trunk` inflorescences, the NZ `paintSprig`
+    spray painter and twig-bark colour in `SprayStamp`; Rewarewa, Taraire,
+    Hīnau, Kāmahi, Kohekohe, Houhere, Ribbonwood, Marbleleaf, Wineberry,
+    Kōtukutuku, Five Finger, Patē, Kāpuka, Puka, Tarata, Star Magnolia and
+    several tree-flower trees now pass. Southern Rātā passes; Northern Rātā
+    retains a roof-rope/tint residual.
+  - **Palm/fern core:** generated `ProcThreeTreeFrondData.cpp` (39 frond
+    records) and set `palm`/`fanPalm`/`feather` from the catalog shape/frond
+    data; ported cane bark skin, palm trunk radial profiles, feather/canes
+    leaders, feather-palm `frond` paint and supportsSurfaceRoots shape gates.
+    Most catalog palms now pass (Moriche, Caranday, Tahina, Satranala, Doum,
+    Bismarck, California Fan, Coconut, Date, Canary Island Date, Cuban Royal,
+    Windmill, Queen, Heart of Palm, Licuri, Jelly, Golden Cane, Madagascar Cane,
+    Baron’s, Majesty, Ravenea, Tahina, etc.); Quindío Wax Palm and
+    Açaí pass via waxPalm/frond handling. Ported `growThorns` (Peach Palm,
+    Bactris major, Knob Thorn, Small Knobwood, Sacred Coral Tree, Ceiba
+    insignis), `spikeTrunk` (Sandbox Tree), mangrove/stilt roots and pillars.
+  - **Habit/arm helpers:** ported `whorl`, `dragonBranch`, `yuccaArm`,
+    `aloeFork`, `rosette`, babul spines/plume sprays, Norfolk araucaria and
+    Traveller petioles; Monkey Puzzle, Dragon’s Blood Tree, Joshua Tree,
+    Cabbage Tree, Quiver Tree, all Cabbage Tree relatives, Cussonia, Forest
+    Big-leaf, Large-leaved Dragon Tree, Norfolk Island Pine, Babul, Doum Palm,
+    Cannonball Tree and Witch-Hazel/… now pass.
+  - **Bark/leaf paint:** ported cane bark, bark spine/twig colour, `paintSprigs`
+    leaf spray map and the `SprayStamp` bark path.
+
+  **Phase E complete — all 1,187 catalog tree/shrub cases byte-exact.**
+
+  Closed the remaining 72 tree failures:
+  - **Peel ribbons and bark sculptors.** `peelBark()` now ports the gum ribbon
+    path from `peeling.js` (`gum = aussieForm && adultLength > 0 && !paper &&
+    !shag`: drop/twist rng draws, lift, gum shade, `ring()` vertex placement)
+    and `ProcThreeTreeBark.cpp` gains the species-specific `structure()`
+    branches (warty cork `Operculicarya pachypus`, Hackberry cork warts,
+    Shagbark/Shellbark Hickory plates, Tamboti/American Persimmon block), the
+    tessellated block bypass for Red Bloodwood/Marri, the Cavanillesia girdle
+    marks, and `barkSettings` (Ant Tree shaggy→mottled, Dahurian Birch
+    scroll→mottled) routed into `skirtTrunk` (its declaration is now in
+    `ProcThreeTreeInternal.h`). Closed the eucalypt peel group (Mountain Ash,
+    Tasmanian Blue Gum, Red Stringybark, Manna Gum, Alpine Ash, Messmate,
+    Tallowwood, Sydney Blue Gum, Candlebark, Brown Stringybark,
+    Narrow-/Broad-leaved Peppermint, Red/Yellow Tingle, Rough-barked Apple),
+    plus Red Bloodwood, Marri, Shagbark/Shellbark Hickory, Hackberry,
+    American Persimmon, Tamboti, Operculicarya pachypus, Cavanillesia
+    platanifolia, Ant Tree and Dahurian Birch.
+  - **Sprig/twigs foliage geometry.** `gumSprayScale` now uses `sprig.span`
+    when present and non-spray blades scale by `sprig.span / twigs`; added
+    the `crownForm.plates` blade-axis flatten/twist rule. Closed Red/Hard/
+    Black/Mountain Beech, Tānekaha, Northern Rātā.
+  - **NZ drawn crowns.** Ported `coastCrowns` `ferox`, `kanuka` and `neinei`
+    plus `bendBlade` (last-blade grid arc, channel fold, dead-pinna UV/tint
+    remap). Closed Toothed Lancewood, Kānuka, Mountain Neinei.
+  - **Core habit/scaffold deltas.** Ported the `quadrijuga` limb bend and
+    highest-bough heading, `jujube`/`hingot` shoot step, crown `bole` swell
+    for UV loops (baobabs, Ceiba, Madagascar Bottle Tree), Hippo Fig pillar
+    roots, Indian Banyan prop roots (with the JS `props` stream aliased to
+    `rng`), Bald Cypress knees and flare decay (11 vs 20), Water Tupelo
+    swelling flutes, Traveller’s paddle blade distortion, Dwarf Apple
+    `gumJuvenile`/`gumWax` (removed a stale reset), Ginkgo fan group-4
+    blades, Serviceberry season-free raceme head, and the remaining
+    `paintLeaves` branches (`cleft` bilobed aperture, bilobed `splitTip`,
+    `basalRibs` venation) plus `paintBrush` paperbark spray.
+  - **Tree ferns.** Ported `growTreeFern()` (`arc`, `rod`, `pinnae`,
+    `tintRows`, dead fronds, Kātote ribs, stubs, koru fiddleheads) and
+    `treeFernBark()` (Mamaku hex scars, Whekī/Whekī-ponga/Kātote root mat).
+    Closed Mamaku, Whekī, Whekī-ponga, Kātote.
+  - **Nīkau crownshaft.** Added `shaftRadius` radial profile, UV fold and
+    `shaftTint` colour plus `feather.trunk` stem height; closed Nīkau.
+  - **Validation:** `/tmp2/catalog_compare /tmp2/ref_trees_shrubs` reports
+    **1,187 ok / 0 fail** (229/229 shrubs, 958/958 trees). Focused sets
+    `ref_babul` 5/5, `ref_dragon` 17/17, `ref_kohuhu` 1/1, `ref_mang` 10/10,
+    `ref_nz` 32/32, `ref_palm` 68/68, `ref_sub` 6/6, `ref_tiny` 4/4.
+    Full catalog smoke (`recipeList()`, 2,237 assets): **2,237 ok / 0 false /
+    0 crash**. `TERM=xterm ./scripts/build.sh` clean with no warnings;
+    `TERM=xterm ./scripts/run.sh play hidden log 8000` boots cleanly
+    (`48 cached, 0 generated`, `variant table built: 110 rows`).
+  - Note: `/tmp2/ptree-full` was wiped again mid-session; upstream was
+    re-cloned to `/tmp2/ptree-src2` (v2.27.0, commit `1f01a07`,
+    `npm install --no-save three@0.187.0`). Reference sets in `/tmp2/ref_*`
+    survived. `/tmp2/smoke.cpp` is the `recipeList()` smoke source.
+
+### Phase F — done (mineral material path)
+
+- **Engine props pass.** `PropVariantRange` gained the per-variant material
+  flags (`PROPS_VARIANT_FLAG_MINERAL`, `_MINERAL_PAGES`, `_MINERAL_FACETS`) and
+  `mineralClarity` / `mineralMetal` / `mineralRough` fields.
+  `PropPushConstants` grew to 64 B (static-asserted; mineral fields + flags)
+  and every colour/prepass push now comes from `propsPushFromVariant()`.
+  `azgaar_props.vert` / `azgaar_props.frag` declare the matching push block.
+- **Mineral material branch** (`azgaar_props.frag`): `mineralSky()` ports the
+  upstream studio surround, using the IBL environment map when enabled and the
+  `mineralSky` window/top pattern from the sun colour otherwise. The mineral
+  branch ports `minerals/shader.js`: clarity / pages gem mask, Fresnel specular
+  with metal F0, refracted gem body with facet palette cells, GGX sun highlight
+  with the upstream `.55/(.55+peak)` cap, diffuse attenuation by the gem term,
+  and `outMaterial` writing the look's roughness/metallic (SSR/composite see
+  it). Vegetation/rock/building variants keep the old matte path.
+- **Game wiring.** `AZGAAR_PROP_MINERAL` (id 30, `AZGAAR_PROP_COUNT` 31) plus a
+  mineral `kSpeciesGroups` entry with four catalog minerals across the layouts:
+  Clear Quartz Cluster (cluster, crystal pages/facets), Amethyst Cluster
+  (druse), Pyrite Cubes (mass, metal) and Malachite (botryoid, massive).
+  Seeds `1601/1612/1623/1634`; they reuse the rock LOD plan (`kind="rock"`).
+  `propsMineralMaterial()` derives the flags/material scalars from
+  `mineralFind()` using the upstream `mineralUniforms()` rules
+  (`pages = !(solid|botryoid)`, `facets = !(whole|balls|nodule|puff)`) and
+  fills each variant row. Scatter arrays add a 1.0 m min distance, 0.25 solid
+  factor, 400 m cull cap and density 0. `ENGINE_AZGAAR_MINERALS` (default 0)
+  optionally replaces a fraction of rock placements with specimens;
+  `ENGINE_AZGAAR_MINERAL_PREVIEW=x,y,z[,variant]` places one near the camera
+  for a close-up.
+- **Validation:** `TERM=xterm cmake --build build --target c-game` clean;
+  `TERM=xterm SKIP_NAVMESH=1 ./scripts/build.sh` compiles and packs the shaders
+  cleanly. Cold boot generated the 4 mineral variants in 74 ms and logged
+  `variant table built: 114 rows`; warm boot logs `52 cached, 0 generated` and
+  boots cleanly (`./scripts/run.sh play hidden log 8000`). Hidden close-up
+  screenshots of variants 0/2/3 show the expected crystal look (quartz facets,
+  golden metallic pyrite, glossy malachite). The catalog smoke remains
+  **2,237 ok / 0 false / 0 crash**; shipped-species generation is unchanged
+  (the mineral group only adds rows).
