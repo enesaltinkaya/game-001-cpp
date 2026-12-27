@@ -944,6 +944,34 @@ static const PropVariantRange* findVariant(u32 species, u32 variant) {
     return nullptr;
 }
 
+// Impostor bake source (Phase 0): resolves one variant row to the live mesh
+// arena.  Render-thread only, callers must not hold the returned buffers past
+// a mesh append (the arena retires the old buffers).
+bool vulkanAzgaarPropsGetVariantMesh(u32 species, u32 variant, PropsVariantMesh* out) {
+    if (!out) return false;
+    utils::threadLock(&uploadLock);
+    if (!meshVbo.buf || !meshIbo.buf) {
+        utils::threadUnlock(&uploadLock);
+        return false;
+    }
+    const PropVariantRange* v = findVariant(species, variant);
+    if (!v || v->indexCount == 0) {
+        utils::threadUnlock(&uploadLock);
+        return false;
+    }
+    out->vbo         = &meshVbo;
+    out->ibo         = &meshIbo;
+    out->indexOffset = v->indexOffset;
+    out->indexCount  = v->indexCount;
+    for (u32 c = 0; c < 3; c++) {
+        out->boundsMin[c] = v->boundsMin[c];
+        out->boundsMax[c] = v->boundsMax[c];
+    }
+    out->roughness = (v->flags & PROPS_VARIANT_FLAG_MINERAL) ? v->mineralRough : 0.9f;
+    utils::threadUnlock(&uploadLock);
+    return true;
+}
+
 // Shadow casters that cannot contribute a visible shadow: ground-level cards
 // (grass, reed, flowers) and knee-high understory shrubs.  Their shadow is
 // sub-texel in the cascade maps and they are drawn in large numbers.

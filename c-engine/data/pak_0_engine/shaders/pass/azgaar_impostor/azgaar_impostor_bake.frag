@@ -1,0 +1,62 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_ARB_shading_language_include : enable
+
+// ── Azgaar impostor bake fragment shader (plans/proctree-impostors.md Phase 0) ──
+// Writes the surface channels of one baked impostor atlas tile instead of a
+// lit colour (the draw-time relight happens later):
+//   attachment 0  albedo RGB + coverage A   (RGBA8_SRGB)
+//   attachment 1  object-space normal XY    (RGBA8_UNORM, xy*0.5+0.5, Z rebuilt at draw time)
+//   attachment 2  linear depth + roughness  (RGBA8_UNORM, R = depth, G = roughness)
+
+layout(location = 0) in vec3 inNormal;
+layout(location = 1) in vec2 inUV;
+layout(location = 2) flat in uint inTexId;
+layout(location = 3) in vec3 inVertColor;
+layout(location = 4) in float inDepth;
+
+layout(push_constant) uniform BakePush {
+    mat4  viewProjection;
+    vec4  center;
+    vec4  viewFwdRadius;
+    float roughness;
+    float pad0;
+    float pad1;
+    float pad2;
+} pc;
+
+layout(location = 0) out vec4 outAlbedoCoverage;  // albedo rgb, coverage a
+layout(location = 1) out vec4 outNormalXY;        // normal xy encoded (ba unused)
+layout(location = 2) out vec4 outDepthRoughness;  // depth r, roughness g (ba unused)
+
+#include "../../includes/globalset.shader"
+
+void main() {
+    vec3 albedo;
+    if (inTexId != 0xFFFFFFFFu) {
+        vec4 tex = texture(sampler2D(textures[nonuniformEXT(inTexId)],
+                                     samplers[SAMPLER_LINEAR]), inUV);
+        // Alpha cutout for leaf cards: the same hard 0.5 test azgaar_props.frag
+        // uses, so the baked silhouette matches the mesh tier.
+        if (tex.a < 0.5) discard;
+        // Identity tint at bake time: per-instance biome tint is applied at
+        // draw time, so the atlas stores the untinted base colour.
+        albedo = tex.rgb;
+    } else {
+        // Procedural (untextured) parts carry their colour in the vertex.
+        albedo = inVertColor;
+    }
+
+    vec3 N = normalize(inNormal);
+    // The bake pipe is double-sided (like azgaar_props): store the outward
+    // normal of the visible surface on back faces.
+    if (!gl_FrontFacing) N = -N;
+
+    vec2 enc = clamp(N.xy, vec2(-1.0), vec2(1.0)) * 0.5 + 0.5;
+
+    outAlbedoCoverage = vec4(albedo, 1.0);
+    outNormalXY       = vec4(enc, 0.0, 0.0);
+    outDepthRoughness = vec4(inDepth, pc.roughness, 0.0, 0.0);
+}

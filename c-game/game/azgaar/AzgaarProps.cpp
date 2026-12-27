@@ -9,6 +9,7 @@
 #include "ecs/system/transform/TransformComponent.h"
 #include "ecs/Ecs.h"
 #include "renderer/vulkan/pass/azgaar_props/VulkanAzgaarPropsPass.h"
+#include "renderer/vulkan/pass/azgaar_impostor/VulkanAzgaarImpostorPass.h"
 #include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
 #include "renderer/vulkan/resources/VulkanResourceManager.h"
 #include "procedural/tree/ProcThreeTree.h"
@@ -35,6 +36,10 @@ namespace game {
     static u32 g_treeVariantLimit = 8;             // variant pool size, capped by kTreeVariants
     static bool g_runtimeTextured[AZGAAR_PROP_COUNT];
     static bool g_propsDebug;
+    static bool g_impostorsEnabled;
+    static u32  g_impostorGrid = 3;
+    static u32  g_impostorTile = 96;
+    static char g_impostorDumpPrefix[128];
 
     // ── Grass card textures ─────────────────────────────────────────────────────
     // Grass is rendered as crossed alpha-tested cards ("planes with a transparent
@@ -4112,6 +4117,71 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         engine::vulkanResourceSetAzgaarPropsData(&data);
     }
 
+    // ── Impostor prototype switches (plans/proctree-impostors.md) ────────────
+    // ENGINE_AZGAAR_IMPOSTORS=1 enables the Phase 0 bake prototype (draw path
+    // not wired yet); ENGINE_AZGAAR_IMPOSTOR_DEBUG=1 dumps the channel atlases
+    // to /tmp2; ENGINE_AZGAAR_IMPOSTOR_PRESET selects the view grid/tile size
+    // ("<grid>x<grid>@<tile>", default 3x3@96).
+    static void propsReadImpostorConfig(void) {
+        g_impostorsEnabled = false;
+        if (const char* env = getenv("ENGINE_AZGAAR_IMPOSTORS")) {
+            g_impostorsEnabled = *env && atoi(env) != 0;
+        }
+        g_impostorGrid = 3;
+        g_impostorTile = 96;
+        if (const char* preset = getenv("ENGINE_AZGAAR_IMPOSTOR_PRESET")) {
+            unsigned g1 = 0, g2 = 0, t = 0;
+            if (sscanf(preset, "%ux%u@%u", &g1, &g2, &t) == 3 && g1 == g2 && g1 >= 1 && t >= 4) {
+                g_impostorGrid = g1 < 16u ? static_cast<u32>(g1) : 16u;
+                g_impostorTile = t < 1024u ? static_cast<u32>(t) : 1024u;
+            } else {
+                utils::warn("azgaarProps: ignoring bad ENGINE_AZGAAR_IMPOSTOR_PRESET '%s'", preset);
+            }
+        }
+        g_impostorDumpPrefix[0] = 0;
+        if (const char* dbg = getenv("ENGINE_AZGAAR_IMPOSTOR_DEBUG")) {
+            if (*dbg && atoi(dbg) != 0) {
+                snprintf(g_impostorDumpPrefix, sizeof(g_impostorDumpPrefix), "/tmp2/impostor");
+            }
+        }
+    }
+
+    // Phase 0 (plans/proctree-impostors.md): put the per-LOD triangle counts of
+    // one tree group (conifer: near / far / far2) on record, so the impostor
+    // card can be compared against the far2 mesh it replaces.
+    static void propsLogImpostorLodTris(void) {
+        static const u32 lodSpecies[3] = {
+            AZGAAR_PROP_CONIFER, AZGAAR_PROP_CONIFER_FAR, AZGAAR_PROP_CONIFER_FAR2};
+        static const char* lodNames[3] = {"near", "far", "far2"};
+        u64 total[3]    = {0, 0, 0};
+        u64 variant0[3] = {0, 0, 0};
+        u32 variantCount = 0;
+        for (const engine::PropVariantRange& v : g_variantTable) {
+            for (u32 r = 0; r < 3; r++) {
+                if (v.species != lodSpecies[r]) continue;
+                total[r] += v.indexCount / 3u;
+                if (v.variant == 0) variant0[r] = v.indexCount / 3u;
+                if (r == 0) variantCount++;
+            }
+        }
+        utils::info("azgaarProps: impostor LOD tris (conifer variant 0): %s=%llu %s=%llu %s=%llu",
+                    lodNames[0],
+                    static_cast<unsigned long long>(variant0[0]),
+                    lodNames[1],
+                    static_cast<unsigned long long>(variant0[1]),
+                    lodNames[2],
+                    static_cast<unsigned long long>(variant0[2]));
+        utils::info("azgaarProps: impostor LOD tris (conifer %u variants total): "
+                    "%s=%llu %s=%llu %s=%llu",
+                    variantCount,
+                    lodNames[0],
+                    static_cast<unsigned long long>(total[0]),
+                    lodNames[1],
+                    static_cast<unsigned long long>(total[1]),
+                    lodNames[2],
+                    static_cast<unsigned long long>(total[2]));
+    }
+
     // ── Lifecycle ─────────────────────────────────────────────────────────────
 
     void azgaarPropsInit(const AzgaarWorld* world) {
@@ -4163,6 +4233,24 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         buildAllMeshes(g_variantTable, variantCount, vCount, vCap, iCount, iCap, verts, idx);
         engine::vulkanAzgaarPropsSetMeshes(verts.data(), vCount, vCap, idx.data(), iCount, iCap);
         engine::vulkanAzgaarPropsSetVariants(g_variantTable.data(), variantCount);
+
+        // Phase 0 impostor prototype: queue one shipped conifer variant for an
+        // offscreen atlas bake once the variant table is live.
+        propsReadImpostorConfig();
+        if (g_impostorsEnabled) {
+            propsLogImpostorLodTris();
+            engine::vulkanAzgaarImpostorRequestBake(
+                AZGAAR_PROP_CONIFER,
+                0,
+                g_impostorGrid,
+                g_impostorTile,
+                g_impostorDumpPrefix[0] ? g_impostorDumpPrefix : nullptr);
+            utils::info("azgaarProps: impostor bake queued (conifer variant 0, %ux%u @ %upx%s)",
+                        g_impostorGrid,
+                        g_impostorGrid,
+                        g_impostorTile,
+                        g_impostorDumpPrefix[0] ? ", dump to /tmp2" : "");
+        }
 
         // Give the pass' per-tile frustum cull a Y range that covers this world's
         // terrain (its default [-20, 40] m wrongly culls whole tiles whenever the

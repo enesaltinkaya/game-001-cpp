@@ -4,7 +4,10 @@ _Add far-distance impostor cards to `azgaar_props`: bake multi-view atlases from
 the already-generated tree variants at runtime, compress them with BC formats,
 cache them on disk, and draw cards past the mesh LOD tiers._
 
-**Status:** proposed — nothing built yet. Phase 0 not started.
+**Status:** Phase 0 done — the offscreen bake pass renders one shipped conifer
+variant into a 3 × 3 @ 96 atlas (9/9 tiles filled, 12.25 ms one-shot bake) and
+the per-LOD triangle counts are on record. Phase 1 (BC compression + atlas
+cache) not started; Phase 2 card draw path not wired.
 
 **Related:** `plans/proctree-catalog.md` (Phases A–F done; impostors are listed
 there as a deferred renderer extra: "optional, only if the renderer wants them:
@@ -26,8 +29,11 @@ Trees are rendered as real procedural meshes with three LOD tiers today
 - dithered cross-fade band `PROPS_LOD_FADE` = 12 m, hysteresis margin 24 m,
 - per-species cull caps `kCullDist`: trees 800 m, grass/reed/flower/cactus
   400 m, shrub 180 m, rocks 500 m, buildings/landmarks 2000 m,
-- variant pool `kTreeVariants` = 32 per species (48 cached variants in the
-  current shipped table + 4 minerals; 114 variant rows).
+- variant pool cap `kTreeVariants` = 32 per species, active pool
+  `g_treeVariantLimit` = 8 (`AzgaarProps.cpp:35, 4146`; env
+  `ENGINE_PROCTREE_VARIANTS`); tree groups hold 8 (conifer, deciduous) or 4
+  (acacia, palm, dead_tree) variants. The shipped table logs `52 cached,
+  0 generated` and `variant table built: 114 rows`.
 
 An **impostor** replaces the distant mesh with one or more textured quads. The
 atlas is baked once from the generated variant mesh (a grid of views around the
@@ -78,9 +84,12 @@ From `docs/guides/impostors.md` (v2.27.0):
 
 ### 3.1 Bake (GPU, runtime)
 
-- **Input:** the variant mesh already generated and cached in `cache/trees/`
-  (`kTreeGeneratorVersion`-keyed), plus its bark/leaf texture ids. No geometry
-  regeneration; the bake only renders the existing mesh.
+- **Input:** the variant's **near-LOD** sub-range of the merged props mesh
+  arena (the same mesh already generated and cached in `cache/trees/`,
+  `kTreeGeneratorVersion`-keyed), plus its bark/leaf texture ids. No geometry
+  regeneration; the bake only renders the existing mesh. The arena grows and
+  retires buffers on a grow (`retireMeshFlush`), so the bake reads the live
+  arena on the render thread, never a buffer captured by a job.
 - **Pass:** a new offscreen bake pass that reuses the `azgaar_props` vertex
   layout and mesh buffers, plus a bake fragment variant that writes surface
   channels (albedo RGB, coverage/alpha, object-space normal XY, depth,
@@ -102,18 +111,23 @@ From `docs/guides/impostors.md` (v2.27.0):
 
 ### 3.2 Atlas + memory budget
 
-- **Presets:** start with `3 × 3 @ 96` nearest view (0.63 MiB RGBA, ~0.2 MiB
+- **Presets:** start with `3 × 3 @ 96` nearest view (~1 MiB RGBA, ~0.24 MiB
   compressed) for distant forest; add `5 × 5 @ 192` hemispherical blend for a
   closer impostor switch, and `9 × 9 @ 256` octahedral only if flying cameras
   need underside views.
-- **Variant budget:** bake lazily per (species, variant); only far-tier variants
-  get an atlas (target 1–4 per species, not all 32). LRU evict species/variants
-  outside the view range.
+- **Variant budget:** bake lazily per (species, variant). With the default
+  `g_treeVariantLimit` = 8 the tree groups hold 28 atlases (conifer 8,
+  deciduous 8, acacia 4, palm 4, dead_tree 4): `3 × 3 @ 96` holds all 28 in
+  ~7 MiB, `5 × 5 @ 192` needs ~74 MiB and is already over the 64 MiB default.
+  So either the preset fits the whole pool, or a rule says which variants get a
+  blended atlas (e.g. the 4 authored seeds per species; the extra seeds reuse
+  the nearest of them). LRU evict species/variants outside the view range, and
+  make an evicted variant fall back to its far2 mesh row — never just vanish.
 - **Memory cap:** default budget via `ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB` (start
   ~64 MiB); log per-atlas and total bytes; never exceed the budget silently.
 - **Layout:** tile padding 1–4 px; tile origins and sizes multiples of 4 (BC
-  block alignment); no mip chain across tile borders (sample one level or build
-  tile-local mips).
+  block alignment); no mip chain across tile borders — build tile-local mips in
+  the bake and sample inside the tile.
 
 ### 3.3 BC compression
 
@@ -132,22 +146,56 @@ Planned channel layout:
 |---|---|---|---|
 | albedo RGB + coverage A | 4 B/px | BC7: 1 B/px | 4× |
 | normal XY (Z reconstructed in shader) | 4 B/px | BC5: 1 B/px | 4× |
-| depth / roughness | 4 B/px | BC4: 0.5 B/px | 8× |
+| depth + roughness (RG) | 4 B/px | BC5: 1 B/px | 4× |
 
-`5 × 5 @ 192` drops from ~7.0 MiB RGBA to ~2.3 MiB; `3 × 3 @ 96` from 0.63 MiB
-to ~0.2 MiB. Dozens of far variants then fit in a few MiB.
+One BC4 holds a single channel, so depth and roughness cannot share one BC4.
+The three viable packings all cost 3 B/px:
+
+- BC5 (depth, roughness) — 1 B/px;
+- two BC4s (depth, roughness) — 0.5 + 0.5 B/px;
+- roughness in BC7 alpha and coverage in its own BC4 — 1 + 0.5 + 1 + 0.5 B/px.
+
+`5 × 5 @ 192` (960² px) is three BC textures at 3 B/px = ~2.6 MiB, against
+10.5 MiB for three RGBA8 textures (upstream's ~7.0 MiB figure counts their two
+textures only); `3 × 3 @ 96` is ~0.24 MiB against ~1 MiB uncompressed. A 64 MiB
+budget then holds about 24 `5 × 5 @ 192` atlases, and all 28 tree atlases fit
+at `3 × 3 @ 96` in ~7 MiB.
 
 Caveats to verify:
 
+- **Encoder: the full libktx is already built, but the read-only one is
+  linked.** `c-game/CMakeLists.txt:30` links `libktx_read.a` (755 symbols, no
+  `ktxTexture2_CompressBasis`), and `utils::imageLoad` only decodes. The full
+  `libktx.a` sits beside it for both platforms (linux 1028 / win 1351 symbols)
+  and exports `ktxTexture2_CompressBasis`, `CompressBasisEx` and
+  `ktxTexture2_WriteToNamedFile/WriteToMemory`. Swapping that one link line
+  gives the Basis encode + KTX2 write path with no new dependency (static lib,
+  unused objects are dropped). `libktx_read.a` already has the writers, which
+  covers the uncompressed debug mode. Fall back to a small CPU BC7/BC5/BC4
+  encoder only if Basis encode time or BC7 alpha quality is unacceptable.
+- **Upload format and mips.** The baked blocks upload with `image.vkFormat` set
+  and prebuilt mip sizes. `vulkanLoadTexture` builds mips with a blit when
+  `genMips` is set (`VulkanImage.cpp:581`), and a blit chain cannot stay
+  block-aligned (`96 → 48 → 24 → 12 → 6 → 3` is not all multiples of 4) — pass
+  `genMips = false` and ship **tile-local mips built by the bake**. A single
+  level is not an option: a 96 px tile sampled at 800 m aliases, and TSR/TAA
+  cannot recover 1-texel tree detail.
+- **sRGB comes from the KTX2 header.** With `image.vkFormat` set,
+  `vulkanLoadTexture` skips the `nonColor` branch (`VulkanImage.cpp:544-556`).
+  The albedo atlas must be `BC7_SRGB`; normal/depth/roughness atlases must be
+  `*_UNORM`.
 - BC7 alpha precision is mode-dependent — test dithered cutout thresholds; if
   they are noisy, move coverage to its own BC4 and keep BC7 for RGB.
 - BC4 8-bit depth can band in parallax reconstruction; upstream stores 8-bit
   depth too, but test at the LOD switch distance. BC6H (+ HDR radiance) only if
   we ever bake lit/HDR colour.
-- `textureCompressionBC` device feature: fine on desktop and Steam Deck; mobile
-  GPUs use ASTC/ETC2, and the engine's KTX2 path already targets BC.
-- **Encoder:** CPU BC7/BC5/BC4 encoder on the thread pool (roughly tens of ms
-  per 0.9 MPix variant) or GPU encode. Store the result as KTX2 under
+- **`textureCompressionBC` is not enabled.** `Vulkan.cpp:777-792` does not set
+  it, and device selection (`Vulkan.cpp:975-1050`) does not check it. BC works
+  on desktop today because KTX2 textures already arrive as BC, but the spec
+  requires the feature. Set `deviceFeatures.textureCompressionBC = VK_TRUE`,
+  check it in selection, and fall back to RGBA8 when absent. Mobile GPUs use
+  ASTC/ETC2, and the engine's KTX2 path only targets BC.
+- Store the result as KTX2 under
   `cache/trees/impostors/<species>-<variant>-<preset>.ktx2`, keyed on
   `kTreeGeneratorVersion` + seed + preset + channel layout + compressor version.
   Warm boot loads the KTX2 directly (no bake, no encode).
@@ -160,46 +208,73 @@ The props pass draws meshes only; it has no billboarded alpha path
 (`AzgaarLandmarks.cpp` comment: "the props pass has no billboarded alpha
 quads"). Add:
 
-- **Instanced card draw** inside the props pass: per-instance quad attributes
-  (position, yaw, scale, atlas index, tile choice) and a 4-vertex quad
-  (box card first; 8-strip outline fit later).
-- **Per-variant data:** atlas texture ids (albedo / normal / depth), preset and
-  grid, switch distance, card outline. Reuse the `PropVariantRange` flag pattern
-  used by `PROPS_VARIANT_FLAG_MINERAL` / `_PAGES` / `_FACETS`. Textures are
+- **Instanced card draw** inside the props pass: a 4-vertex quad (box card
+  first; 8-strip outline fit later) drawn over the *same* per-tile
+  `PropInstance` buffer the mesh tiers upload — no second scatter, no second
+  instance stream. Position, yaw and scale come from the instance; the atlas,
+  tile selection and the per-instance LOD gate are derived in the shader.
+- **Per-variant data:** atlas texture ids (albedo / normal / depth+roughness),
+  preset and grid, switch distance, card outline. Reuse the `PropVariantRange`
+  flag pattern used by `PROPS_VARIANT_FLAG_MINERAL` / `_PAGES` / `_FACETS`.
+  Textures are
   indexed through the global descriptor set 0 `textures[id]` (`MAX_IMAGES`
   4096, `globalset.shader`).
 - **Shader:** view direction → tile selection (nearest first; bilinear
-  hemispherical blend and parallax later), alpha dither/cutout, object-space
-  normal XY rotated to world by instance yaw + Z reconstructed, relight with
-  sun/sky/IBL, write `outMaterial` roughness/metallic (SSR/composite already
-  read it), alpha-masked for the FSR reactive mask.
+  hemispherical blend and parallax later); the tile azimuth is
+  `camera azimuth − instance yaw`, because the capture is in variant space and
+  instances are yaw-rotated. Alpha dither/cutout (the props fragment shader
+  already has the alpha-test branch against `PROPS_VARIANT_FLAG_ALPHA_TEST`),
+  object-space normal XY rotated to world by instance yaw + Z reconstructed,
+  relight with sun/sky/IBL, write `outMaterial` roughness/metallic
+  (SSR/composite already read it), alpha-masked for the FSR reactive mask.
 - **LOD switch:** impostor past far2 (250 m), or a separate
-  `PROPS_IMPOSTOR_SWITCH` (~300–350 m). Dithered fade band and hysteresis copied
-  from the mesh LOD logic (`PROPS_LOD_FADE` / `PROPS_LOD_CULL_MARGIN`). Extend
-  the tree cull cap (currently 800 m) for impostor species.
-- **Depth and shadow:** card depth write (reconstructed surface depth or flat
-  card depth), shadow-pass card variant, wind sway with previous-frame time
+  `PROPS_IMPOSTOR_SWITCH` (~300–350 m). This is not a copy of the current fade
+  logic — it is a third threshold. `propsLodRange` (`globalset.shader:406-416`)
+  partitions the dither noise with two thresholds today (near `[t1,1)`, far
+  `[t2,t1)`, far2 `[0,t2)`); a fourth tier needs near `[t3,1)`, far `[t2,t3)`,
+  far2 `[t1,t2)`, impostor `[0,t1)`. The free 4th float of
+  `sceneBuffer.props.lod` (`AzgaarProps.cpp:4081`, `{switch, far2, fade, 0}`)
+  can carry the third threshold, and the CPU cull gate needs a matching 4th
+  `lodRole` branch (`AzgaarProps.cpp:2703-2730`). Fade half-width and hysteresis
+  stay `PROPS_LOD_FADE` / `PROPS_LOD_CULL_MARGIN` (the same static_asserts
+  apply). Extending the tree cull cap costs more than one constant: the scatter
+  already stores every instance per tile (no scatter change), but the per-tile
+  survivor set and uploaded instance buffer scale by area (~4× for 800 → 1600 m
+  per tile), and `kCullDist` also drives the tile streaming distance
+  (`AzgaarProps.cpp:3092, 3194`).
+- **Depth and shadow:** card depth write in the scene pass only (reconstructed
+  surface depth or flat card depth); reuse the existing far-distance prepass
+  skip instead of adding velocity plumbing — far2 is already skipped in the
+  depth/velocity prepass because parallax dominates at that range
+  (`VulkanAzgaarPropsPass.cpp:1360-1368`), so extend that same test to the
+  impostor role. Shadow-pass card variant, wind sway with previous-frame time
   (same pattern as `azgaar_props_depth.vert` / `_shadow.vert`).
 - **Wind:** whole-card top-weighted sway (no leaf-level motion at distance);
   reuses per-instance phase and `swayFactor` + the shared wind vector.
 - **Kill switches:** `ENGINE_AZGAAR_IMPOSTORS` (default 0 until Phase 2 ships,
   then 1), `ENGINE_AZGAAR_IMPOSTOR_PRESET`, `ENGINE_AZGAAR_IMPOSTOR_DEBUG`
-  (dump atlas via `vulkanSaveImage`), `ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB`.
+  (dump atlas via `vulkanSaveImage` under `/tmp2`),
+  `ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB`.
 
 ## 4. Phases
 
-### Phase 0 — bake prototype (one variant)
+### Phase 0 — bake prototype (one variant) — done
 
 - New offscreen bake pass; render one shipped variant from a 3 × 3 view grid;
-  dump the atlas with `vulkanSaveImage`; screenshot the mesh at the same view
-  from ~250 m and compare.
+  dump the atlas under `/tmp2` with `vulkanSaveImage`; screenshot the mesh at
+  the same view from ~250 m and compare.
+- Also log the per-LOD triangle counts for one tree group: far2 is already a
+  0.001 detail factor (`ProcThreeTree.cpp:13`), so a card (2 tris plus an
+  alpha-tested fetch) is not obviously cheaper than the far2 mesh — the win is
+  distance extension. Get the numbers on record before Phase 2.
 - Acceptance: all tiles filled, depth/normal/albedo tiles sane, bake millisecond
   log; no change to the mesh render path.
 
 ### Phase 1 — atlas cache + BC compression
 
-- BC encoder + KTX2 writer, versioned `cache/trees/impostors/` cache, warm-boot
-  load, uncompressed debug mode, memory accounting log.
+- BC encoder/transcoder + KTX2 writer, versioned `cache/trees/impostors/`
+  cache, warm-boot load, uncompressed debug mode, memory accounting log;
+  `textureCompressionBC` enabled and checked with an RGBA8 fallback.
 - Acceptance: cold boot logs bake+encode time; warm boot reads the cache; total
   atlas bytes within budget; compressed and uncompressed screenshots match
   within compression noise (`vulkanSaveImage` diffs).
@@ -233,19 +308,28 @@ quads"). Add:
   leaves; a camera outside the capture ring can expose gaps (upstream caveat).
   Do not switch to impostors inside the mesh tier where parallax matters.
 - **BC artifacts.** BC7 alpha precision for cutouts, BC4 depth banding in
-  parallax; keep the uncompressed debug path and compare screenshots.
+  parallax; keep the uncompressed debug path and compare screenshots. Depth and
+  roughness take 1 B/px together (BC5 or two BC4s), not the 0.5 B/px one BC4
+  can give.
+- **BC device support.** Enable and check `textureCompressionBC`; mobile/ASTC
+  devices need the RGBA8 fallback.
 - **Tile layout.** BC blocks are 4 × 4; tile padding and tile dimensions must
   stay aligned; no mip filtering across tile borders.
-- **Descriptor budget.** One texture per channel per atlas; `MAX_IMAGES` is 4096
-  and every atlas adds texture ids to the global descriptor set — count against
+- **Descriptor budget.** Three textures per atlas (albedo, normal,
+  depth+roughness) = 84 ids for the 28 tree atlases; `MAX_IMAGES` is 4096 and
+  every atlas adds texture ids to the global descriptor set — count against
   the budget.
+- **Draw-call growth.** The impostor tier adds one instanced draw per
+  (tile, species, variant) per pass, like the mesh tiers; batch by atlas if the
+  far tile ring makes draw calls the bottleneck.
 - **Bake stalls.** Never bake synchronously in a frame; use a job + frame budget
   or the loading screen. Do not bake per frame.
 - **Lighting coupling.** Relighting needs baked normals/roughness and the IBL
   environment; a baked lit colour is only valid for one fixed sun.
 - **TAA/TSR/FSR.** Alpha-cutout cards and dithered fade need the same color
-  rejection / reactive-mask handling as mesh leaf cards; verify motion vectors
-  with card sway.
+  rejection / reactive-mask handling as mesh leaf cards. Motion vectors are
+  covered by the far2-style prepass skip (terrain parallax dominates at
+  impostor range); re-check if the switch moves inside ~250 m.
 - **Cache invalidation.** Generator version, variant seed, preset, channel
   layout and compressor version all go in the cache key.
 - **No shipped regression.** Meshes, variant rows and generation must stay
@@ -260,10 +344,61 @@ quads"). Add:
    (recommended relightable).
 4. Which species get atlases: shipped pool only, or opt-in catalog species once
    the catalog scatter decision is made?
-5. Default preset and memory budget (start: 3 × 3 @ 96, ~64 MiB).
+5. Default preset and memory budget. `3 × 3 @ 96` fits all 28 tree atlases in
+   ~7 MiB and is the safe default; `5 × 5 @ 192` needs ~74 MiB for the whole
+   pool, so it only fits in 64 MiB with a per-species atlas selection rule
+   (~24 atlases) — pick that rule or raise the budget.
 6. Box card first vs 8-strip outline fit from Phase 0.
-7. BC7 alpha for coverage vs dedicated BC4 coverage mask.
+7. Channel packing (all 3 B/px): BC5 (depth, roughness), two BC4s, or roughness
+   in BC7 alpha with a separate BC4 coverage mask. The last option also drops
+   the BC7 alpha precision risk for cutout coverage.
+8. Encoder route — **answered in part:** the full `libktx.a` (both platforms)
+   exports `ktxTexture2_CompressBasis` and the KTX2 writers; the build only
+   links `libktx_read.a`. Linking `libktx.a` is the cheap route; a standalone
+   CPU BC encoder stays the fallback if Basis encode time or BC7 alpha quality
+   is bad.
 
 ## 7. Progress log
 
-_Not started._
+**Phase 0 done (2026-12-27).**
+
+- New offscreen bake pass `VulkanAzgaarImpostorPass`
+  (`c-engine/renderer/vulkan/pass/azgaar_impostor/`), registered right after
+  `azgaar_props`; shaders
+  `c-engine/data/pak_0_engine/shaders/pass/azgaar_impostor/azgaar_impostor_bake.{vert,frag}`.
+  It reads the live props mesh arena through the new
+  `vulkanAzgaarPropsGetVariantMesh(species, variant, ...)` accessor and draws one
+  variant's near-LOD range from a `grid × grid` orthographic azimuth/elevation
+  lattice (elevations −10°..70°, azimuths spaced 360°/grid) into three RGBA8
+  atlas attachments:
+  - attachment 0: albedo RGB + coverage A (`R8G8B8A8_SRGB`)
+  - attachment 1: object-space normal XY (`R8G8B8A8_UNORM`, `xy*0.5+0.5`)
+  - attachment 2: linear depth R + roughness G (`R8G8B8A8_UNORM`)
+  Depth attachment D32 `LESS`/clear 1.0, double-sided (`noCull`), hard 0.5
+  alpha cutout on leaf cards, identity tint.
+- Env switches on the game side: `ENGINE_AZGAAR_IMPOSTORS` (enable, default 0),
+  `ENGINE_AZGAAR_IMPOSTOR_PRESET` (`<grid>x<grid>@<tile>`, default `3x3@96`),
+  `ENGINE_AZGAAR_IMPOSTOR_DEBUG` (dump channel atlases to `/tmp2`).
+- Measured on conifer variant 0 (seed 101), 3 × 3 @ 96 px: **12.25 ms**
+  one-shot synchronous bake on a transient command buffer, 19,760 tris/view,
+  288 × 288 atlas, **9/9 tiles filled** (min 4.6%, mean 5.5% coverage).
+  Dumps: `/tmp2/impostor_s1_v0_{albedo,normal,depth}.jpg`; reference screenshot
+  `/tmp2/impostor_compare.jpg`. Tiles are upright, silhouettes match the mesh
+  tier, the normal atlas varies across bark/foliage, and the depth atlas has
+  background 1.0 with covered pixels below 1.0.
+- **LOD triangle counts (conifer variant 0):** near 19,760, far 3,630,
+  far2 3,256 tris. Group totals (8 variants): near 159,776, far 28,110,
+  far2 24,906. far2 is only ~10% cheaper than far — a box card (2 tris) saves
+  ~3.2k tris per instance, but the real win is the extended draw distance.
+- No mesh render path change: bake requests run only when
+  `ENGINE_AZGAAR_IMPOSTORS` is set; the default run takes the normal screenshot
+  path cleanly.
+- Deliberate Phase 0 shortcuts to replace in Phase 1+: the bake blocks on its
+  own transient submit (must become a frame-budgeted async job); no BC encoding
+  or KTX2 cache yet; no tile padding / tile-local mips; debug atlas images are
+  `noPool` and not sampled.
+
+Plan review folded in earlier (no code): encoder answer (link `libktx.a`), real
+atlas count (28 tree atlases from `g_treeVariantLimit` = 8), third LOD threshold
+in `propsLodRange`, instance-buffer reuse, tile-local mips required, nearest-LOD
+bake source, and the libktx/BC facts checked against the repo.

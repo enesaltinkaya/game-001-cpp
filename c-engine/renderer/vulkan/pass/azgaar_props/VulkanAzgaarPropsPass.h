@@ -151,6 +151,21 @@ void vulkanAzgaarPropsSetVariants(const PropVariantRange* variants, u32 variantC
 void vulkanAzgaarPropsAppendMeshes(const void* verts, u32 vertOffset, u32 vertCount,
                                    const void* idx, u32 idxOffset, u32 idxCount);
 
+// ── Impostor bake source (plans/proctree-impostors.md Phase 0) ──────────────
+// Live mesh-arena slice for one (species, variant) row.  Render-thread only:
+// the impostor bake pass reads the arena while the props pass is not drawing
+// from it (a mesh append can grow the arena and retire the old buffers).
+struct PropsVariantMesh {
+    VulkanBuffer* vbo = nullptr;
+    VulkanBuffer* ibo = nullptr;
+    u32 indexOffset = 0;
+    u32 indexCount  = 0;
+    float boundsMin[3] = {};
+    float boundsMax[3] = {};
+    float roughness = 0.9f;  // 0..1 matte vegetation / mineral roughness
+};
+bool vulkanAzgaarPropsGetVariantMesh(u32 species, u32 variant, PropsVariantMesh* out);
+
 // ── Per-tile instance buffers (uploaded by the game after a scatter job) ──
 // Enqueues a thread-safe upload consumed on the render thread.  `instances` /
 // `ranges` are owned by the caller and only read (copied under the lock).
