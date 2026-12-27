@@ -17,7 +17,8 @@ Image imageLoadFromData(const u8 *data, u64 size, const char *mime) {
   if (strEndsWithC(mime, "ktx2") || strEndsWithC(mime, "ktx")) {
     ktxTexture2 *ktxTexture2 = {};
 
-    if (ktxTexture2_CreateFromMemory(data, size, 0, &ktxTexture2) > 0) {
+    if (ktxTexture2_CreateFromMemory(data, size, KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT,
+                                     &ktxTexture2) > 0) {
       terminate("failed to parse ktx");
     }
     image.width = ktxTexture2->baseWidth;
@@ -88,7 +89,7 @@ Image imageLoadKtx(const char *path, KtxFormat format) {
     String fileData = dataManagerRead(path);
 
     if (ktxTexture2_CreateFromMemory(reinterpret_cast<const ktx_uint8_t*>(fileData.data),
-                                     fileData.size, static_cast<ktxTextureCreateFlags>(0),
+                                     fileData.size, KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT,
                                      &ktxTexture2) > 0) {
       terminate("failed to parse ktx in %s", path);
     }

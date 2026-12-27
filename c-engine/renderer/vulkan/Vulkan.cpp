@@ -792,6 +792,11 @@ void initLogicalDevice(void) {
     deviceFeatures.depthClamp                           = VK_TRUE;
     deviceFeatures.depthBiasClamp                       = VK_TRUE;
     deviceFeatures.pipelineStatisticsQuery              = VK_TRUE;
+    // BC textures already ship in the paks; the runtime impostor atlases
+    // (plans/proctree-impostors.md) upload as BC7/BC5 as well.  Enable the
+    // feature when the selected device reports it; passes fall back to RGBA8
+    // when it is absent.
+    deviceFeatures.textureCompressionBC = vulkan.deviceFeatures2.features.textureCompressionBC;
 
     VkPhysicalDeviceSynchronization2Features sync2Features = {};
     sync2Features.sType            = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
@@ -862,6 +867,9 @@ void initLogicalDevice(void) {
 
     volkLoadDevice(vulkan.device);
 
+    utils::info("vulkanCore: textureCompressionBC %s",
+                deviceFeatures.textureCompressionBC ? "enabled" : "unavailable (RGBA8 fallback)");
+
     vkGetDeviceQueue(vulkan.device, graphicsFamily, 0, &vulkan.graphicsQueue);
     vulkan.graphicsFamilyIndex = graphicsFamily;
     if (utils::isDebug()) {
@@ -910,6 +918,13 @@ static char checkGpu(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties
     vkGetPhysicalDeviceFeatures2(physicalDevice, &features2);
 
     utils::debug("vulkanCore: found gpu %s", deviceProperties.deviceName);
+
+    // Optional: runtime impostor atlases upload BC7/BC5 textures.  Devices
+    // without BC keep working on the uncompressed RGBA8 fallback.
+    if (!features2.features.textureCompressionBC) {
+        utils::warn("vulkanCore: %s lacks textureCompressionBC, impostor atlases use RGBA8",
+                    deviceProperties.deviceName);
+    }
 
     if (!deviceAddressFeatures.bufferDeviceAddress) {
         utils::warn(

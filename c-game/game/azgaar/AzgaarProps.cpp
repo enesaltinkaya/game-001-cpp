@@ -39,6 +39,8 @@ namespace game {
     static bool g_impostorsEnabled;
     static u32  g_impostorGrid = 3;
     static u32  g_impostorTile = 96;
+    static bool g_impostorDebugUncompressed;
+    static u32  g_impostorBudgetMb = 64;
     static char g_impostorDumpPrefix[128];
 
     // ── Grass card textures ─────────────────────────────────────────────────────
@@ -4117,11 +4119,14 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         engine::vulkanResourceSetAzgaarPropsData(&data);
     }
 
-    // ── Impostor prototype switches (plans/proctree-impostors.md) ────────────
-    // ENGINE_AZGAAR_IMPOSTORS=1 enables the Phase 0 bake prototype (draw path
-    // not wired yet); ENGINE_AZGAAR_IMPOSTOR_DEBUG=1 dumps the channel atlases
-    // to /tmp2; ENGINE_AZGAAR_IMPOSTOR_PRESET selects the view grid/tile size
-    // ("<grid>x<grid>@<tile>", default 3x3@96).
+    // ── Impostor switches (plans/proctree-impostors.md) ────────────────────
+    // ENGINE_AZGAAR_IMPOSTORS=1 enables the runtime impostor bake/cache (draw
+    // path not wired yet); ENGINE_AZGAAR_IMPOSTOR_PRESET selects the view
+    // grid/tile size ("<grid>x<grid>@<tile>", default 3x3@96);
+    // ENGINE_AZGAAR_IMPOSTOR_DEBUG=1 keeps RGBA8 atlases (no BC) and dumps the
+    // channel atlases to /tmp2; ENGINE_AZGAAR_IMPOSTOR_DUMP=1 only dumps (BC
+    // path stays on, for compressed-vs-uncompressed diffs);
+    // ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB sets the atlas memory cap (default 64).
     static void propsReadImpostorConfig(void) {
         g_impostorsEnabled = false;
         if (const char* env = getenv("ENGINE_AZGAAR_IMPOSTORS")) {
@@ -4138,10 +4143,29 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
                 utils::warn("azgaarProps: ignoring bad ENGINE_AZGAAR_IMPOSTOR_PRESET '%s'", preset);
             }
         }
-        g_impostorDumpPrefix[0] = 0;
+        g_impostorDebugUncompressed = false;
+        g_impostorBudgetMb          = 64;
+        g_impostorDumpPrefix[0]     = 0;
         if (const char* dbg = getenv("ENGINE_AZGAAR_IMPOSTOR_DEBUG")) {
             if (*dbg && atoi(dbg) != 0) {
+                g_impostorDebugUncompressed = true;
                 snprintf(g_impostorDumpPrefix, sizeof(g_impostorDumpPrefix), "/tmp2/impostor");
+            }
+        }
+        if (const char* dump = getenv("ENGINE_AZGAAR_IMPOSTOR_DUMP")) {
+            if (*dump && atoi(dump) != 0 && g_impostorDumpPrefix[0] == 0) {
+                snprintf(g_impostorDumpPrefix, sizeof(g_impostorDumpPrefix), "/tmp2/impostor");
+            }
+        }
+        if (const char* budget = getenv("ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB")) {
+            if (*budget) {
+                const long mb = atol(budget);
+                if (mb > 0) {
+                    g_impostorBudgetMb = static_cast<u32>(mb);
+                } else {
+                    utils::warn("azgaarProps: ignoring bad ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB '%s'",
+                                budget);
+                }
             }
         }
     }
@@ -4234,21 +4258,27 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         engine::vulkanAzgaarPropsSetMeshes(verts.data(), vCount, vCap, idx.data(), iCount, iCap);
         engine::vulkanAzgaarPropsSetVariants(g_variantTable.data(), variantCount);
 
-        // Phase 0 impostor prototype: queue one shipped conifer variant for an
-        // offscreen atlas bake once the variant table is live.
+        // Phase 1 impostor atlas: queue one shipped conifer variant for a
+        // runtime bake (or warm cache load) once the variant table is live.
         propsReadImpostorConfig();
         if (g_impostorsEnabled) {
             propsLogImpostorLodTris();
-            engine::vulkanAzgaarImpostorRequestBake(
-                AZGAAR_PROP_CONIFER,
-                0,
-                g_impostorGrid,
-                g_impostorTile,
-                g_impostorDumpPrefix[0] ? g_impostorDumpPrefix : nullptr);
-            utils::info("azgaarProps: impostor bake queued (conifer variant 0, %ux%u @ %upx%s)",
+            engine::ImpostorBakeParams params = {};
+            params.species          = AZGAAR_PROP_CONIFER;
+            params.variant          = 0;
+            params.grid             = g_impostorGrid;
+            params.tile             = g_impostorTile;
+            params.seed             = propVariantSeed(0, 0);  // conifer group index 0
+            params.generatorVersion = kTreeGeneratorVersion;
+            params.budgetMb         = g_impostorBudgetMb;
+            params.debugUncompressed = g_impostorDebugUncompressed;
+            params.dumpPrefix       = g_impostorDumpPrefix[0] ? g_impostorDumpPrefix : nullptr;
+            engine::vulkanAzgaarImpostorRequestBake(params);
+            utils::info("azgaarProps: impostor atlas queued (conifer variant 0, %ux%u @ %upx, %s%s)",
                         g_impostorGrid,
                         g_impostorGrid,
                         g_impostorTile,
+                        g_impostorDebugUncompressed ? "RGBA8 debug" : "BC",
                         g_impostorDumpPrefix[0] ? ", dump to /tmp2" : "");
         }
 

@@ -91,12 +91,14 @@ Texture* createTextureFromData(const char* name,
                                 const u8* data,
                                 u64 size,
                                 const char* mime,
-                                bool nonColor) {
+                                bool nonColor,
+                                bool genMips) {
     return createTexture(.data     = data,
                          .size     = size,
                          .mime     = mime,
                          .name     = name,
-                         .nonColor = nonColor);
+                         .nonColor = nonColor,
+                         .genMips  = genMips);
 }
 
 Texture* createTextureFromRgba(const char* name,

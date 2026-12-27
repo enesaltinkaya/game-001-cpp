@@ -6,8 +6,11 @@ cache them on disk, and draw cards past the mesh LOD tiers._
 
 **Status:** Phase 0 done — the offscreen bake pass renders one shipped conifer
 variant into a 3 × 3 @ 96 atlas (9/9 tiles filled, 12.25 ms one-shot bake) and
-the per-LOD triangle counts are on record. Phase 1 (BC compression + atlas
-cache) not started; Phase 2 card draw path not wired.
+the per-LOD triangle counts are on record. Phase 1 done — tile-local mips,
+BC7/BC5 KTX2 encoding + versioned cache, warm-boot load, RGBA8 debug/fallback,
+`textureCompressionBC` enabled/checked, memory accounting (cold boot 302 ms,
+warm boot 0.76–1.56 ms, 330,480 B per 3 × 3 @ 96 atlas incl. mips). Phase 2 (card
+draw path) not wired.
 
 **Related:** `plans/proctree-catalog.md` (Phases A–F done; impostors are listed
 there as a deferred renderer extra: "optional, only if the renderer wants them:
@@ -254,7 +257,9 @@ quads"). Add:
 - **Kill switches:** `ENGINE_AZGAAR_IMPOSTORS` (default 0 until Phase 2 ships,
   then 1), `ENGINE_AZGAAR_IMPOSTOR_PRESET`, `ENGINE_AZGAAR_IMPOSTOR_DEBUG`
   (dump atlas via `vulkanSaveImage` under `/tmp2`),
-  `ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB`.
+  `ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB`. Phase 1 also reads
+  `ENGINE_AZGAAR_IMPOSTOR_DUMP` (dump only; keeps the BC path on, for
+  compressed-vs-uncompressed diffs).
 
 ## 4. Phases
 
@@ -270,7 +275,7 @@ quads"). Add:
 - Acceptance: all tiles filled, depth/normal/albedo tiles sane, bake millisecond
   log; no change to the mesh render path.
 
-### Phase 1 — atlas cache + BC compression
+### Phase 1 — atlas cache + BC compression — done
 
 - BC encoder/transcoder + KTX2 writer, versioned `cache/trees/impostors/`
   cache, warm-boot load, uncompressed debug mode, memory accounting log;
@@ -351,12 +356,20 @@ quads"). Add:
 6. Box card first vs 8-strip outline fit from Phase 0.
 7. Channel packing (all 3 B/px): BC5 (depth, roughness), two BC4s, or roughness
    in BC7 alpha with a separate BC4 coverage mask. The last option also drops
-   the BC7 alpha precision risk for cutout coverage.
-8. Encoder route — **answered in part:** the full `libktx.a` (both platforms)
+   the BC7 alpha precision risk for cutout coverage. **Phase 1 chose** BC7
+   (albedo RGBA sRGB) + BC5 (normal XY) + BC5 (depth + roughness): 330,480 B
+   total for 3 × 3 @ 96 incl. 4 tile-local mips, alpha MAE 0.00 /255 (max 3)
+   against the source (BC7 alpha precision is not a problem at this preset).
+8. Encoder route — **answered:** the full `libktx.a` (both platforms)
    exports `ktxTexture2_CompressBasis` and the KTX2 writers; the build only
-   links `libktx_read.a`. Linking `libktx.a` is the cheap route; a standalone
-   CPU BC encoder stays the fallback if Basis encode time or BC7 alpha quality
-   is bad.
+   linked `libktx_read.a`. Phase 1 links the full archive: UASTC encode
+   (`KTX_PACK_UASTC_LEVEL_DEFAULT | FAVOR_BC7_ERROR`) then transcode to BC7/BC5.
+   `libktx.a` bundles its own `zstd.c.o`, which collides with the project's
+   `libzstd.a`; CMake strips that object from a private copy
+   (`build/thirdparty/libktx_nozstd.a`) and KTX resolves the standard `ZSTD_*`
+   calls from `libzstd.a`. A standalone CPU BC encoder stays the fallback if
+   encode time becomes a problem (5 × 5 @ 192 currently takes ~2.5 s encode).
+   `libktx_read.a` is no longer linked.
 
 ## 7. Progress log
 
@@ -402,3 +415,74 @@ Plan review folded in earlier (no code): encoder answer (link `libktx.a`), real
 atlas count (28 tree atlases from `g_treeVariantLimit` = 8), third LOD threshold
 in `propsLodRange`, instance-buffer reuse, tile-local mips required, nearest-LOD
 bake source, and the libktx/BC facts checked against the repo.
+
+**Phase 1 done (2026-12-27).**
+
+- **BC encoder + KTX2 writer.** `c-game` now links the full `libktx.a`:
+  `ktxTexture2_CompressBasisEx` (UASTC,
+  `KTX_PACK_UASTC_LEVEL_DEFAULT | KTX_PACK_UASTC_FAVOR_BC7_ERROR`) then
+  `ktxTexture2_TranscodeBasis` to `BC7_SRGB` for the albedo RGBA chain and
+  `BC5_UNORM` for the normal / depth+roughness RG chains (RG chains set
+  `normalMap = KTX_TRUE` so R/G land in the two BC4 blocks; verified by
+  decoding a block: RG 128/200 round-trips as R=128, G=200). The bundled KTX
+  `zstd.c.o` collides with the project's `libzstd.a`; `c-game/CMakeLists.txt`
+  strips it from a private copy (`build/thirdparty/libktx_nozstd.a`) and KTX
+  resolves its nine standard `ZSTD_*` calls from `libzstd.a` (all present in
+  1.5.8).
+- **Atlas layout + tile-local mips.** Base atlas is `grid*tile` square; each
+  tile has 2 px edge-replicated padding (tile origins/sizes stay multiples of
+  4). Mips are built per tile, never across borders: albedo uses a
+  coverage-weighted RGB average (no dark fringe from transparent background)
+  and plain alpha average; normal/depth use the albedo coverage as weights so
+  background texels do not pollute the normals/depth. Mip levels stop when a
+  dimension would no longer be a multiple of 4: 3 × 3 @ 96 → 288², 4 mips;
+  5 × 5 @ 192 → 960², 5 mips. New CPU helpers live in
+  `c-engine/renderer/vulkan/pass/azgaar_impostor/ImpostorAtlas.{h,cpp}`.
+- **Cache.** Files go to
+  `cache/trees/impostors/<species>-<variant>-<g>x<g>@<t>-{albedo,normal,depth}.ktx2`
+  (debug/RGBA fallback adds `-rgba`); the KTX2 `c-game.impostor` KV pair holds
+  generator version, seed, preset, layout version (1), compressor version (1)
+  and mode. Load validates key, vkFormat, dimensions and level count, then taps
+  the KTX2 bytes directly into `TextureManager` (no bake, no encode).
+- **Async bake + worker encode.** The bake command is submitted non-blocking
+  (`vulkanTransientEndAsync`) and polled by fence; readback + mip build run on
+  the render thread and UASTC encode + cache write run on a worker thread
+  (`utils::threadNew`, joined on completion). No synchronous bake wait in a
+  frame. Texture uploads keep their own mips (`createTextureFromData(...
+  genMips = false)`).
+- **Measured (Radeon, debug build, conifer variant 0):**
+  - 3 × 3 @ 96 BC cold boot: bake submit 0.50 ms, fence + readback 41.16 ms
+    (Phase 0 measured 12.25 ms for the synchronous bake; the rest is the
+    frame-latency wait until the fence is polled), encode 232.67 ms
+    (albedo 64.07 / normal 82.29 / depth 86.04 ms), atlas ready in 302.41 ms;
+    warm boot cache hit 0.76–1.56 ms (no bake, no encode). Atlas bytes 330,480 B
+    (albedo/normal/depth 110,160 B each incl. mips), budget 64 MiB.
+  - 5 × 5 @ 192 BC: 3,682,800 B atlas (1,227,600 B per channel, 5 mips),
+    encode 2.50 s — so 64 MiB holds ~18 atlases at that preset incl. mips
+    (not 24 as the base-level estimate assumed); lazy scheduling is Phase 4.
+  - Compression error vs uncompressed source (debug view samples the uploaded
+    texture at LOD 0, CPU readback diff): BC7 albedo MAE r=0.24 / g=0.24 /
+    b=0.20 / a=0.00 /255, max 42/48/35/3, PSNR 45.37 dB; BC5 normal MAE
+    0.49 / 0.63, PSNR 39.09 dB; BC5 depth+rough MAE 0.27 / 0.02, PSNR
+    46.64 dB. RGBA8 debug path: MAE 0.00 (PSNR 99), confirming upload/sampling.
+    Dumps: `/tmp2/impostor_s1_v0_{albedo,normal,depth}.jpg` (raw padded base)
+    and `..._{albedo,normal,depth}_tex.jpg` (uploaded texture sampled by the
+    debug view).
+- **`textureCompressionBC`.** `deviceFeatures.textureCompressionBC` is enabled
+  from the selected device's reported features and logged
+  (`vulkanCore: textureCompressionBC enabled`); a device without BC logs a
+  warning and the pass falls back to RGBA8 (same layout, `-rgba` cache files).
+- **Memory accounting / budget.** Per-atlas and total bytes (incl. mips) are
+  logged against `ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB` (default 64); an atlas that
+  would exceed the cap is refused with a warning instead of silently
+  over-allocating. `ENGINE_AZGAAR_IMPOSTOR_PRESET` still supports
+  `<grid>x<grid>@<tile>`; tiles are rounded to multiples of 4.
+- **Kill switches:** `ENGINE_AZGAAR_IMPOSTORS` (default 0),
+  `ENGINE_AZGAAR_IMPOSTOR_PRESET`, `ENGINE_AZGAAR_IMPOSTOR_DEBUG` (RGBA8 +
+  dump), `ENGINE_AZGAAR_IMPOSTOR_DUMP` (dump only, BC stays on),
+  `ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB`.
+- **Fixed in passing:** `utils::imageLoadFromData` / `imageLoadKtx` created the
+  KTX2 without `KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT`, so already-BC KTX2
+  files (no transcode) dereferenced a null `pData`; both loaders now request
+  image data explicitly.
+- No mesh/scatter/generation changes; Phase 2 (card draw path) not started.

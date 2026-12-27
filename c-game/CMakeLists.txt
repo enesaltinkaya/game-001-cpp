@@ -4,6 +4,38 @@ list(FILTER cSrc EXCLUDE REGEX ".*/scripts/.*")
 list(FILTER cSrc EXCLUDE REGEX ".*/build/.*")
 add_executable(c-game ${cSrc})
 
+# libktx.a bundles its own zstd beside the Basis encoder, which collides with
+# the project's libzstd.a (same ZSTD_* symbols, older bundled version).  Strip
+# that object from a private copy; KTX only calls standard ZSTD_* entry points,
+# all of which libzstd.a provides.
+set(KTX_LIB "${thirdparty}/ktx/git/${platform_dir}/libktx.a")
+set(KTX_LIB_NOZSTD "${CMAKE_BINARY_DIR}/thirdparty/libktx_nozstd.a")
+set(KTX_LINK_LIB "${KTX_LIB}")
+if (WIN32)
+    set(KTX_ZSTD_MEMBER "zstd.c.obj")
+else ()
+    set(KTX_ZSTD_MEMBER "zstd.c.o")
+endif ()
+execute_process(
+    COMMAND "${CMAKE_AR}" t "${KTX_LIB}"
+    OUTPUT_VARIABLE KTX_AR_MEMBERS
+    RESULT_VARIABLE KTX_AR_RESULT
+    ERROR_QUIET)
+string(FIND "${KTX_AR_MEMBERS}" "${KTX_ZSTD_MEMBER}" KTX_ZSTD_POS)
+if (KTX_AR_RESULT EQUAL 0 AND KTX_ZSTD_POS GREATER -1)
+    add_custom_command(
+        OUTPUT "${KTX_LIB_NOZSTD}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/thirdparty"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${KTX_LIB}" "${KTX_LIB_NOZSTD}"
+        COMMAND ${CMAKE_AR} d "${KTX_LIB_NOZSTD}" "${KTX_ZSTD_MEMBER}"
+        DEPENDS "${KTX_LIB}"
+        COMMENT "Preparing libktx.a without its bundled zstd object"
+        VERBATIM)
+    add_custom_target(ktx_nozstd DEPENDS "${KTX_LIB_NOZSTD}")
+    add_dependencies(c-game ktx_nozstd)
+    set(KTX_LINK_LIB "${KTX_LIB_NOZSTD}")
+endif ()
+
 target_include_directories(c-game PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/game)
 
 # Linking c-engine transitively gives us:
@@ -27,7 +59,7 @@ target_link_libraries(c-game PRIVATE
     ${thirdparty}/volk/git/${platform_dir}/libvolk.a
     ${thirdparty}/vma/git/${platform_dir}/libvma.a
     ${thirdparty}/cgltf/git/${platform_dir}/libcgltf.a
-    ${thirdparty}/ktx/git/${platform_dir}/libktx_read.a
+    ${KTX_LINK_LIB}
     ${thirdparty}/rmlui/wrapper/${platform_dir}/libcrmlui.a
     ${thirdparty}/rmlui/git/${platform_dir}/librmlui_lua.a
     ${thirdparty}/rmlui/git/${platform_dir}/librmlui_debugger.a
