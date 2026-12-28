@@ -1360,8 +1360,9 @@ namespace game {
         out.resize(kSpeciesGroupCount * kTreeVariants);
 
         const char* cacheEnv = getenv("ENGINE_PROCTREE_CACHE");
-        // Disk caching is opt-in; regenerate by default.
-        const bool useCache = cacheEnv &&
+        // Disk caching is enabled by default; set ENGINE_PROCTREE_CACHE=0 to
+        // regenerate variants instead.
+        const bool useCache = !cacheEnv ||
                               (strcmp(cacheEnv, "1") == 0 ||
                                strcmp(cacheEnv, "true") == 0 ||
                                strcmp(cacheEnv, "on") == 0);

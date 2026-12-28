@@ -292,9 +292,8 @@ if (info.clearColor1Enabled) {
             attachementStates[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             attachementStates[i].alphaBlendOp        = VK_BLEND_OP_ADD;
         } else if (info.blendRoad && i == 0) {
-            // Road "union" accumulation. Every road fragment is the same
-            // constant color, so RGB REPLACE keeps it identical whether one
-            // or several rectangles cover a pixel. Alpha takes the MAX so
+            // Road "union" accumulation. RGB REPLACE keeps overlapping road
+            // fragments from accumulating color; alpha takes the MAX so
             // overlapping junction rectangles don't add up (no darkening).
             attachementStates[i].blendEnable         = VK_TRUE;
             attachementStates[i].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;

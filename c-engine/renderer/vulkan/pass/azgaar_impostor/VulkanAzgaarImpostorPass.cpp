@@ -1121,8 +1121,8 @@ static bool impostorStartRequest(const ImpostorRequest& req) {
     ImpostorJob* job = new ImpostorJob{};
     job->req         = req;
     const char* cacheEnv = getenv("ENGINE_PROCTREE_CACHE");
-    // Match the game default: disk caching is opt-in.
-    job->cacheEnabled = cacheEnv &&
+    // Match the game default: disk caching is enabled unless explicitly disabled.
+    job->cacheEnabled = !cacheEnv ||
                         (strcmp(cacheEnv, "1") == 0 ||
                          strcmp(cacheEnv, "true") == 0 ||
                          strcmp(cacheEnv, "on") == 0);

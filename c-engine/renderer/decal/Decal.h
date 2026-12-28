@@ -27,6 +27,7 @@ struct DecalInstance {
     versor rotation;
     vec4 color;
     u32 textureId;
+    u32 normalTextureId;
     u32 flags;
     float opacity;
     float normalThreshold;

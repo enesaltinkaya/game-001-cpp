@@ -2,6 +2,7 @@
 #include "azgaar/AzgaarRoadCorridor.h"
 #include "azgaar/AzgaarSettlements.h"
 #include "renderer/decal/Decal.h"
+#include "renderer/texture/TextureManager.h"
 #include "ecs/system/heightmap/HeightmapTerrain.h"
 #include <math.h>
 
@@ -13,6 +14,11 @@ static vec3 Y_UP = {0.0f, 1.0f, 0.0f};
 static u32  handles[AZGAAR_ROAD_DECAL_MAX_HANDLES];
 static u32  handleCount;
 static bool visible = true;
+
+static u32 roadAlbedoTextureId;
+static u32 roadNormalTextureId;
+static u32 trailAlbedoTextureId;
+static u32 trailNormalTextureId;
 
 static float routeWidth(AzgaarRouteGroup group) {
     switch (group) {
@@ -34,6 +40,11 @@ static void routeColor(AzgaarRouteGroup group, vec4 out) {
         vec4 c = {0.36f, 0.27f, 0.16f, 0.34f};
         glm_vec4_copy(c, out);
     }
+}
+
+static u32 roadTextureId(const char* path) {
+    engine::Texture* texture = engine::getTextureByName(path);
+    return texture ? texture->id : 0u;
 }
 
 void azgaarRoadDecalsClear(void) {
@@ -118,15 +129,28 @@ static void addSegment(const AzgaarWorld* world,
         d.halfExtents[2] = slen * 0.5f;
         glm_quatv(d.rotation, yaw, Y_UP);
         routeColor(group, d.color);
-        d.textureId = DECAL_PROCEDURAL_CIRCLE_TEXTURE;
+        u32 albedoId = group == AZGAAR_ROUTE_ROAD ? roadAlbedoTextureId : trailAlbedoTextureId;
+        u32 normalId = group == AZGAAR_ROUTE_ROAD ? roadNormalTextureId : trailNormalTextureId;
+        bool textured = albedoId != 0u && normalId != 0u;
+        if (textured) {
+            d.textureId = albedoId;
+            d.normalTextureId = normalId;
+            d.color[0] = 1.0f;
+            d.color[1] = 1.0f;
+            d.color[2] = 1.0f;
+            d.color[3] = 1.0f;
+        } else {
+            d.textureId = DECAL_PROCEDURAL_CIRCLE_TEXTURE;
+        }
         // Road rectangles overlap at junctions; the union-blend road layer
         // keeps coverage idempotent there so overlaps don't darken.
         d.flags = engine::DECAL_FLAG_GROUND_ONLY | engine::DECAL_FLAG_ROAD;
         d.opacity = 1.0f;
         d.normalThreshold = 0.28f;
         d.edgeFeather = group == AZGAAR_ROUTE_ROAD ? 0.30f : 0.38f;
-        d.uvScale[0] = 1.0f;
-        d.uvScale[1] = fmaxf(1.0f, slen / width);
+        const float detailTile = 2048.0f / 7000.0f;
+        d.uvScale[0] = textured ? width * detailTile : 1.0f;
+        d.uvScale[1] = textured ? slen * detailTile : fmaxf(1.0f, slen / width);
 
         u32 handle = engine::decalAdd(&d);
         if (handle != DECAL_INVALID_HANDLE) handles[handleCount++] = handle;
@@ -136,6 +160,11 @@ static void addSegment(const AzgaarWorld* world,
 void azgaarRoadDecalsBuild(const AzgaarWorld* world) {
     azgaarRoadDecalsClear();
     if (!visible || !world || world->routes.empty()) return;
+
+    roadAlbedoTextureId = roadTextureId("images/terrain/Damaged Painted Concrete_Albedo.png/albedo.ktx2");
+    roadNormalTextureId = roadTextureId("images/terrain/Damaged Painted Concrete_Albedo.png/normal.ktx2");
+    trailAlbedoTextureId = roadTextureId("images/terrain/mud_Albedo.png/albedo.ktx2");
+    trailNormalTextureId = roadTextureId("images/terrain/mud_Albedo.png/normal.ktx2");
 
     u32 roads = 0, trails = 0, skipped = 0;
     for (u32 r = 0; r < world->routeCount; ++r) {

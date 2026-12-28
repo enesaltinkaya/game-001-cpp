@@ -7,7 +7,7 @@
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
 
-// Composites the road "union" layer (RGB = constant road color, A = coverage,
+// Composites the road "union" layer (RGB = lit road color, A = coverage,
 // already deduped so overlaps don't accumulate) onto the scene color buffer.
 // Runs as a compute pass so it can read+write sceneColor via a storage image
 // (sampling the live render target inside the same raster pass is a feedback

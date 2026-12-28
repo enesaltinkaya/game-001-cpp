@@ -146,6 +146,7 @@ Readiness flips mark every tile for one re-compact.
 
 | variable | default | meaning |
 |---|---|---|
+| `ENGINE_PROCTREE_CACHE` | `1` | cache generated tree variants and impostor atlases (`0`, `false`, or `off` disables) |
 | `ENGINE_AZGAAR_IMPOSTORS` | `1` | enable bake/cache + card draw tier (`0` disables) |
 | `ENGINE_AZGAAR_IMPOSTOR_PRESET` | `5x5@128` | `<grid>x<grid>@<tile>` |
 | `ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB` | `64` | uploaded atlas memory cap |

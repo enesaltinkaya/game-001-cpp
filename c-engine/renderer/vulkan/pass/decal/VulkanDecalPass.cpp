@@ -18,7 +18,7 @@ typedef struct DecalGpu {
     vec4 color;
     vec4 params0; // opacity, normalThreshold, edgeFeather, time
     vec4 params1; // uvScale.xy, unused, unused
-    u32  params2[4]; // flags, textureId, unused, unused
+    u32  params2[4]; // flags, textureId, normalTextureId, unused
 } DecalGpu;
 
 typedef struct DecalPushConstants {
@@ -142,7 +142,7 @@ static void appendDecals(DecalGpu* dst, u32* count, const DecalInstance* src, si
         dst[*count].params1[3] = 0.0f;
         dst[*count].params2[0] = d->flags;
         dst[*count].params2[1] = d->textureId;
-        dst[*count].params2[2] = 0u;
+        dst[*count].params2[2] = d->normalTextureId;
         dst[*count].params2[3] = 0u;
         ++*count;
     }
