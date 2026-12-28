@@ -32,7 +32,11 @@ typedef struct CameraUbo {
     float prevJitterY;
     float _pad0[2];
     vec4 prevRenderLocation;  /* previous frame's renderLocation (card motion vectors) */
-    float _pad2[4];
+    vec4 worldAnchor;
+    vec4 worldAnchorResidual;
+    mat4 viewProjectionRender;
+    mat4 viewProjectionNoJitterRender;
+    mat4 prevViewProjectionNoJitterRender;
 } CameraUbo;
 
 REGISTER_COMPONENT(Camera);
@@ -49,6 +53,14 @@ typedef struct Camera {
     float yaw;
     float pitch;
     u32 frameIndex;
+
+    double worldAnchorAbs[3];
+    char worldAnchorValid;
+
+    double posAbs[3];
+    double prevPosAbs[3];
+    char posAbsValid;
+    u64 posAbsTick;
 
     /* Photographic exposure multiplier (applied to HDR before tonemapping).
      * 1.0 = neutral. Lower = darker, higher = brighter.

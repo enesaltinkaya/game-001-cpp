@@ -60,6 +60,7 @@ void main() {
     GpuDrawInstance inst = instBuf.instances[instanceIndex];
 
     vec3 worldPos;
+    vec3 clipPos;
     vec3 worldNormal;
     vec3 worldTangent;
 
@@ -68,7 +69,8 @@ void main() {
 
     if (isSkinned && skinOffset != 0xFFFFFFFFu) {
         mat4 skinMatrix = computeSkinMatrixFromWords(skinOffset, inJoints, inWeights);
-        worldPos     = (skinMatrix * vec4(inPosition, 1.0)).xyz;
+        clipPos      = (skinMatrix * vec4(inPosition, 1.0)).xyz;
+        worldPos     = anchorToWorld(clipPos);
         worldNormal  = normalize((skinMatrix * vec4(inNormal, 0.0)).xyz);
         worldTangent = normalize((skinMatrix * vec4(inTangent.xyz, 0.0)).xyz);
     } else {
@@ -76,9 +78,12 @@ void main() {
         worldPos     = transformVertex(inPosition, transform.pos.xyz, transform.rot, vec3(transform.pos.w));
         worldNormal  = transformDirection(inNormal, transform.rot, vec3(1.0));
         worldTangent = transformDirection(inTangent.xyz, transform.rot, vec3(1.0));
+        clipPos      = worldPos;
     }
 
-    gl_Position   = sceneBuffer.cameras[0].viewProjection * vec4(worldPos, 1.0);
+    mat4 vp = sceneBuffer.cameras[0].viewProjection;
+    if (isSkinned && skinOffset != 0xFFFFFFFFu) vp = sceneBuffer.cameras[0].viewProjectionRender;
+    gl_Position   = vp * vec4(clipPos, 1.0);
     outNormal     = worldNormal;
     outUV         = inUV;
     outMaterialId = inst.materialId;

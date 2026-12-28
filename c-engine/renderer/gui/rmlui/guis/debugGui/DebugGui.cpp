@@ -85,7 +85,7 @@ static void syncFromPasses(void) {
     bloomEnabled      = !vulkanBloomPassIsDisabled();
     // skyboxEnabled     = !vulkanSkyboxPassIsDisabled();
     // gridEnabled       = !vulkanGridPassIsDisabled();
-    pomEnabled        = vulkanResourceGetTerrainPomEnabled() != 0;
+    pomEnabled        = vulkanResourceGetRoadPomEnabled() != 0;
     contactShadowEnabled = !vulkanContactShadowPassIsDisabled();
     aoEnabled         = !vulkanAOPassIsDisabled();
     volumetricFogEnabled = !vulkanVolumetricPassIsDisabled();
@@ -235,7 +235,7 @@ static int toggleVolumetricFog(void* _) {
 
 static int togglePOM(void* _) {
     (void)_;
-    vulkanResourceSetTerrainPomEnabled(pomEnabled ? 0 : 1);
+    vulkanResourceSetRoadPomEnabled(pomEnabled ? 0 : 1);
     syncFromPasses();
     rmlUpdateDirtyAll(model);
     return 0;

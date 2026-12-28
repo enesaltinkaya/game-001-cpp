@@ -131,6 +131,7 @@ void main() {
         float dist = length(worldPos - sceneBuffer.cameras[0].position.xyz);
         float fogFactor = calculateFogFactor(
             sceneBuffer.fog.fogStartDistance,
+            sceneBuffer.fog.fogMaxDistance,
             sceneBuffer.fog.fogType,
             sceneBuffer.fog.fogDensity,
             dist

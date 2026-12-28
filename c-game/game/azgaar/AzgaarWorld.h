@@ -64,8 +64,8 @@ struct AzgaarNamedRegion {
 //
 // `habitability` / `iconsDensity` / `icons` (workstream B, plans/azgaar-world-
 // population.md) drive the props scatter: `icons` lists the species icon names
-// to scatter in this biome, repeated by weight (FMG's icon picker weighs each
-// entry by its repetition, e.g. ["acacia" x8, "palm"] → acacia 8×, palm 1×);
+// to scatter in this biome with per-icon weights (FMG >= 1.16 stores an object;
+// older saves repeat names to express weight, e.g. an eightfold "acacia");
 // `iconsDensity` is the biome's base icon density (0..~250, scaled by /120).
 struct AzgaarBiome {
     u32   id;
@@ -74,6 +74,7 @@ struct AzgaarBiome {
     u32   habitability;
     u32   iconsDensity;
     u32   iconCount;
+    u32   iconWeight[AZGAAR_BIOME_MAX_ICONS];
     char  icons[AZGAAR_BIOME_MAX_ICONS][AZGAAR_ICON_NAME_LEN];
 };
 

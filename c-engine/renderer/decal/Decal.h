@@ -17,8 +17,8 @@ enum DecalFlags {
     DECAL_FLAG_WORLD_UV    = 1u << 3,
     // Route decals (e.g. Azgaar roads/trails). Routed to a dedicated
     // premultiplied road layer and composited once over the scene. Road
-    // instances use clip[4] to cut their ends along the road-network miter
-    // planes instead of leaving gaps or overlaps at bends/junctions.
+    // instances use clip[4] to partition joins at the network bisector planes
+    // and capsule[2] to round the outer edge at bends/junctions.
     DECAL_FLAG_ROAD        = 1u << 4,
 };
 
@@ -40,6 +40,12 @@ struct DecalInstance {
     //   z <= clip[2] * x + clip[3]   (end boundary)
     // Unused by non-road decals.
     float clip[4];
+    // Road round-join capsule in normalized local XZ:
+    //   capsule[0] = segment endpoint |z| (box includes the cap radius)
+    //   capsule[1] = box half-length / road half-width
+    // The road decal is clipped to a capsule around the segment, which gives
+    // the rounded corner where two segments join.
+    float capsule[2];
     // Road texture UV offset added after duv * uvScale.
     float uvOffset[2];
 };

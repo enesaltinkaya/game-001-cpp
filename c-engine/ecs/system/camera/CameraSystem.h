@@ -16,4 +16,6 @@ extern CameraSystem cameraSystem;
 struct Camera;
 struct Entity* cameraGetEntity(void);
 bool cameraIsCurrent(void);
+void cameraSetPositionAbs(struct Camera* camera, const double* posAbs);
+char cameraGetWorldAnchor(double* out);
 }  // namespace engine

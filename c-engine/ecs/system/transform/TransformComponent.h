@@ -18,9 +18,14 @@ typedef struct LastTransform {
     vec4 pos;
 } LastTransform;
 
+typedef struct TransformResidual {
+    double pos[3];
+} TransformResidual;
+
 REGISTER_COMPONENT(Transform);
 REGISTER_COMPONENT(WorldTransform);
 REGISTER_COMPONENT(LastTransform);
+REGISTER_COMPONENT(TransformResidual);
 
 // if an entity is not animated and has no parent, single component Transform
 // * its world and local transforms are both Transform

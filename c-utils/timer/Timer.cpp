@@ -49,6 +49,7 @@ void timerBegin(void) {
 void timerUpdate(FnVoid update) {
     while (timer.accumulator >= timer.dtNanos) {
         update();
+        timer.tickCounter++;
         timer.accumulator -= timer.dtNanos;
     }
     timer.alpha = timer.accumulator / timer.dtNanos;

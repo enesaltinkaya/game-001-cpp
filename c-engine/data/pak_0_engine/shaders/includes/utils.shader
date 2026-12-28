@@ -176,34 +176,33 @@ float gradientNoise(vec2 uv) {
  * Uchimura/Unreal) and the linear<->sRGB helpers were removed with the
  * migration to the FFX LPM tone/gamut mapper (see the lpm pass). */
 
-float calculateFogFactor(float fogStartDistance, int fogType, float fogDensity /* 0.01 to 0.1.*/,float dist) {
-    dist = max(0.0, dist - fogStartDistance);
-    float fogFactor = 0.0;
-    if (fogType == 0) { 
-        const float fogEndDistance = 2000.0;
-        // fogFactor increases linearly from 0 to 1 between fogStartDistance and fogEndDistance
-        fogFactor = clamp(dist / (fogEndDistance - fogStartDistance), 0.0, 1.0);
-    } else if (fogType == 1) { // Exponential Fog
-        // fogFactor = 1.0 - exp(-density * (dist - fogStartDistance))
-        // Note: I'm using exp() directly here, as it's generally preferred over exp2(x * LOG2)
-        fogFactor = 1.0 - exp(-fogDensity * dist);
-    } else if (fogType == 2) { // Exponential Squared Fog (Your original type)
-        // fogFactor = 1.0 - exp(-(density * (dist - fogStartDistance))^2)
-        float d = fogDensity * dist;
-        fogFactor = 1.0 - exp(-(d * d));
-    }else if (fogType == 3) { // Exponential Squared Fog (Your original type)
-        const float LOG2 = -1.442695;
-        float d          = fogDensity * dist;
-        fogFactor = 1.0 - clamp(exp2(d * d * LOG2), 0.0, 1.0);
-    }
-    
-    const float fogFadeDistance = 600.0;
-    float blendFactor = smoothstep(fogStartDistance,
-                                  fogStartDistance + fogFadeDistance,
-                                  dist);
+float calculateFogFactor(float fogStartDistance, float fogMaxDistance, int fogType,
+                         float fogDensity, float dist) {
+    float start = max(fogStartDistance, 0.0);
+    float end   = fogMaxDistance > start ? fogMaxDistance : start + 2000.0;
+    float range = max(end - start, 1.0);
+    float t     = clamp((dist - start) / range, 0.0, 1.0);
+    if (t <= 0.0) return 0.0;
 
-    
-    return blendFactor * fogFactor;
+    float d         = max(dist - start, 0.0);
+    float fogFactor = 0.0;
+    if (fogType == 0) {
+        fogFactor = t;
+    } else if (fogType == 1) { // Exponential Fog
+        fogFactor = 1.0 - exp(-fogDensity * d);
+    } else if (fogType == 2) { // Exponential Squared Fog
+        float k   = fogDensity * d;
+        fogFactor = 1.0 - exp(-(k * k));
+    } else if (fogType == 3) { // Exponential Squared Fog (alternate)
+        const float LOG2 = -1.442695;
+        float k          = fogDensity * d;
+        fogFactor        = 1.0 - clamp(exp2(k * k * LOG2), 0.0, 1.0);
+    }
+
+    // Ease the onset: keep the near/mid field clear, then build haze smoothly
+    // toward the configured fogMaxDistance instead of saturating at a fixed
+    // 600 m band.
+    return clamp(smoothstep(0.0, 1.0, t) * fogFactor, 0.0, 1.0);
 }
 
 

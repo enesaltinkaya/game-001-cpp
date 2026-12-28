@@ -28,6 +28,7 @@ struct DecalGpu {
     vec4 params1;
     uvec4 params2;
     vec4 params3;
+    vec4 params4;
 };
 
 layout(buffer_reference, std430) buffer DecalBufferRef {
@@ -179,12 +180,18 @@ void main() {
     vec3 a = abs(local);
     if (any(greaterThan(a, vec3(1.0)))) discard;
 
-    // Road segments are miter-clipped in their local XZ frame so consecutive
-    // segments meet on the shared bisector plane (no wedge gap, no overlap).
+    // Road pieces are clipped to a capsule in their local XZ frame (round
+    // joins) and partitioned at the shared bisector planes, so adjacent
+    // pieces meet without a gap or a double-painted overlap.
+    float roadRadial = abs(local.x);
     if (roadDecal) {
         const float eps = 1e-5;
-        if (local.z + eps < d.params3.x * local.x + d.params3.y) discard;
-        if (local.z - eps > d.params3.z * local.x + d.params3.w) discard;
+        vec2 clipXZ = local.xz;
+        float capExcess = max(abs(clipXZ.y) - d.params4.x, 0.0) * d.params4.y;
+        roadRadial = sqrt(clipXZ.x * clipXZ.x + capExcess * capExcess);
+        if (roadRadial > 1.0 + eps) discard;
+        if (clipXZ.y + eps < d.params3.x * clipXZ.x + d.params3.y) discard;
+        if (clipXZ.y - eps > d.params3.z * clipXZ.x + d.params3.w) discard;
     }
 
     vec3 worldN = vec3(0.0, 1.0, 0.0);
@@ -230,7 +237,7 @@ void main() {
         vec2 ddy = dFdy(roadUV);
         float distanceToCamera = length(sceneBuffer.cameras[0].position.xyz - worldPos);
         float fade = (1.0 - smoothstep(ROAD_POM_FADE_START, ROAD_POM_FADE_END, distanceToCamera)) *
-                     (sceneBuffer.terrain.pomEnabled > 0.5 ? 1.0 : 0.0);
+                     (sceneBuffer.terrain.roadPomEnabled > 0.5 ? 1.0 : 0.0);
         vec3 hit = parallaxOcclusionMap(normalTextureIdRaw, SAMPLER_LINEAR,
                                         roadUV, viewTS, ROAD_POM_HEIGHT_SCALE,
                                         fade, ddx, ddy);
@@ -242,7 +249,7 @@ void main() {
         roadRoughness = clamp(texel.a, ROAD_MIN_ROUGHNESS, 1.0);
         roadAo = clamp(normalSample.b, 0.0, 1.0);
         roadAo *= 1.0 - 0.35 * clamp(0.5 - hit.z, 0.0, 0.5) * 2.0 * fade;
-        edge = 1.0 - smoothstep(0.62, 1.0, abs(duv.x * 2.0 - 1.0));
+        edge = 1.0 - smoothstep(0.62, 1.0, roadRadial);
     } else if (procedural) {
         texel = proceduralRoadDecal ? proceduralRoad(duv, d.params1.xy) : proceduralCircle(duv);
         if (!proceduralRoadDecal) {

@@ -22,19 +22,19 @@ namespace engine {
 
 // ── Layout shared with shaders/includes/grass.shader ──────────────────────
 
-#define GRASS_BAND_COUNT   5
-#define GRASS_MAX_TUFTS    199680u
+#define GRASS_BAND_COUNT   7
+#define GRASS_MAX_TUFTS    265216u
 #define GRASS_TUFT_BYTES   96
 #define GRASS_MAX_SEGMENTS 8
 #define GRASS_MAX_TILES    32
 #define GRASS_STAT_STAGES  8
 #define GRASS_MB           (1024.0 * 1024.0)
 
-// 5 indexed indirect commands (20 B) + 5 counters (20 B) + 5 x 8 stats (160 B)
-// = 280 B, rounded up to a clean 320 B (also what vkCmdFillBuffer clears).  The
+// 7 indexed indirect commands (20 B) + 7 counters (28 B) + 7 x 8 stats (224 B)
+// = 392 B, rounded up to a clean 448 B (also what vkCmdFillBuffer clears).  The
 // offsets must match the shader's GrassIndirectRef (std430, all-scalar members
-// pack exactly): commands at 0, counters at 100, stats at 120.
-#define GRASS_INDIRECT_BYTES     320
+// pack exactly): commands at 0, counters at 140, stats at 168.
+#define GRASS_INDIRECT_BYTES     448
 #define GRASS_STATS_DATA_OFFSET  (GRASS_BAND_COUNT * (i32)sizeof(VkDrawIndexedIndirectCommand))
 #define GRASS_STATS_DATA_BYTES   (GRASS_BAND_COUNT * 4 + GRASS_BAND_COUNT * GRASS_STAT_STAGES * 4)
 
@@ -43,17 +43,24 @@ namespace engine {
 #define GRASS_RANGE_SCALE    2.0f
 #define GRASS_DEBUG_MAX      7
 
+// 24 B/band: recordOffset/blades/segments are packed into one word so seven
+// bands fit the 256 B push-constant budget (8 B tufts + 7*24 B + 80 B params).
+// Bit layout must match shader GrassBand helpers in includes/grass.shader.
 typedef struct GrassBandPc {
-    u32   recordOffset;
-    u32   bladesPerTuft;
-    u32   segments;
+    u32   packed;      // bits 0..19 recordOffset, 20..22 blades-1, 23..25 segments-1
     float widthScale;
     float inner;
     float outer;
     float innerFade;
     float outerFade;
 } GrassBandPc;
-static_assert(sizeof(GrassBandPc) == 32, "GrassBandPc must keep the shader GrassBand layout");
+static_assert(sizeof(GrassBandPc) == 24, "GrassBandPc must keep the shader GrassBand layout");
+
+#define GRASS_BAND_RECORD_MASK 0xFFFFFu
+static inline u32 grassBandPack(u32 recordOffset, u32 blades, u32 segments) {
+    return (recordOffset & GRASS_BAND_RECORD_MASK) | (((blades - 1u) & 0x7u) << 20) |
+           (((segments - 1u) & 0x7u) << 23);
+}
 
 typedef struct GrassDrawPush {
     u64          tufts;
@@ -186,12 +193,15 @@ static const GrassBandCfg bandUnit[GRASS_BAND_COUNT] = {
     {16.0f, 32.0f, 0.40f, 0.044f, 1.10f, 4u, 2u, 41984u, 59392u},
     {32.0f, 64.0f, 0.80f, 0.062f, 1.15f, 4u, 2u, 49152u, 101376u},
     {64.0f, 128.0f, 1.60f, 0.118f, 1.20f, 4u, 2u, 49152u, 150528u},
+    {128.0f, 256.0f, 3.20f, 0.200f, 2.20f, 8u, 1u, 32768u, 199680u},
+    {256.0f, 512.0f, 6.40f, 0.320f, 2.60f, 12u, 1u, 32768u, 232448u},
 };
 
 static GrassBandCfg bandCfg[GRASS_BAND_COUNT];
-static const float bandUnitWidth[GRASS_BAND_COUNT] = {1.0f, 1.05f, 1.20f, 1.45f, 1.55f};
+static const float bandUnitWidth[GRASS_BAND_COUNT] = {1.0f, 1.05f, 1.20f, 1.45f, 1.55f, 1.70f, 1.80f};
 static const float bandFadeDefault[GRASS_BAND_COUNT] = {
-    0.50f, GRASS_BAND_FADE, GRASS_BAND_FADE, GRASS_BAND_FADE, GRASS_BAND_FADE,
+    0.50f, GRASS_BAND_FADE, GRASS_BAND_FADE, GRASS_BAND_FADE,
+    GRASS_BAND_FADE, GRASS_BAND_FADE, GRASS_BAND_FADE,
 };
 static float bandFadeFactor[GRASS_BAND_COUNT];
 static float bandInnerFade[GRASS_BAND_COUNT];
@@ -344,6 +354,18 @@ static u64 tuftBytesPerFlight(void) {
 
 // ── Band setup ────────────────────────────────────────────────────────────
 
+template <typename T>
+static void formatBandList(char* out, size_t cap, const T* values, u32 count) {
+    if (!out || cap == 0u) return;
+    size_t pos = 0;
+    out[0]     = '\0';
+    for (u32 b = 0; b < count; b++) {
+        int n = snprintf(out + pos, cap - pos, b ? "/%d" : "%d", (i32)values[b]);
+        if (n <= 0 || (size_t)n >= cap - pos) break;
+        pos += (size_t)n;
+    }
+}
+
 static void scaleBands(void) {
     for (u32 b = 0; b < GRASS_BAND_COUNT; b++) {
         const GrassBandCfg* unit = &bandUnit[b];
@@ -393,28 +415,37 @@ static void scaleBands(void) {
 
     bandFadeMax = GRASS_BAND_FADE_MAX * rangeScale;
 
-    utils::info("grass: nesting %s, base cell %.2f m, levels %d/%d/%d/%d/%d, seam fade %s",
+    char nestBuf[96];
+    char segBuf[96];
+    char bladeBuf[96];
+    formatBandList(nestBuf, sizeof(nestBuf), nestLevel, GRASS_BAND_COUNT);
+    // bandCfg is an array of structs: format segments/blades manually.
+    {
+        size_t p = 0;
+        for (u32 b = 0; b < GRASS_BAND_COUNT; b++) {
+            int n = snprintf(segBuf + p, sizeof(segBuf) - p, b ? "/%d" : "%d",
+                             (i32)bandCfg[b].segments);
+            if (n <= 0 || (size_t)n >= sizeof(segBuf) - p) break;
+            p += (size_t)n;
+        }
+        p = 0;
+        for (u32 b = 0; b < GRASS_BAND_COUNT; b++) {
+            int n = snprintf(bladeBuf + p, sizeof(bladeBuf) - p, b ? "/%d" : "%d",
+                             (i32)bandCfg[b].blades);
+            if (n <= 0 || (size_t)n >= sizeof(bladeBuf) - p) break;
+            p += (size_t)n;
+        }
+    }
+    utils::info("grass: nesting %s, base cell %.2f m, levels %s, seam fade %s",
                 nestLevel[0] >= 0 ? "on" : "off",
                 nestBaseCell,
-                nestLevel[0],
-                nestLevel[1],
-                nestLevel[2],
-                nestLevel[3],
-                nestLevel[4],
+                nestBuf,
                 seamFadeOn > 0.0f ? "on" : "off");
-    utils::info("grass: bands segments %d/%d/%d/%d/%d, blades %d/%d/%d/%d/%d, "
+    utils::info("grass: bands segments %s, blades %s, "
                 "range scale %.2f, height mul %.2f, t curve %.2f, width floor %.2f px (far %.2f, "
                 "max x%.2f), wind x%.2f",
-                (i32)bandCfg[0].segments,
-                (i32)bandCfg[1].segments,
-                (i32)bandCfg[2].segments,
-                (i32)bandCfg[3].segments,
-                (i32)bandCfg[4].segments,
-                (i32)bandCfg[0].blades,
-                (i32)bandCfg[1].blades,
-                (i32)bandCfg[2].blades,
-                (i32)bandCfg[3].blades,
-                (i32)bandCfg[4].blades,
+                segBuf,
+                bladeBuf,
                 rangeScale,
                 heightRangeMul,
                 tCurve,
@@ -458,10 +489,10 @@ static void setupBands(void) {
         const GrassBandCfg* cfg = &bandCfg[b];
         if (cfg->inner >= rangeMeters) break;
 
-        bands[bandCount] = GrassBandPc{.recordOffset  = cfg->recordOffset,
-                                       .bladesPerTuft = cfg->blades,
-                                       .segments      = cfg->segments,
-                                       .widthScale    = 1.0f,
+        bands[bandCount] = GrassBandPc{.packed     = grassBandPack(cfg->recordOffset,
+                                                                   cfg->blades,
+                                                                   cfg->segments),
+                                       .widthScale = 1.0f,
                                        .inner         = cfg->inner,
                                        .outer         = bandOuterClamped(cfg),
                                        .innerFade     = 0.0f,
@@ -488,14 +519,19 @@ static void setupBands(void) {
     }
     if (bandCount > 0u) bands[bandCount - 1u].widthScale = 1.0f;
 
-    utils::info("grass: %d bands, field outer %.1f m, fades %.1f/%.1f/%.1f/%.1f/%.1f m",
+    char fadeBuf[128];
+    size_t fadePos = 0;
+    fadeBuf[0] = '\0';
+    for (u32 b = 0; b < bandCount; b++) {
+        int n = snprintf(fadeBuf + fadePos, sizeof(fadeBuf) - fadePos, b ? "/%.1f" : "%.1f",
+                         (double)bandOuterFade[b]);
+        if (n <= 0 || (size_t)n >= sizeof(fadeBuf) - fadePos) break;
+        fadePos += (size_t)n;
+    }
+    utils::info("grass: %d bands, field outer %.1f m, fades %s m",
                 (i32)bandCount,
                 fieldOuter,
-                bandOuterFade[0],
-                bandOuterFade[1],
-                bandOuterFade[2],
-                bandOuterFade[3],
-                bandOuterFade[4]);
+                fadeBuf);
 }
 
 // ── Resources ─────────────────────────────────────────────────────────────

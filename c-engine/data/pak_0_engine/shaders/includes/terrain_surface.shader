@@ -14,7 +14,8 @@
  * So the whole base-colour chain lives here, evaluated as a pure function of
  * (world position, geometry normal) and free of screen-space derivatives:
  *   tiled grass albedo/normal  ->  biome tint  ->  dry-turf patches
- *   ->  beach sand  ->  slope/altitude cliff rock  ->  climate snow line
+ *   ->  beach sand  ->  slope/altitude cliff rock
+ *   ->  noise-warped altitude/climate snow line (slope-gated)
  *
  * The terrain FS keeps everything that needs the rasterizer (the micro-band
  * normal perturbation, lighting, debug ramps); everything else is this file,
@@ -52,7 +53,9 @@
 #define TERRAIN_BIOME_GLACIER 11.0
 
 // Sun-bleached straw (linear space; the grass albedo is sRGB-decoded).
-#define TERRAIN_DRY_COLOR vec3(0.58, 0.50, 0.32)
+// Warm golden, not near-white: the old (0.58, 0.50, 0.32) read as pale
+// frost under dim light, especially once mixed flat over the grass texture.
+#define TERRAIN_DRY_COLOR vec3(0.44, 0.35, 0.20)
 
 // ── Turf (grass blade) density tuning ───────────────────────────────
 // Each surface state keeps a floor: how much turf still grows there.
@@ -61,6 +64,12 @@
 #define TERRAIN_GRASS_SAND_FLOOR 0.05 // beach sand: a few scattered blades
 #define TERRAIN_GRASS_SNOW_FLOOR 0.0  // snow cover: nothing shows through
 #define TERRAIN_GRASS_ROCK_FLOOR 0.0  // bare rock: nothing to root in
+// Blades are buried before the ground reaches full white: partial snowT (a
+// dusted fringe) keeps green tufts instead of half-density white-tinted
+// blades standing in the patch.  Density ramps from full at LO to the snow
+// floor at HI.
+#define TERRAIN_GRASS_SNOW_CUT_LO 0.15
+#define TERRAIN_GRASS_SNOW_CUT_HI 0.55
 
 struct TerrainSurface {
     vec3 albedo;    // ground base colour (linear)
@@ -192,23 +201,53 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
     }
 
     // ── Turf colour variation (dry-grass patches) ───────────────
-    // Coarse world-anchored value noise (12 m / 48 m) splits the ground into
-    // patches of dry, sun-bleached straw and surviving green turf, like a
-    // parched summer field.  The dry state dominates; green survives where the
-    // noise runs high.  A fine 4 m octave wobbles brightness so neither state
-    // reads as a flat fill.  World-anchored + stateless -> stable across
-    // tiles/frames.  Inserted before the beach/cliff/snow swaps below so only
-    // the grass base is affected.
+    // World-anchored value noise splits the ground into patches of dry straw
+    // and surviving green turf, like a parched summer field.  Three layers
+    // keep the patches from reading as flat blobs:
+    //   - a domain warp (23 m noise bending the coordinates by ±9 m) makes
+    //     the patch outlines ragged and wind-blown instead of smooth ovals;
+    //   - 14/52/6 m octaves give the large patches fractal edges and a fine
+    //     dither at the fringe;
+    //   - low precipitation (climate G, 0..100 %) biases the mask toward dry,
+    //     so arid areas stay parched rather than relying on noise alone.
+    // The straw tint is a warm golden straw modulated by the grass albedo's
+    // luminance, so it keeps the texture grain instead of replacing it with
+    // a flat fill (the old flat mix + 4 m wobble was what read as white
+    // frost patches).  World-anchored + stateless -> stable across tiles and
+    // frames.  Inserted before the beach/cliff/snow swaps below so only the
+    // grass base is affected.
     float dryMask = 0.0;
     {
-        float n = 0.6 * terrainMicroNoise(worldPos.xz / 12.0 + 31.7) +
-                  0.4 * terrainMicroNoise(worldPos.xz / 48.0 + 71.3);  // [-1,1]
-        // Mean noise ~ 0 -> mean mask ~ 0.65: the ground is mostly parched
-        // straw with a healthy scatter of green patches where the noise runs
-        // high.
-        dryMask = smoothstep(0.32, 0.62, 0.5 + 0.5 * n);
-        float wobble = 0.82 + 0.36 * (0.5 + 0.5 * terrainMicroNoise(worldPos.xz / 4.0 + 13.9));
-        baseColor    = mix(baseColor, TERRAIN_DRY_COLOR, dryMask) * wobble;
+        vec2 p = worldPos.xz;
+        vec2 w = vec2(terrainMicroNoise(p / 23.0 + 2.3),
+                      terrainMicroNoise(p / 23.0 + 7.9)) * 9.0; // ±9 m warp
+        float n = 0.55 * terrainMicroNoise((p + w) / 14.0 + 31.7) +
+                  0.30 * terrainMicroNoise((p - w) / 52.0 + 71.3) +
+                  0.15 * terrainMicroNoise(p / 6.0 + 4.7);  // [-1,1]
+        float g = 0.5 + 0.5 * n;
+
+        // Large-scale composition (70-550 m wavelengths).  Past a few tens of
+        // metres the 3.4 m grass detail texture mips to its average colour and
+        // the near-field patch noise turns into soft blobs; these octaves keep
+        // whole hillsides varied (straw vs green, brightness) all the way to
+        // the horizon without any extra geometry.
+        float macro = 0.50 * terrainMicroNoise(p / 73.0 + 11.3) +
+                      0.30 * terrainMicroNoise(p / 211.0 + 5.9) +
+                      0.20 * terrainMicroNoise(p / 530.0 + 23.1);  // [-1,1]
+        float macro01 = 0.5 + 0.5 * macro;
+
+        // climate.g is the UNORM precipitation byte (value 0..100), so the
+        // fraction is climate.g * 255 / 100.
+        float dryBias = climateOn
+                            ? 0.12 * (1.0 - clamp(climate.g * 2.55, 0.0, 1.0))
+                            : 0.0;
+        dryMask = smoothstep(0.42, 0.72, g + (macro01 - 0.5) * 0.45 + dryBias);
+
+        float texLum  = dot(baseColor, vec3(0.2126, 0.7152, 0.0722));
+        vec3 dryColor = TERRAIN_DRY_COLOR * clamp(texLum / 0.35, 0.65, 1.4);
+        float wobble  = 0.88 + 0.24 * (0.5 + 0.5 * terrainMicroNoise(p / 3.0 + 13.9));
+        baseColor     = mix(baseColor, dryColor, dryMask) * wobble;
+        baseColor *= mix(0.84, 1.16, macro01);
     }
 
     // 2) Beach band: low land near sea level becomes sand, with a darker
@@ -301,10 +340,19 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
         }
     }
 
-    // 3) Snow line — last so the peaks stay white over rock.  FMG's cell
-    // temperature already falls with altitude, so the isotherm band gives a
-    // natural altitude snow line; the Glacier biome is snow unconditionally.
-    // A value-noise breakup keeps the line from reading as a contour.
+    // 3) Snow line — last so the peaks stay white over rock.  Three signals
+    // combine so cover reads as alpine snow rather than temperature-grid
+    // blotches:
+    //   - FMG's cell temperature isotherm (already falls with altitude),
+    //   - an explicit altitude band (58–86% of max land height, next to the
+    //     rock band) so caps stay coherent on ridges even where the coarse
+    //     climate grid is noisy,
+    //   - a multi-octave world-anchored noise warp applied to the *threshold*
+    //     (not the intensity), so the boundary is fractal/ragged,
+    //   - a slope gate: snow lies on flats and is scoured off cliffs, letting
+    //     the cliff rock blended above show through.
+    // The Glacier biome is snow unconditionally; the small intensity wobble
+    // at the end keeps full-snow areas from reading as a flat fill.
     if (climateOn) {
         // The A channel carries discrete biome ids (nearest-cell values), so
         // it must be read through a NEAREST sampler: bilinear-filtering ids
@@ -320,11 +368,32 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
         float snowLo  = sceneBuffer.terrain.climateParams.x;
         float snowHi  = sceneBuffer.terrain.climateParams.y;
 
-        snowT = 1.0 - smoothstep(snowLo, snowHi, tempC);
+        // Threshold warp: 18/70/280 m octaves, ±2.5 °C equivalent.  The same
+        // warp shifts the altitude fraction so both lines break together.
+        float warp = 0.45 * terrainMicroNoise(worldPos.xz / 18.0 + 3.1) +
+                     0.35 * terrainMicroNoise(worldPos.xz / 70.0 + 17.4) +
+                     0.20 * terrainMicroNoise(worldPos.xz / 280.0 + 41.9); // [-1,1]
+
+        float snowTemp = 1.0 - smoothstep(snowLo, snowHi, tempC + warp * 2.5);
+
+        float maxLandY = sceneBuffer.terrain.worldMax.y;
+        float altSnow  = 0.0;
+        if (maxLandY > 1.0) {
+            float altFrac = worldPos.y / maxLandY + warp * 0.06;
+            altSnow = smoothstep(0.58, 0.86, altFrac);
+        }
+
+        snowT = max(snowTemp, altSnow);
         snowT = max(snowT,
                     (biomeId > TERRAIN_BIOME_GLACIER - 0.5 &&
                      biomeId < TERRAIN_BIOME_GLACIER + 0.5) ? 1.0 : 0.0);
         snowT *= landMask;
+
+        // Slope gate: snow accumulates on flats, not on cliff faces (slope 0 =
+        // flat, 1 = vertical; the cliff rock blend starts at 0.1).
+        float slope     = 1.0 - max(dot(geometryNormal, vec3(0.0, 1.0, 0.0)), 0.0);
+        float snowSlope = 1.0 - smoothstep(0.18, 0.38, slope);
+        snowT *= snowSlope;
         snowT *= 0.75 + 0.25 * (0.5 + 0.5 * terrainMicroNoise(worldPos.xz * 0.02));
 
         if (snowT > 0.004) {
@@ -380,7 +449,8 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
     grassMask *= mix(1.0, TERRAIN_GRASS_DRY_FLOOR, dryMask);
     grassMask *= mix(1.0, TERRAIN_GRASS_SAND_FLOOR, beachT);
     grassMask *= mix(1.0, TERRAIN_GRASS_ROCK_FLOOR, rockT);
-    grassMask *= mix(1.0, TERRAIN_GRASS_SNOW_FLOOR, snowT);
+    grassMask *= mix(1.0, TERRAIN_GRASS_SNOW_FLOOR,
+                     smoothstep(TERRAIN_GRASS_SNOW_CUT_LO, TERRAIN_GRASS_SNOW_CUT_HI, snowT));
     grassMask *= landMask;
 
     ts.albedo     = baseColor;

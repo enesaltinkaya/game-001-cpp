@@ -5,6 +5,7 @@
 #include "ecs/system/transform/TransformComponent.h"
 #include "ecs/components/Skin.h"
 #include "ecs/system/transform/TransformSystem.h"
+#include "ecs/system/camera/CameraSystem.h"
 #include "timer/Timer.h"
 #include "renderer/material/Material.h"
 #include "renderer/material/MaterialManager.h"
@@ -15,6 +16,157 @@
 #define ENTITY_SKIN_NOT_SKINNED 0xFFFFFFFF
 
 namespace engine {
+static void mat4dMul(const double* a, const double* b, double* out) {
+    for (int c = 0; c < 4; c++) {
+        for (int r = 0; r < 4; r++) {
+            double sum = 0.0;
+            for (int k = 0; k < 4; k++) sum += a[k * 4 + r] * b[c * 4 + k];
+            out[c * 4 + r] = sum;
+        }
+    }
+}
+
+static void mat4dFromF32(const mat4 src, double* out) {
+    for (int c = 0; c < 4; c++) {
+        for (int r = 0; r < 4; r++) out[c * 4 + r] = static_cast<double>(src[c][r]);
+    }
+}
+
+static void mat4dToMat4(const double* src, mat4 out) {
+    for (int c = 0; c < 4; c++) {
+        for (int r = 0; r < 4; r++) out[c][r] = static_cast<float>(src[c * 4 + r]);
+    }
+}
+
+static void quatMulD(const double* a, const double* b, double* out) {
+    out[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    out[1] = a[3] * b[1] + a[1] * b[3] + a[2] * b[0] - a[0] * b[2];
+    out[2] = a[3] * b[2] + a[2] * b[3] + a[0] * b[1] - a[1] * b[0];
+    out[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+}
+
+static void quatNormalizeD(double* q) {
+    double n = sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (n == 0.0) {
+        q[0] = q[1] = q[2] = 0.0;
+        q[3] = 1.0;
+        return;
+    }
+    for (int i = 0; i < 4; i++) q[i] /= n;
+}
+
+static void quatRotateVecD(const double* q, const double* v, double* out) {
+    double tx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
+    double ty = 2.0 * (q[2] * v[0] - q[0] * v[2]);
+    double tz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
+
+    out[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
+    out[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
+    out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
+}
+
+#define JOINT_CHAIN_MAX_DEPTH 64
+
+static void jointWorldChainD(Scene* scene,
+                             u32 entity,
+                             int depth,
+                             double* rot,
+                             double* pos,
+                             double* scale) {
+    Transform* local = getComponent(scene, Transform, entity);
+    if (!local) {
+        WorldTransform* stored = getComponent(scene, WorldTransform, entity);
+        if (stored) {
+            for (int i = 0; i < 4; i++) rot[i] = static_cast<double>(stored->rot[i]);
+            for (int i = 0; i < 3; i++) pos[i] = static_cast<double>(stored->pos[i]);
+            *scale = static_cast<double>(stored->pos[3]);
+        } else {
+            rot[0] = rot[1] = rot[2] = 0.0;
+            rot[3] = 1.0;
+            pos[0] = pos[1] = pos[2] = 0.0;
+            *scale = 1.0;
+        }
+        return;
+    }
+
+    Entity* e = getEntity(scene, entity);
+    if (!e || !e->parent || depth <= 0) {
+        for (int i = 0; i < 4; i++) rot[i] = static_cast<double>(local->rot[i]);
+        for (int i = 0; i < 3; i++) pos[i] = static_cast<double>(local->pos[i]);
+        *scale = static_cast<double>(local->pos[3]);
+
+        TransformResidual* residual = getComponent(scene, TransformResidual, entity);
+        if (residual) {
+            for (int i = 0; i < 3; i++) pos[i] += residual->pos[i];
+        }
+        return;
+    }
+
+    double parentRot[4];
+    double parentPos[3];
+    double parentScale;
+    jointWorldChainD(scene, e->parent->id, depth - 1, parentRot, parentPos, &parentScale);
+
+    double localRot[4];
+    double localPos[3];
+    for (int i = 0; i < 4; i++) localRot[i] = static_cast<double>(local->rot[i]);
+    for (int i = 0; i < 3; i++) {
+        localPos[i] = static_cast<double>(local->pos[i]) * parentScale;
+    }
+
+    quatMulD(parentRot, localRot, rot);
+    quatNormalizeD(rot);
+
+    double rotated[3];
+    quatRotateVecD(parentRot, localPos, rotated);
+    for (int i = 0; i < 3; i++) pos[i] = parentPos[i] + rotated[i];
+    *scale = parentScale * static_cast<double>(local->pos[3]);
+}
+
+static void skinJointMatrixD(const JointWorldAbs* world,
+                             const JointWorldAbs* last,
+                             const double* anchor,
+                             const mat4 inverseBind,
+                             mat4 out) {
+    versor rot;
+    double pos[3];
+    double scale;
+
+    if (last) {
+        quatSlerpShortest(last->rot, world->rot, utils::timer.alpha, rot);
+        for (int i = 0; i < 3; i++) {
+            pos[i] = last->pos[i] +
+                     (world->pos[i] - last->pos[i]) * static_cast<double>(utils::timer.alpha);
+        }
+        scale = last->scale +
+                (static_cast<double>(world->scale) - static_cast<double>(last->scale)) *
+                    static_cast<double>(utils::timer.alpha);
+    } else {
+        memcpy(rot, world->rot, sizeof(versor));
+        for (int i = 0; i < 3; i++) pos[i] = world->pos[i];
+        scale = static_cast<double>(world->scale);
+    }
+    for (int i = 0; i < 3; i++) pos[i] -= anchor[i];
+
+    mat4 rotMat;
+    glm_quat_mat4(rot, rotMat);
+
+    double worldMat[16];
+    mat4dFromF32(rotMat, worldMat);
+    for (int c = 0; c < 3; c++) {
+        for (int r = 0; r < 3; r++) worldMat[c * 4 + r] *= scale;
+    }
+    for (int r = 0; r < 3; r++) worldMat[3 * 4 + r] = pos[r];
+    worldMat[3 * 4 + 3] = 1.0;
+
+    double bind[16];
+    mat4dFromF32(inverseBind, bind);
+
+    double joint[16];
+    mat4dMul(worldMat, bind, joint);
+    mat4dToMat4(joint, out);
+}
+
 static void unpackNormal(const u8* src, float out[3]) {
     const int16_t* n = (const int16_t*)src;
     out[0]           = (float)n[0] / 32767.0f;
@@ -464,6 +616,9 @@ void vulkanSceneInitSkinning(Scene* scene) {
                0,
                (u64)totalJointCount * sizeof(mat4));
 
+        vs->jointWorldAbs[i].resize(totalJointCount);
+        vs->jointWorldFrame[i] = 0;
+
         u32* skinMap  = static_cast<u32*>(vs->entitySkinMapBuffer[i].vmaInfo.pMappedData);
         for (u32 j = 0; j < MAX_ENTITIES; j++) {
             skinMap[j] = ENTITY_SKIN_NOT_SKINNED;
@@ -473,7 +628,7 @@ void vulkanSceneInitSkinning(Scene* scene) {
 
 void vulkanSceneFlushJoints(Scene* scene) {
     if (!scene || !scene->backendScene) return;
-    VulkanScene* vs  = static_cast<VulkanScene*>(scene->backendScene);
+    VulkanScene* vs = static_cast<VulkanScene*>(scene->backendScene);
 
     int fi = renderer.flightIndex;
 
@@ -486,24 +641,32 @@ void vulkanSceneFlushJoints(Scene* scene) {
     utils::SparseSet* skinSet = getComponents(scene, Skin);
     if (!skinSet || skinSet->size == 0) return;
 
-    mat4* jointMatrices      = static_cast<mat4*>(vs->jointMatrixBuffer[fi].vmaInfo.pMappedData);
-    mat4* prevJointMatrices  = static_cast<mat4*>(vs->prevJointMatrixBuffer[fi].vmaInfo.pMappedData);
-    u32* skinMap             = static_cast<u32*>(vs->entitySkinMapBuffer[fi].vmaInfo.pMappedData);
+    double anchor[3] = {0.0, 0.0, 0.0};
+    cameraGetWorldAnchor(anchor);
+    u64 tick = utils::timer.frameCounter;
 
-    // Previous-joint history from the PREVIOUS RENDER FRAME
+    mat4* jointMatrices = static_cast<mat4*>(vs->jointMatrixBuffer[fi].vmaInfo.pMappedData);
+    mat4* prevJointMatrices =
+        static_cast<mat4*>(vs->prevJointMatrixBuffer[fi].vmaInfo.pMappedData);
+    u32* skinMap = static_cast<u32*>(vs->entitySkinMapBuffer[fi].vmaInfo.pMappedData);
+
     int previousFi = fi == 0 ? (FRAMES_IN_FLIGHT - 1) : (fi - 1);
-    mat4* previousFrameJointMatrices  = static_cast<mat4*>(vs->jointMatrixBuffer[previousFi].vmaInfo.pMappedData);
+    mat4* previousFrameJointMatrices =
+        static_cast<mat4*>(vs->jointMatrixBuffer[previousFi].vmaInfo.pMappedData);
     memcpy(prevJointMatrices,
            previousFrameJointMatrices,
            (u64)vs->totalSkinJointCount * sizeof(mat4));
 
-    for (u32 i = 0; i < MAX_ENTITIES; i++) {
-        skinMap[i] = ENTITY_SKIN_NOT_SKINNED;
-    }
+    const std::vector<JointWorldAbs>& previousAbs = vs->jointWorldAbs[previousFi];
+    bool historyValid = tick > 0 && vs->jointWorldFrame[previousFi] == tick - 1 &&
+                        previousAbs.size() == vs->totalSkinJointCount;
+    std::vector<JointWorldAbs>& currentAbs = vs->jointWorldAbs[fi];
+
+    for (u32 i = 0; i < MAX_ENTITIES; i++) skinMap[i] = ENTITY_SKIN_NOT_SKINNED;
 
     u32 jointCursor = 0;
     for (u32 i = 0; i < skinSet->size; i++) {
-        Skin* skin  = static_cast<Skin*>(utils::ssGetDataByIndex(skinSet, i));
+        Skin* skin = static_cast<Skin*>(utils::ssGetDataByIndex(skinSet, i));
         u32 entity = utils::ssGetValueByIndex(skinSet, i);
         if (!skin) continue;
         if (entity >= MAX_ENTITIES) {
@@ -512,9 +675,8 @@ void vulkanSceneFlushJoints(Scene* scene) {
         }
 
         u32 jointCount = static_cast<i32>(skin->joints.size());
-        u32 ibmCount   = static_cast<i32>(skin->inverseBindMatrices.size()) / 16;
+        u32 ibmCount = static_cast<i32>(skin->inverseBindMatrices.size()) / 16;
         if (jointCount == 0) continue;
-
         if (ibmCount < jointCount) {
             utils::warn(
                 "Scene '%s' skin entity %u has %u joints but only %u inverse bind matrices; "
@@ -529,41 +691,51 @@ void vulkanSceneFlushJoints(Scene* scene) {
 
         if (jointCursor + jointCount > vs->totalSkinJointCount) {
             utils::warn("Scene '%s' skin entity %u overflows per-scene joint buffer (%u + %u > %u)",
-                 scene->name.data,
-                 entity,
-                 jointCursor,
-                 jointCount,
-                 vs->totalSkinJointCount);
-            jointCount =
-                vs->totalSkinJointCount > jointCursor ? (vs->totalSkinJointCount - jointCursor) : 0;
+                        scene->name.data,
+                        entity,
+                        jointCursor,
+                        jointCount,
+                        vs->totalSkinJointCount);
+            jointCount = vs->totalSkinJointCount > jointCursor
+                             ? vs->totalSkinJointCount - jointCursor
+                             : 0;
             if (jointCount == 0) break;
         }
 
         skin->jointBufferCursor = jointCursor;
-        skinMap[entity]         = jointCursor;
+        skinMap[entity] = jointCursor;
 
         for (u32 j = 0; j < jointCount; j++) {
-            u32 jointEntity    = skin->joints[j];
-            WorldTransform* wt = transformGetWorld(scene, jointEntity);
-            LastTransform* lt  = getComponent(scene, LastTransform, jointEntity);
-            mat4 worldMat;
-            if (wt && lt) {
-                Transform lerp = {};
-                quatSlerpShortest(lt->rot, wt->rot, utils::timer.alpha, lerp.rot);
-                glm_vec3_lerp(lt->pos, wt->pos, utils::timer.alpha, lerp.pos);
-                lerp.pos[3] = glm_lerp(lt->pos[3], wt->pos[3], utils::timer.alpha);
-                transformToMat4(&lerp, worldMat);
-            } else if (wt) {
-                transformToMat4((Transform*)wt, worldMat);
-            } else {
-                glm_mat4_identity(worldMat);
-            }
+            u32 jointEntity = skin->joints[j];
+            u32 jointIndex = jointCursor + j;
 
-            glm_mat4_mul(worldMat, reinterpret_cast<vec4*>(&skin->inverseBindMatrices[j * 16]), jointMatrices[jointCursor + j]);
+            double chainRot[4];
+            double chainPos[3];
+            double chainScale;
+            jointWorldChainD(scene,
+                             jointEntity,
+                             JOINT_CHAIN_MAX_DEPTH,
+                             chainRot,
+                             chainPos,
+                             &chainScale);
+
+            JointWorldAbs& current = currentAbs[jointIndex];
+            for (int r = 0; r < 4; r++) current.rot[r] = static_cast<float>(chainRot[r]);
+            for (int r = 0; r < 3; r++) current.pos[r] = chainPos[r];
+            current.scale = static_cast<float>(chainScale);
+
+            const JointWorldAbs* previous = historyValid ? &previousAbs[jointIndex] : nullptr;
+            skinJointMatrixD(&current,
+                             previous,
+                             anchor,
+                             reinterpret_cast<vec4*>(&skin->inverseBindMatrices[j * 16]),
+                             jointMatrices[jointIndex]);
         }
 
         jointCursor += jointCount;
     }
+
+    vs->jointWorldFrame[fi] = tick;
 }
 
 void vulkanSceneFlushTransforms(VulkanScene* vulkanScene) {

@@ -119,6 +119,31 @@ namespace game {
     static u32 playerEntityId;
     static bool playerReady;
 
+    static void playerSetFootPos(engine::Transform* transform, Player* player, const double* footPos) {
+        for (int i = 0; i < 3; i++) {
+            transform->pos[i] = static_cast<float>(footPos[i]);
+            player->posAbs[i] = footPos[i];
+        }
+        player->posAbsValid = true;
+
+        engine::TransformResidual* residual =
+            getComponent(playerScene, engine::TransformResidual, playerEntityId);
+        if (!residual) {
+            residual = createComponent(playerScene, engine::TransformResidual, playerEntityId);
+        }
+        if (residual) {
+            for (int i = 0; i < 3; i++) {
+                residual->pos[i] = footPos[i] - static_cast<double>(transform->pos[i]);
+            }
+        }
+    }
+
+    static void playerWarpCharacter(Player* player, const double* footPos) {
+        if (!player->character) return;
+        double pos[3] = {footPos[0], footPos[1], footPos[2]};
+        joltCharacterSetPositionD64(player->character, pos);
+    }
+
     engine::Scene* getPlayerScene(void) {
         return playerScene;
     }
@@ -189,9 +214,11 @@ namespace game {
         if (!transform || !player) return false;
 
         engine::transformActivateAndSaveLastSubtree(playerScene, playerEntityId);
-        glm_vec3_copy(pos, transform->pos);
-
-        if (player->character) joltCharacterSetPosition(player->character, transform->pos);
+        double footPos[3] = {static_cast<double>(pos[0]),
+                             static_cast<double>(pos[1]),
+                             static_cast<double>(pos[2])};
+        playerSetFootPos(transform, player, footPos);
+        playerWarpCharacter(player, footPos);
         if (player->sensorBody) joltBodySetPosition(player->sensorBody, transform->pos);
 
         player->autoRun = false;
@@ -406,6 +433,12 @@ namespace game {
                                 (gCameraMode == CAM_MODE_ISO) ? "isometric" : "orbit");
                 }
 
+                playerEntityId = entityId;
+                double startPosD[3] = {static_cast<double>(transform->pos[0]),
+                                       static_cast<double>(transform->pos[1]),
+                                       static_cast<double>(transform->pos[2])};
+                playerSetFootPos(transform, player, startPosD);
+
                 // Create Jolt CharacterVirtual
                 float startPos[3]  = {transform->pos[0], transform->pos[1], transform->pos[2]};
                 player->character  = joltCharacterCreate(playerCapsuleHalfHeight,
@@ -416,6 +449,7 @@ namespace game {
                                                              playerCapsuleRadius,
                                                              startPos,
                                                              (uint64_t)entityId);
+                playerWarpCharacter(player, startPosD);
                 // Hold the character at its spawn position until the streaming
                 // heightfield body under it exists (Azgaar world). In the regular
                 // (mesh) world the active heightmap is nullptr, so this clears on the
@@ -431,8 +465,7 @@ namespace game {
                 stepSound        = engine::soundLoad("sound/player/step-mono.ogg");
                 hitSound         = engine::soundLoad("sound/player/hit.ogg");
 
-                playerEntityId = entityId;
-                playerReady    = true;
+                playerReady = true;
 
                 // WoW-style silhouette: keep the player visible as a black
                 // outline when geometry sits between the camera and her.
@@ -1349,16 +1382,14 @@ namespace game {
         }
         joltCharacterUpdate(player->character, desiredVel, utils::timer.dt);
 
-        // Read back position from Jolt
-        float charPos[3];
-        joltCharacterGetPosition(player->character, charPos);
-        transform->pos[0] = charPos[0];
-        transform->pos[1] = charPos[1];
-        transform->pos[2] = charPos[2];
+        // Read back position from Jolt without narrowing the absolute position.
+        double charPos[3];
+        joltCharacterGetPositionD64(player->character, charPos);
+        playerSetFootPos(transform, player, charPos);
 
         // Sync sensor body so overlap queries can find the player
         if (player->sensorBody) {
-            joltBodySetPosition(player->sensorBody, charPos);
+            joltBodySetPosition(player->sensorBody, transform->pos);
         }
 
         // While moving, rotate the whole character toward movement direction so
@@ -1542,18 +1573,14 @@ namespace game {
         glm_vec3_scale(direction, 2, direction);
         glm_vec3_add(direction, camT->pos, direction);
 
-        // Place the player at the camera position.
-        transform->pos[0] = direction[0];
-        transform->pos[1] = camT->pos[1] - 3;
-        transform->pos[2] = direction[2];
-        // glm_vec3_copy(camT->pos, transform->pos);
-        // transform->pos[3] = 1.0f;
-
-        // Sync the Jolt character controller so it doesn't rubber-band back
-        // when the player regains control.
-        if (player->character) {
-            joltCharacterSetPosition(player->character, transform->pos);
-        }
+        // Place the player at the camera position while preserving the exact
+        // absolute position for the camera and skeleton.
+        engine::transformActivateAndSaveLastSubtree(playerScene, playerEntityId);
+        double footPos[3] = {static_cast<double>(direction[0]),
+                             static_cast<double>(camT->pos[1] - 3.0f),
+                             static_cast<double>(direction[2])};
+        playerSetFootPos(transform, player, footPos);
+        playerWarpCharacter(player, footPos);
         if (player->sensorBody) {
             joltBodySetPosition(player->sensorBody, transform->pos);
         }

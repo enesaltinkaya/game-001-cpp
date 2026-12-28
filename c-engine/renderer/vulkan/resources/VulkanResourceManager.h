@@ -164,8 +164,8 @@ void vulkanResourceSetTerrainSplatUdim(u32 groupIndex, u32 udimTileIndex, u32 te
 void vulkanResourceSetTerrainSplatGroupCount(u32 count);
 u32 vulkanResourceGetTerrainSplatGroupCount(void);
 void vulkanResourceDebugTerrainSplat(void);
-u32  vulkanResourceGetTerrainPomEnabled(void);
-void vulkanResourceSetTerrainPomEnabled(u32 enabled);
+u32  vulkanResourceGetRoadPomEnabled(void);
+void vulkanResourceSetRoadPomEnabled(u32 enabled);
 
 void vulkanResourceGetTerrainState(u32* grassAlbedoIndex, u32* cliffAlbedoIndex,
                                     u32* splatGroupCount, float worldMin[3], float worldMax[3]);

@@ -3,6 +3,7 @@
 #include <jansson.h>
 #include <math.h>
 #include <ctype.h>
+#include <algorithm>
 
 // Defined later in this file; parseRivers (near the top) needs a forward
 // declaration since it is inserted before the definition.
@@ -428,6 +429,65 @@ static AzgaarMarkerKind parseMarkerKind(const char* type) {
     return AZGAAR_MARKER_OTHER;
 }
 
+static i32 azgaarHex4(const char* s) {
+    i32 v = 0;
+    for (i32 k = 0; k < 4; k++) {
+        char c = s[k];
+        if (c >= '0' && c <= '9')
+            v = (v << 4) + (c - '0');
+        else if (c >= 'a' && c <= 'f')
+            v = (v << 4) + (c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')
+            v = (v << 4) + (c - 'A' + 10);
+        else
+            return -1;
+    }
+    return v;
+}
+
+// FMG notes/HTML fragments can carry orphan surrogate escapes (\uD800..\uDFFF)
+// that Jansson rejects.  Retry the parse with those code units replaced by
+// U+FFFD; the replacement is the same 6 bytes, so offsets stay valid.
+static json_t* azgaarJsonLoadLenient(const char* data, u32 len, json_error_t* jerr) {
+    json_t* root = json_loadb(data, len, 0, jerr);
+    if (root) return root;
+
+    std::vector<char> sanitized(data, data + len);
+    u32 i = 0u;
+    while (i + 1u < len) {
+        if (sanitized[i] != '\\') {
+            i++;
+            continue;
+        }
+        if (sanitized[i + 1u] != 'u') {
+            i += 2u;
+            continue;
+        }
+        if (i + 6u > len) break;
+        i32 v = azgaarHex4(sanitized.data() + i + 2u);
+        if (v < 0) {
+            i += 2u;
+            continue;
+        }
+        bool high = v >= 0xd800 && v <= 0xdbff;
+        bool low  = v >= 0xdc00 && v <= 0xdfff;
+        if (high && i + 12u <= len && sanitized[i + 6u] == '\\' && sanitized[i + 7u] == 'u') {
+            i32 lo = azgaarHex4(sanitized.data() + i + 8u);
+            if (lo >= 0xdc00 && lo <= 0xdfff) {
+                i += 12u;
+                continue;
+            }
+        }
+        if (high || low) {
+            memcpy(sanitized.data() + i, "\\uFFFD", 6u);
+            i += 6u;
+            continue;
+        }
+        i += 6u;
+    }
+    return json_loadb(sanitized.data(), sanitized.size(), 0, jerr);
+}
+
 // Parse section 35 markers into world->markers (positions -> world space).
 // All markers are kept (kind OTHER included) so ids stay stable; the landmark
 // system filters by kind.  Failure-tolerant: a missing section leaves zero
@@ -440,7 +500,7 @@ static void parseMarkers(AzgaarWorld* world, const char* data, u32 size) {
         return;
     }
     json_error_t jerr = {};
-    json_t* arr = json_loadb(json, len, 0, &jerr);
+    json_t* arr = azgaarJsonLoadLenient(json, len, &jerr);
     if (!arr || !json_is_array(arr)) {
         utils::warn("Azgaar .map markers section is malformed; no landmarks (%s)", jerr.text);
         if (arr) json_decref(arr);
@@ -1776,6 +1836,14 @@ static void azgaarParseWinds(const char* settings, u32 settingsLen, float winds[
     json_decref(root);
 }
 
+static void azgaarParseWindsArray(json_t* arr, float winds[6]) {
+    if (!json_is_array(arr)) return;
+    for (u32 i = 0u; i < 6u && i < json_array_size(arr); i++) {
+        json_t* v = json_array_get(arr, i);
+        if (json_is_number(v)) winds[i] = static_cast<float>(json_number_value(v));
+    }
+}
+
 static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     if (!utils::dataManagerFileExists(path)) {
         utils::warn("Azgaar .map not found: %s", path);
@@ -1805,23 +1873,66 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
 
     world->widthPx       = azgaarMapFieldDouble(params, paramsLen, 4u, 0.0);
     world->heightPx      = azgaarMapFieldDouble(params, paramsLen, 5u, 0.0);
-    world->distanceScale = azgaarMapFieldDouble(settings, settingsLen, 1u, 1.0);
-    azgaarMapFieldStr(settings,
-                      settingsLen,
-                      0u,
-                      world->distanceUnit,
-                      sizeof(world->distanceUnit),
-                      "px");
-    azgaarMapFieldStr(settings, settingsLen, 3u, world->heightUnit, sizeof(world->heightUnit), "m");
-    world->heightExponent = azgaarMapFieldDouble(settings, settingsLen, 4u, 1.0);
+
+    // FMG 1.16x stores settings as a JSON object; older saves use pipe-delimited
+    // fields.  Support both: the JSON payload carries distance/height units and
+    // winds nested under `units` / `climate`.
+    bool settingsParsed = false;
+    if (settingsLen > 0u && settings[0] == '{') {
+        json_error_t settingsErr = {};
+        json_t* root = json_loadb(settings, settingsLen, 0, &settingsErr);
+        if (json_is_object(root)) {
+            json_t* units    = json_object_get(root, "units");
+            json_t* distance = json_is_object(units) ? json_object_get(units, "distance") : nullptr;
+            json_t* height   = json_is_object(units) ? json_object_get(units, "height") : nullptr;
+
+            world->distanceScale = jsonNumberOr(distance, "scale", 1.0);
+            const char* distUnit = jsonStringOr(distance, "unit", nullptr);
+            snprintf(world->distanceUnit,
+                     sizeof(world->distanceUnit),
+                     "%s",
+                     (distUnit && *distUnit) ? distUnit : "px");
+            const char* heightUnit = jsonStringOr(height, "unit", nullptr);
+            snprintf(world->heightUnit,
+                     sizeof(world->heightUnit),
+                     "%s",
+                     (heightUnit && *heightUnit) ? heightUnit : "m");
+            world->heightExponent = jsonNumberOr(height, "exponent", 1.0);
+
+            json_t* lore   = json_object_get(root, "lore");
+            const char* mn = json_is_object(lore) ? jsonStringOr(lore, "name", nullptr) : nullptr;
+            snprintf(world->mapName,
+                     sizeof(world->mapName),
+                     "%s",
+                     (mn && *mn) ? mn : "Unnamed");
+
+            json_t* climate = json_object_get(root, "climate");
+            json_t* winds   = json_is_object(climate) ? json_object_get(climate, "winds")
+                                                      : json_object_get(root, "winds");
+            azgaarParseWindsArray(winds, world->winds);
+            settingsParsed = true;
+        }
+        json_decref(root);
+    }
+    if (!settingsParsed) {
+        world->distanceScale = azgaarMapFieldDouble(settings, settingsLen, 1u, 1.0);
+        azgaarMapFieldStr(settings,
+                          settingsLen,
+                          0u,
+                          world->distanceUnit,
+                          sizeof(world->distanceUnit),
+                          "px");
+        azgaarMapFieldStr(settings, settingsLen, 3u, world->heightUnit, sizeof(world->heightUnit), "m");
+        world->heightExponent = azgaarMapFieldDouble(settings, settingsLen, 4u, 1.0);
+        azgaarMapFieldStr(settings,
+                          settingsLen,
+                          20u,
+                          world->mapName,
+                          sizeof(world->mapName),
+                          "Unnamed");
+        azgaarParseWinds(settings, settingsLen, world->winds);
+    }
     if (world->heightExponent <= 0.0) world->heightExponent = 1.0;
-    azgaarMapFieldStr(settings,
-                      settingsLen,
-                      20u,
-                      world->mapName,
-                      sizeof(world->mapName),
-                      "Unnamed");
-    azgaarParseWinds(settings, settingsLen, world->winds);
 
     // FMG .map distance: settings[0] = unit ("km"/"mi"/"m"/"ft"),
     // settings[1] = scale, so 1 pixel = scale * unitToMeters(unit) metres.
@@ -1967,17 +2078,52 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
                     azgaarHexToRgb(jsonStringOr(obj, "color", "#cccccc"), b->color);
                     b->habitability = static_cast<u32>(jsonNumberOr(obj, "habitability", 0.0));
                     b->iconsDensity = static_cast<u32>(jsonNumberOr(obj, "iconsDensity", 0.0));
-                    // Species icon names (FMG weighs each by repetition).  Only
-                    // used by the props scatter (workstream B); harmless if
-                    // absent (empty list → no vegetation for that biome).
+                    // Species icon names + weights.  FMG >= 1.16 stores an
+                    // object (`{"grass":{"weight":1}}`); older saves store an
+                    // array where repetition is the weight.  Only used by the
+                    // props scatter (workstream B); harmless if absent (empty
+                    // list → no vegetation for that biome).
                     json_t* icons = json_object_get(obj, "icons");
                     if (json_is_array(icons)) {
                         u32 n = json_array_size(icons);
                         if (n > AZGAAR_BIOME_MAX_ICONS) n = AZGAAR_BIOME_MAX_ICONS;
                         for (u32 k = 0u; k < n; k++) {
                             const char* s = json_string_value(json_array_get(icons, k));
+                            b->iconWeight[k] = 1u;
                             if (!s) continue;
                             snprintf(b->icons[k], AZGAAR_ICON_NAME_LEN, "%s", s);
+                        }
+                        b->iconCount = n;
+                    } else if (json_is_object(icons)) {
+                        // Sort by name so jansson's hashtable iteration order
+                        // cannot change the scatter's weighted species picks.
+                        struct IconEntry {
+                            char name[AZGAAR_ICON_NAME_LEN];
+                            u32  weight;
+                        };
+                        IconEntry entries[AZGAAR_BIOME_MAX_ICONS];
+                        u32 n = 0u;
+                        const char* key;
+                        json_t* value;
+                        json_object_foreach(icons, key, value) {
+                            if (n >= AZGAAR_BIOME_MAX_ICONS) break;
+                            double weight = 1.0;
+                            if (json_is_object(value)) {
+                                weight = jsonNumberOr(value, "weight", 1.0);
+                            } else if (json_is_number(value)) {
+                                weight = json_number_value(value);
+                            }
+                            if (!(weight > 0.0)) continue;
+                            snprintf(entries[n].name, AZGAAR_ICON_NAME_LEN, "%s", key);
+                            entries[n].weight = static_cast<u32>(weight);
+                            n++;
+                        }
+                        std::sort(entries, entries + n, [](const IconEntry& a, const IconEntry& b) {
+                            return strcmp(a.name, b.name) < 0;
+                        });
+                        for (u32 k = 0u; k < n; k++) {
+                            memcpy(b->icons[k], entries[k].name, AZGAAR_ICON_NAME_LEN);
+                            b->iconWeight[k] = entries[k].weight;
                         }
                         b->iconCount = n;
                     }

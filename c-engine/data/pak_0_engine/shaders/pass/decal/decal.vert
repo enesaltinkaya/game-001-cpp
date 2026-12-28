@@ -13,6 +13,7 @@ struct DecalGpu {
     vec4 params1;
     uvec4 params2;
     vec4 params3;
+    vec4 params4;
 };
 
 layout(buffer_reference, std430) buffer DecalBufferRef {

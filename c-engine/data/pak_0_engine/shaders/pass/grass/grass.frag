@@ -128,7 +128,9 @@ void main() {
                                                   vec3(0.15, 1.0, 0.15),
                                                   vec3(0.2, 0.4, 1.0),
                                                   vec3(1.0, 1.0, 0.2),
-                                                  vec3(1.0, 0.2, 1.0));
+                                                  vec3(1.0, 0.2, 1.0),
+                                                  vec3(0.2, 1.0, 1.0),
+                                                  vec3(1.0, 0.55, 0.1));
         outColor    = vec4(bandColor[min(band, GRASS_BAND_COUNT - 1)], 1.0);
         outNormal   = OctEncode(vec3(0.0, 1.0, 0.0));
         outMaterial = vec4(GRASS_ROUGHNESS, 0.0, 1.0, 0.0);

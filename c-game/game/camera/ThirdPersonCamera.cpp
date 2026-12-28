@@ -1,5 +1,6 @@
 #include "camera/ThirdPersonCamera.h"
 
+#include "player/Player.h"
 #include "ecs/Ecs.h"
 #include "ecs/system/camera/CameraComponent.h"
 #include "ecs/system/camera/CameraSystem.h"
@@ -139,6 +140,14 @@ void thirdPersonCameraUpdate(void) {
     engine::Transform* transform = getComponent(tpCam.followScene, engine::Transform, tpCam.followEntityId);
     if (!transform) return;
 
+    double followAbs[3];
+    Player* followPlayer = getComponent(tpCam.followScene, Player, tpCam.followEntityId);
+    if (followPlayer && followPlayer->posAbsValid) {
+        for (int i = 0; i < 3; i++) followAbs[i] = followPlayer->posAbs[i];
+    } else {
+        for (int i = 0; i < 3; i++) followAbs[i] = static_cast<double>(transform->pos[i]);
+    }
+
     // ── Position camera behind player (orbit on a sphere) ──────────────
     float camYaw   = tpCam.yaw;
     float camPitch = tpCam.pitch;
@@ -275,6 +284,14 @@ void thirdPersonCameraUpdate(void) {
 
     glm_vec3_copy(desiredCamPos, tpCam.camTransform->pos);
     tpCam.camTransform->pos[3] = 1.0f;
+
+    double eyeAbs[3];
+    for (int i = 0; i < 3; i++) {
+        eyeAbs[i] = followAbs[i] +
+                    (static_cast<double>(desiredCamPos[i]) -
+                     static_cast<double>(transform->pos[i]));
+    }
+    engine::cameraSetPositionAbs(tpCam.camera, eyeAbs);
 
     engine::vulkanShadowPassSetFocusDistance(fullOrbitDist);
 

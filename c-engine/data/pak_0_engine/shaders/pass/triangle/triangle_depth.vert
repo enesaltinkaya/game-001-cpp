@@ -110,12 +110,18 @@ void main() {
         worldNormal = transformDirection(normal, transform.rot, vec3(1.0));
     }
 
-    // Depth uses the main camera VP (must match the color pass for depth-equal test)
-    gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(worldPos, 1.0);
-
-    // Velocity uses the stable VP matrices.
-    outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitter * vec4(worldPos, 1.0);
-    outClipPrev    = sceneBuffer.cameras[0].prevViewProjectionNoJitter * vec4(prevWorldPos, 1.0);
+    if (isSkinned && skinOffset != 0xFFFFFFFF) {
+        gl_Position = sceneBuffer.cameras[0].viewProjectionRender * vec4(worldPos, 1.0);
+        outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitterRender * vec4(worldPos, 1.0);
+        outClipPrev = sceneBuffer.cameras[0].prevViewProjectionNoJitterRender *
+                      vec4(prevWorldPos, 1.0);
+    } else {
+        // Depth uses the main camera VP (must match the color pass for depth-equal test)
+        gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(worldPos, 1.0);
+        // Velocity uses the stable VP matrices.
+        outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitter * vec4(worldPos, 1.0);
+        outClipPrev = sceneBuffer.cameras[0].prevViewProjectionNoJitter * vec4(prevWorldPos, 1.0);
+    }
 
     uint baseIndex = vertexIndex * vertexStrideWords;
     outUV         = unpackUnorm2x16(attrBuf.data[baseIndex + 3]);

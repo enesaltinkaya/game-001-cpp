@@ -124,7 +124,7 @@ void main() {
         uint jointsWord  = attrBuf.data[bIdx + 4];
         uint weightsWord = attrBuf.data[bIdx + 5];
         mat4 skinMatrix  = computeSkinMatrixFromWords(skinOffset, jointsWord, weightsWord);
-        worldPos = (skinMatrix * vec4(position, 1.0)).xyz;
+        worldPos = anchorToWorld((skinMatrix * vec4(position, 1.0)).xyz);
     } else {
         Transform transform = transformBuffer.transforms[inst.entity];
         worldPos = transformVertex(position, transform.pos.xyz, transform.rot, vec3(transform.pos.w));

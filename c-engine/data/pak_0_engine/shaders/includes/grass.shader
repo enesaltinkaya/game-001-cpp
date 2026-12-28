@@ -25,7 +25,7 @@
  *     of a rendered terrain proxy target.
  */
 
-#define GRASS_BAND_COUNT 5
+#define GRASS_BAND_COUNT 7
 #define GRASS_GOLDEN_ANGLE 2.39996323
 #define GRASS_FLOOR_NEAR 8.0
 #define GRASS_FLOOR_FAR  40.0
@@ -98,16 +98,21 @@ layout(buffer_reference, std430) buffer GrassTileTableRef {
     GrassTile tiles[GRASS_MAX_TILES];
 };
 
+// 24 B: recordOffset/blades/segments are packed into one word so seven bands
+// fit the 256 B push-constant budget.  Bit layout mirrors GrassBandPc in
+// VulkanGrassPass.cpp.
 struct GrassBand {
-    uint recordOffset;
-    uint bladesPerTuft;
-    uint segments;
+    uint packed;      // bits 0..19 recordOffset, 20..22 blades-1, 23..25 segments-1
     float widthScale;
     float inner;
     float outer;
     float innerFade;
     float outerFade;
 };
+
+uint grassBandRecordOffset(GrassBand b) { return b.packed & 0xFFFFFu; }
+uint grassBandBlades(GrassBand b) { return ((b.packed >> 20u) & 7u) + 1u; }
+uint grassBandSegments(GrassBand b) { return ((b.packed >> 23u) & 7u) + 1u; }
 
 #ifdef GRASS_GEN_PUSH
 layout(push_constant) uniform PushConstants {
@@ -456,16 +461,18 @@ GrassVertexRef grassResolveVertex(void) {
     if (gl_DrawID >= bandCount) return r;
 
     GrassBand band = bands[gl_DrawID];
-    uint vertsPerBlade = 2u * (band.segments + 1u);
+    uint bandSegments = grassBandSegments(band);
+    uint vertsPerBlade = 2u * (bandSegments + 1u);
     if (uint(gl_VertexIndex) >= vertsPerBlade) return r;
 
-    uint tuftIndex   = gl_InstanceIndex / band.bladesPerTuft;
-    r.tuft           = tufts.tufts[band.recordOffset + tuftIndex];
-    r.bladeIndex     = gl_InstanceIndex - tuftIndex * band.bladesPerTuft;
+    uint bandBlades  = grassBandBlades(band);
+    uint tuftIndex   = gl_InstanceIndex / bandBlades;
+    r.tuft           = tufts.tufts[grassBandRecordOffset(band) + tuftIndex];
+    r.bladeIndex     = gl_InstanceIndex - tuftIndex * bandBlades;
     r.vertexInBlade  = uint(gl_VertexIndex);
-    r.segments = band.segments;
+    r.segments = bandSegments;
     r.widthScale = 1.0;
-    r.coarseSegments = band.segments;
+    r.coarseSegments = bandSegments;
     vec2 rel       = r.tuft.base.xz - vec2(fieldCenterX, fieldCenterZ);
     r.lodDist      = sqrt(dot(rel, rel));
 
@@ -488,8 +495,9 @@ GrassVertexRef grassResolveVertex(void) {
 
         if (gl_DrawID + 1u < bandCount) {
             GrassBand coarse = bands[gl_DrawID + 1];
-            if (coarse.segments != band.segments && lodShape > 0.0) {
-                r.coarseSegments = coarse.segments;
+            uint coarseSegments = grassBandSegments(coarse);
+            if (coarseSegments != bandSegments && lodShape > 0.0) {
+                r.coarseSegments = coarseSegments;
                 r.lodBlend = lodShape * blendOut;
             }
         }

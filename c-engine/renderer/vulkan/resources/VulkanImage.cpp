@@ -570,6 +570,10 @@ void vulkanLoadTexture(Texture* texture, bool nonColor, bool genMips) {
 
     // Check if image has pre-generated mipmaps
     bool hasMipData = texture->image.mips > 1;
+    // KTX2 files are compressed (BC7/BC5/BC4) and cannot be blitted; they are
+    // expected to carry their own chain.  Only uncompressed images (PNG/JPG,
+    // raw RGBA) can have mips generated here.
+    bool generateMips = genMips && !texture->image.isKtx;
 
     // Determine mip levels for the Vulkan image
     int mipLevels           = 1;
@@ -578,7 +582,7 @@ void vulkanLoadTexture(Texture* texture, bool nonColor, bool genMips) {
     if (hasMipData) {
         // Use pre-generated mipmaps from the image file
         mipLevels = texture->image.mips;
-    } else if (genMips) {
+    } else if (generateMips) {
         // Generate mipmaps at runtime
         mipLevels = static_cast<int>(std::log2(std::max(texture->image.width, texture->image.height)) + 1);
         usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;  // Need transfer src for mipmap
@@ -634,7 +638,7 @@ void vulkanLoadTexture(Texture* texture, bool nonColor, bool genMips) {
                    .target.img  = vulkanImage,
                    .source.data = texture->image.data,
                    .size        = static_cast<u32>(texture->image.size));
-        if (genMips) {
+        if (generateMips) {
             vulkanImgGenerateMips(cmd, vulkanImage);
         } else {
             vulkanTransition(cmd, vulkanImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);

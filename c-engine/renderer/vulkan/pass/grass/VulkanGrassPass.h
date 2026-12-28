@@ -26,7 +26,7 @@
  *      tuft record as bezier ribbons, drawn through a shared unit index buffer
  *      (no vertex buffer at all).
  *
- * Five nested distance bands (0.1 m cells near the camera out to ~256 m) fade
+ * Seven nested distance bands (0.1 m cells near the camera out to ~1024 m) fade
  * into each other; cell grids are nested so a tuft keeps its world position
  * across LOD changes instead of flickering.
  *

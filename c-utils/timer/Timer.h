@@ -23,6 +23,7 @@ struct Timer {
     bool busyLoop;
     bool fpsLimitChecked;
     u64 frameCounter;
+    u64 tickCounter;
 };
 
 extern Timer timer;

@@ -1,5 +1,6 @@
 #include "camera/TopDownCamera.h"
 
+#include "player/Player.h"
 #include "ecs/Ecs.h"
 #include "ecs/system/camera/CameraComponent.h"
 #include "ecs/system/camera/CameraSystem.h"
@@ -46,6 +47,25 @@ static struct {
     float targetDistance;  // desired orbit distance (set by input)
     float distance;        // current (smoothed) orbit distance
 } tdCam;
+
+static void topDownCameraSetPositionAbs(const engine::Transform* followTransform,
+                                        const vec3 desired) {
+    double followAbs[3];
+    Player* followPlayer = getComponent(tdCam.followScene, Player, tdCam.followEntityId);
+    if (followPlayer && followPlayer->posAbsValid) {
+        for (int i = 0; i < 3; i++) followAbs[i] = followPlayer->posAbs[i];
+    } else {
+        for (int i = 0; i < 3; i++) followAbs[i] = static_cast<double>(followTransform->pos[i]);
+    }
+
+    double eyeAbs[3];
+    for (int i = 0; i < 3; i++) {
+        eyeAbs[i] = followAbs[i] +
+                    (static_cast<double>(desired[i]) -
+                     static_cast<double>(followTransform->pos[i]));
+    }
+    engine::cameraSetPositionAbs(tdCam.camera, eyeAbs);
+}
 
 struct TopDownOccluderFade {
     u32 entity;
@@ -215,6 +235,7 @@ void topDownCameraSetTarget(engine::Scene* scene, u32 entityId) {
     glm_vec3_copy(desired, tdCam.currentPos);
     tdCam.camTransform->pos[3] = 1.0f;
     tdCam.initPos              = true;
+    topDownCameraSetPositionAbs(t, desired);
 
     mat4 lookMat;
     glm_lookat(tdCam.camTransform->pos, lookAt, Y_UP, lookMat);
@@ -267,10 +288,12 @@ void topDownCameraUpdate(void) {
 
     // Get follow target position
     vec3 targetPos = {0.0f, 0.0f, 0.0f};
+    engine::Transform* followTransform = nullptr;
     bool hasTarget = false;
     if (tdCam.followScene && tdCam.followEntityId) {
         engine::Transform* t = getComponent(tdCam.followScene, engine::Transform, tdCam.followEntityId);
         if (t) {
+            followTransform = t;
             targetPos[0] = t->pos[0];
             targetPos[1] = t->pos[1];
             targetPos[2] = t->pos[2];
@@ -311,6 +334,7 @@ void topDownCameraUpdate(void) {
 
     glm_vec3_copy(desired, tdCam.camTransform->pos);
     tdCam.camTransform->pos[3] = 1.0f;
+    if (followTransform) topDownCameraSetPositionAbs(followTransform, desired);
 
     mat4 lookMat;
     glm_lookat(tdCam.camTransform->pos, lookAt, Y_UP, lookMat);

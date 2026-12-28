@@ -92,6 +92,7 @@ void main() {
     uint skinOffset = isSkinned ? entitySkinMap.offsets[inst.entity] : 0xFFFFFFFF;
 
     vec3 worldPos;
+    vec3 clipPos;
     vec3 worldNormal;
     vec3 worldTangent;
 
@@ -99,7 +100,8 @@ void main() {
         uint jointsWord  = attrBuf.data[baseIndex + 4];
         uint weightsWord = attrBuf.data[baseIndex + 5];
         mat4 skinMatrix  = computeSkinMatrixFromWords(skinOffset, jointsWord, weightsWord);
-        worldPos     = (skinMatrix * vec4(position, 1.0)).xyz;
+        clipPos      = (skinMatrix * vec4(position, 1.0)).xyz;
+        worldPos     = anchorToWorld(clipPos);
         worldNormal  = normalize((skinMatrix * vec4(normal, 0.0)).xyz);
         worldTangent = normalize((skinMatrix * vec4(tangent.xyz, 0.0)).xyz);
     } else {
@@ -107,9 +109,12 @@ void main() {
         worldPos     = transformVertex(position, transform.pos.xyz, transform.rot, vec3(transform.pos.w));
         worldNormal  = transformDirection(normal, transform.rot, vec3(1.0));
         worldTangent = transformDirection(tangent.xyz, transform.rot, vec3(1.0));
+        clipPos      = worldPos;
     }
 
-    gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(worldPos, 1.0);
+    mat4 vp = sceneBuffer.cameras[0].viewProjection;
+    if (isSkinned && skinOffset != 0xFFFFFFFF) vp = sceneBuffer.cameras[0].viewProjectionRender;
+    gl_Position = vp * vec4(clipPos, 1.0);
 
     outNormal     = worldNormal;
     outUV         = uv;

@@ -107,6 +107,14 @@ void PhysicsSystem::update() {
         transform->rot[1] = at->rot[1];
         transform->rot[2] = at->rot[2];
         transform->rot[3] = at->rot[3];
+
+        TransformResidual* residual = getComponent(scene, TransformResidual, entity);
+        if (!residual) residual = createComponent(scene, TransformResidual, entity);
+        if (residual) {
+            for (int i = 0; i < 3; i++) {
+                residual->pos[i] = at->posAbs[i] - static_cast<double>(transform->pos[i]);
+            }
+        }
     }
 }
 

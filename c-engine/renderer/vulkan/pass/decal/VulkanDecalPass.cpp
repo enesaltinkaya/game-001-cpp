@@ -19,7 +19,8 @@ typedef struct DecalGpu {
     vec4 params0; // opacity, normalThreshold, edgeFeather, time
     vec4 params1; // uvScale.xy, uvOffset.xy
     u32  params2[4]; // flags, textureId, normalTextureId, unused
-    vec4 params3; // road miter clip planes (slope/intercept x2)
+    vec4 params3; // road join clip planes (slope/intercept x2)
+    vec4 params4; // road capsule: endpoint |z|, box-half-len/half-width
 } DecalGpu;
 
 typedef struct DecalPushConstants {
@@ -65,7 +66,8 @@ void VulkanDecalPass::added() {
     // Road decals render into a dedicated RGBA16F premultiplied layer with
     // alpha-over accumulation, avoiding double-blended / darkened overlaps.
     // Reuses the same decal shaders; only the blend and the (cleared) color
-    // attachment differ. Road instances carry miter clip planes in params3.
+    // attachment differ. Road instances carry join clip planes in params3 and
+    // round-join capsule parameters in params4.
     roadPipeline = vulkanCreatePipe(.name = "decal_road",
                                     .vs = "shaders/pass/decal/spv/decal.vert.spv",
                                     .fs = "shaders/pass/decal/spv/decal.frag.spv",
@@ -149,6 +151,10 @@ static void appendDecals(DecalGpu* dst, u32* count, const DecalInstance* src, si
         dst[*count].params3[1] = d->clip[1];
         dst[*count].params3[2] = d->clip[2];
         dst[*count].params3[3] = d->clip[3];
+        dst[*count].params4[0] = d->capsule[0];
+        dst[*count].params4[1] = d->capsule[1];
+        dst[*count].params4[2] = 0.0f;
+        dst[*count].params4[3] = 0.0f;
         ++*count;
     }
 }

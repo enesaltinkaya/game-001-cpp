@@ -82,10 +82,16 @@ void main() {
         worldNormal  = transformDirection(inNormal, transform.rot, vec3(1.0));
     }
 
-    gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(worldPos, 1.0);
-
-    outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitter * vec4(worldPos, 1.0);
-    outClipPrev    = sceneBuffer.cameras[0].prevViewProjectionNoJitter * vec4(prevWorldPos, 1.0);
+    if (isSkinned && skinOffset != 0xFFFFFFFFu) {
+        gl_Position = sceneBuffer.cameras[0].viewProjectionRender * vec4(worldPos, 1.0);
+        outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitterRender * vec4(worldPos, 1.0);
+        outClipPrev = sceneBuffer.cameras[0].prevViewProjectionNoJitterRender *
+                      vec4(prevWorldPos, 1.0);
+    } else {
+        gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(worldPos, 1.0);
+        outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitter * vec4(worldPos, 1.0);
+        outClipPrev = sceneBuffer.cameras[0].prevViewProjectionNoJitter * vec4(prevWorldPos, 1.0);
+    }
 
     outUV         = inUV;
     outMaterialId = inst.materialId;

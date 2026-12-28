@@ -63,7 +63,7 @@ void main() {
 
     if (isSkinned && skinOffset != 0xFFFFFFFFu) {
         mat4 skinMatrix = computeSkinMatrixFromWords(skinOffset, inJoints, inWeights);
-        worldPos = (skinMatrix * vec4(inPosition, 1.0)).xyz;
+        worldPos = anchorToWorld((skinMatrix * vec4(inPosition, 1.0)).xyz);
     } else {
         Transform transform = transformBuffer.transforms[inst.entity];
         worldPos = transformVertex(inPosition, transform.pos.xyz, transform.rot, vec3(transform.pos.w));

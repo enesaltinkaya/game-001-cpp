@@ -189,10 +189,23 @@ static RGBA8 textures sampled by `heightmap_terrain.frag`:
 
 The shader blends, in order: grass base → biome tint → beach/sand band (+
 darker wet-sand strip at the waterline, driven by the fragment's own height)
-→ rock (slope cliff blend + highland band at 55–85% of max land height) →
-snow (isotherm band from the temperature field, Glacier biome forced snow,
-value-noise line breakup).  CPU sampling is available via
+→ rock (slope cliff blend + highland band at 55–85% of max land height) → snow (temperature isotherm + altitude band at 58–86% of max land height,
+threshold warped by 18/70/280 m value noise, slope-gated so cliff rock shows
+through, Glacier biome forced snow).  CPU sampling is available via
 `azgaarWorldSampleClimate` (bilinear over the same grids).
+
+Terrain shading has no parallax occlusion mapping: both the tile-height march
+and the tangent-space grass detail POM were removed.  The road decals
+(`decal.frag`) keep their tangent-space POM, gated by
+`sceneBuffer.terrain.roadPomEnabled` (toggled from the debug GUI).
+
+Distant hills keep surface variation through three world-anchored layers in
+`heightmap_terrain.frag` / `terrain_surface.shader`: 70–550 m dry/green and
+brightness macro noise in the shared surface chain, 90–610 m macro shading
+normals, and a derivative-faded 1.5–31 m turf albedo grain that only fades as
+an octave becomes sub-pixel (grazing-aware, using `dFdx`/`dFdy` of world XZ).
+The macro normal is intentionally not grazing-attenuated: far slopes are viewed
+nearly edge-on, and fading it there left them flat-shaded.
 
 Thresholds are env-overridable at load (`LoadingAzgaar.c`):
 `ENGINE_AZGAAR_SNOW_LO` / `ENGINE_AZGAAR_SNOW_HI` (°C, defaults −1/+3),

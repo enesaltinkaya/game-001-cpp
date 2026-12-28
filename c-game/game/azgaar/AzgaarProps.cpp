@@ -96,22 +96,16 @@ namespace game {
     // Lowest row the fragment shader's 0.5 alpha test keeps (alpha > 128); its
     // V coordinate trims the empty band below the tuft out of the card's UVs.
     // 1.0 = no trim.  Missing alpha / single-row images keep the full UVs.
-    //
-    // Runs on a PRIVATE decode of the PNG: getTextureByName uploads the pixels
-    // to the GPU and then frees the CPU buffer (imageDestory in
-    // vulkanLoadTexture), so t->image.data is never readable after it returns.
-    static float grassMeasureBottomV(const char* path) {
-        if (!utils::dataManagerFileExists(path)) return 1.0f;
-        utils::Image img = utils::imageLoad(path);
-        float bottomV    = 1.0f;
+    static float grassMeasureBottomV(const utils::Image& img) {
+        float bottomV = 1.0f;
         if (img.data && img.channels >= 4 && img.depth == 1 && img.width > 0 &&
             img.height > 1) {
-            const u8* px     = static_cast<const u8*>(img.data);
-            u32 w            = static_cast<u32>(img.width);
-            u32 h            = static_cast<u32>(img.height);
-            u32 ch           = static_cast<u32>(img.channels);
-            u32 lastRow      = 0;
-            bool foundRow     = false;
+            const u8* px = static_cast<const u8*>(img.data);
+            u32 w        = static_cast<u32>(img.width);
+            u32 h        = static_cast<u32>(img.height);
+            u32 ch       = static_cast<u32>(img.channels);
+            u32 lastRow  = 0;
+            bool foundRow = false;
             for (u32 y = h - 1; y > 0; y--) {
                 bool any = false;
                 for (u32 x = 0; x < w; x++) {
@@ -132,15 +126,81 @@ namespace game {
                                                 static_cast<float>(h - 1);
             }
         }
-        utils::imageDestory(&img);
         return bottomV;
+    }
+
+    // The grass PNGs are straight-alpha with RGB = 0 in transparent texels.
+    // Bilinear filtering and mip generation blend those black texels into the
+    // leaf edges, leaving a dark fringe that crawls as the card minifies.
+    // Fill every transparent texel with the nearest opaque texel's RGB (alpha
+    // stays 0) so filtering only blends leaf colours.  The procedural tree
+    // leaf atlases get the same treatment in ProcThreeTreeCardPaint's
+    // padCutouts().
+    static void grassPadCutoutRgb(utils::Image* img) {
+        if (!img || !img->data || img->channels != 4 || img->depth != 1 ||
+            img->width <= 1 || img->height <= 1) return;
+        const u32 w = static_cast<u32>(img->width);
+        const u32 h = static_cast<u32>(img->height);
+        u8* px      = static_cast<u8*>(img->data);
+        const size_t n = static_cast<size_t>(w) * h;
+        std::vector<u8> seen(n, 0);
+        std::vector<u32> queue;
+        queue.reserve(n);
+        for (size_t p = 0; p < n; p++) {
+            if (px[p * 4u + 3u] != 0) {
+                seen[p] = 1;
+                queue.push_back(static_cast<u32>(p));
+            }
+        }
+        static const int kDx[4] = {-1, 1, 0, 0};
+        static const int kDy[4] = {0, 0, -1, 1};
+        for (size_t head = 0; head < queue.size(); head++) {
+            const u32 p   = queue[head];
+            const u32 x   = p % w;
+            const u32 y   = p / w;
+            const u8* src = px + static_cast<size_t>(p) * 4u;
+            for (int k = 0; k < 4; k++) {
+                const int nx = static_cast<int>(x) + kDx[k];
+                const int ny = static_cast<int>(y) + kDy[k];
+                if (nx < 0 || ny < 0 || nx >= static_cast<int>(w) ||
+                    ny >= static_cast<int>(h)) continue;
+                const u32 np = static_cast<u32>(ny) * w + static_cast<u32>(nx);
+                if (seen[np]) continue;
+                seen[np] = 1;
+                u8* dst = px + static_cast<size_t>(np) * 4u;
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                queue.push_back(np);
+            }
+        }
     }
 
     static void grassLoadTextures(void) {
         if (g_grassTexLoaded) return;
         for (u32 i = 0; i < kGrassTexCount; i++) {
-            float bottomV = grassMeasureBottomV(kGrassTexPaths[i]);
-            engine::Texture* t = engine::getTextureByName(kGrassTexPaths[i]);
+            const char* path = kGrassTexPaths[i];
+            utils::Image img = {};
+            if (utils::dataManagerFileExists(path)) {
+                img = utils::imageLoad(path);
+            }
+            float bottomV = 1.0f;
+            engine::Texture* t = nullptr;
+            if (img.data && img.channels == 4 && img.depth == 1 && img.width > 0 &&
+                img.height > 0) {
+                bottomV = grassMeasureBottomV(img);
+                grassPadCutoutRgb(&img);
+                // createTextureFromRgba generates the mip chain on upload; the
+                // texture is keyed by its path like getTextureByName would.
+                t = engine::createTextureFromRgba(path,
+                                                  static_cast<const u8*>(img.data),
+                                                  static_cast<u32>(img.width),
+                                                  static_cast<u32>(img.height),
+                                                  false);
+            } else {
+                t = engine::getTextureByName(path);
+            }
+            if (img.data) utils::imageDestory(&img);
             if (t && t->id >= 0) {
                 g_grassTexIds[i] = static_cast<u32>(t->id);
                 g_grassAspects[i] =
@@ -150,11 +210,11 @@ namespace game {
                 g_grassBottomVs[i] = bottomV;
                 if (bottomV < 1.0f) {
                     utils::info("azgaarProps: grass texture %s trims %.1f%% empty bottom band",
-                                kGrassTexPaths[i],
+                                path,
                                 (1.0f - bottomV) * 100.0f);
                 }
             } else {
-                utils::warn("azgaarProps: grass texture not found: %s", kGrassTexPaths[i]);
+                utils::warn("azgaarProps: grass texture not found: %s", path);
                 g_grassTexIds[i]     = NO_PROPS_TEX;
                 g_grassAspects[i]    = 1.0f;
                 g_grassBottomVs[i]   = 1.0f;
@@ -171,10 +231,19 @@ namespace game {
     // cards back on (A/B comparison), =0 keeps them off even with blades off.
     // Evaluated at scatter time, so a runtime toggle only takes effect on tiles
     // that scatter after it.
+    static bool grassCardsForceAll(void) {
+        static int v = -1;
+        if (v < 0) {
+            const char* env = getenv("ENGINE_GRASS_CARDS");
+            v = (env && *env && atof(env) > 0.0f) ? 1 : 0;
+        }
+        return v != 0;
+    }
+
     static bool grassCardsActive(void) {
         const char* env = getenv("ENGINE_GRASS_CARDS");
         if (env && *env) return atof(env) > 0.0f;
-        return engine::vulkanGrassIsDisabled();
+        return true;
     }
 
     // Per-(species, variant) cull spheres in unit-height space, parallel to the
@@ -2543,7 +2612,8 @@ namespace game {
     static u32 iconToSpecies(const char* name) {
         if (!name || !name[0]) return (u32)-1;
         if (strcmp(name, "grass") == 0) return AZGAAR_PROP_GRASS_TUFT;
-        if (strcmp(name, "conifer") == 0) return AZGAAR_PROP_CONIFER;
+        if (strcmp(name, "conifer") == 0 || strcmp(name, "coniferSnow") == 0)
+            return AZGAAR_PROP_CONIFER;
         if (strcmp(name, "deciduous") == 0) return AZGAAR_PROP_DECIDUOUS;
         if (strcmp(name, "acacia") == 0) return AZGAAR_PROP_ACACIA;
         if (strcmp(name, "palm") == 0) return AZGAAR_PROP_PALM;
@@ -2556,17 +2626,20 @@ namespace game {
         return (u32)-1;  // dune and others: no placeholder mesh yet
     }
 
-    // Precompute the per-biome species mix (weighted by icon repetition) from the
-    // world's biome table.  Grassy biomes get a small flower sprinkle added.
+    // Precompute the per-biome species mix (weighted by the biome's icon
+    // weights) from the world's biome table.  Grassy biomes get a small flower
+    // sprinkle added.
     static void precomputeBiomeSpecies(const AzgaarWorld* world, BiomeSpecies* out, u32 count) {
         for (u32 b = 0; b < count && b < world->biomeCount; b++) {
             out[b]                   = BiomeSpecies{};
             const AzgaarBiome* biome = &world->biomes[b];
             if (biome->iconCount == 0) continue;
-            // Count each species' weight (repetition).  Fold duplicates into one slot.
+            // Add each species' authored weight.  Fold duplicates into one slot.
             for (u32 k = 0; k < biome->iconCount; k++) {
                 u32 sp = iconToSpecies(biome->icons[k]);
                 if (sp == (u32)-1 || sp >= AZGAAR_PROP_COUNT) continue;
+                u32 w = biome->iconWeight[k];
+                if (w == 0u) continue;
                 u32 slot = (u32)-1;
                 for (u32 s = 0; s < out[b].count; s++) {
                     if (out[b].species[s] == sp) {
@@ -2578,8 +2651,8 @@ namespace game {
                     slot                 = out[b].count++;
                     out[b].species[slot] = sp;
                 }
-                out[b].weight[slot]++;
-                out[b].totalWeight++;
+                out[b].weight[slot] += w;
+                out[b].totalWeight += w;
             }
             // Grassy biomes: add a flower sprinkle (10% of the grass weight).
             u32 grassW = 0;
@@ -2668,8 +2741,10 @@ namespace game {
 
     // Per-species distance caps (metres): trees 800, grass/reed/flower/
     // cactus 400, shrub 180, rocks 500, buildings + landmarks 2000.
+    // The grass tuft cap is the far-card ring while blades are live; the dense
+    // fallback (blades off) keeps the old 400 m cap via propsCullDist.
     static const float kCullDist[AZGAAR_PROP_COUNT] = {
-        [AZGAAR_PROP_GRASS_TUFT]     = 400.0f,
+        [AZGAAR_PROP_GRASS_TUFT]     = 2200.0f,
         [AZGAAR_PROP_CONIFER]        = 800.0f,
         [AZGAAR_PROP_CONIFER_FAR]    = 800.0f,
         [AZGAAR_PROP_CONIFER_FAR2]   = 800.0f,
@@ -2749,6 +2824,9 @@ namespace game {
     static const float kImpostorRequestIntervalM = 32.0f;  // rescan after this travel
 
     static float propsCullDist(u32 sp) {
+        if (sp == AZGAAR_PROP_GRASS_TUFT && engine::vulkanGrassIsDisabled()) {
+            return 400.0f;  // dense 0.25/m² fallback, original range
+        }
         if (sp < AZGAAR_PROP_COUNT && g_impostorReady[sp].load(std::memory_order_relaxed)) {
             return kImpostorTreeCullDist;
         }
@@ -3796,19 +3874,23 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                     slope <= kSpecies[AZGAAR_PROP_GRASS_TUFT].slopeMax &&
                     !roadNear(&g_roadHash, wx, wz, 20.0f) &&
                     vegetationMaskAllows(wx, wz)) {
-                    // Lush undergrowth: every eligible texel spawns a 4-card
-                    // cluster (0.25/m² uniform, no clump gate) so grassland reads
-                    // as a meadow rather than scattered tufts.
-                    float underD = 0.12f * (tsz * tsz);
-                    if (propsRand(tileSeed, tx, tz, 0xD1) < underD) {
+                    // With blades live the cards are a sparse crossed-clump
+                    // layer (larger so they still read at distance) over the
+                    // whole card range.  With blades off they stay the dense
+                    // 4-card 0.25/m² undergrowth they always were.
+                    const bool  farCards     = !engine::vulkanGrassIsDisabled() && !grassCardsForceAll();
+                    const u32   clusterCards = farCards ? 2u : 4u;
+                    const float cardArm      = farCards ? 0.25f : 2.0f;
+                    const float cardSpawnP   = farCards ? 0.08f : 1.0f;
+                    if (propsRand(tileSeed, tx, tz, 0xD1) < cardSpawnP) {
                         const PropSpeciesDef* gdef = &kSpecies[AZGAAR_PROP_GRASS_TUFT];
                         float baseAng =
                             propsRand(tileSeed, tx, tz, 0xD6) * 2.0f * static_cast<float>(M_PI);
-                        for (u32 gi = 0; gi < 4; gi++) {
+                        for (u32 gi = 0; gi < clusterCards; gi++) {
                             float ang = baseAng + static_cast<float>(gi) * 0.5f *
                                                              static_cast<float>(M_PI);
-                            float gwx = wx + cosf(ang) * 2.0f;
-                            float gwz = wz + sinf(ang) * 2.0f;
+                            float gwx = wx + cosf(ang) * cardArm;
+                            float gwz = wz + sinf(ang) * cardArm;
                             if (!vegetationMaskAllows(gwx, gwz) ||
                                 roadNear(&g_roadHash, gwx, gwz, 20.0f)) continue;
                             // Ground under THIS card (its own xz, not the
@@ -3821,6 +3903,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                             float gScale =
                                 gdef->baseMin + (gdef->baseMax - gdef->baseMin) *
                                                     propsRand(tileSeed, tx, tz, 0xD2 + gi);
+                            if (farCards) gScale *= 5.0f;  // multi-metre far clumps
                             engine::PropInstance inst = {};
                             inst.pos[0]               = gwx;
                             inst.pos[1]               = gGround;

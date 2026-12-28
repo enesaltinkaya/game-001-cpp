@@ -105,6 +105,12 @@ void CameraSystem::postUpdate() {
     flyingCameraPostUpdate();
 }
 
+static bool cameraWorldAnchorDisabled(void) {
+    static int cached = -1;
+    if (cached < 0) cached = getenv("ENGINE_NO_WORLD_ANCHOR") ? 1 : 0;
+    return cached != 0;
+}
+
 void perspective(u32 cameraEntity) {
     auto camera = getComponent(scene, Camera, cameraEntity);
 
@@ -116,6 +122,11 @@ void perspective(u32 cameraEntity) {
 
     auto transform = getComponent(scene, Transform, cameraEntity);
     auto last      = getComponent(scene, LastTransform, cameraEntity);
+
+    if (camera->frameIndex > 0) {
+        glm_mat4_copy(camera->cameraUbo.viewProjectionNoJitterRender,
+                      camera->cameraUbo.prevViewProjectionNoJitterRender);
+    }
 
     vec3 currentPos;
     vec3 currentDir;
@@ -135,6 +146,9 @@ void perspective(u32 cameraEntity) {
         glm_vec3_copy(transform->pos, currentPos);
         glm_vec3_copy(direction, currentDir);
     }
+
+    vec3 transformPos;
+    glm_vec3_copy(currentPos, transformPos);
 
     /* TAA ghost test: dolly the camera forward/back along its view direction
      * (amplitude = ENGINE_TAA_GHOST_DOLLY, metres).  Applied to the UBO
@@ -157,6 +171,43 @@ void perspective(u32 cameraEntity) {
         }
     }
 
+    double eyeAbs[3];
+    char posAbsFresh = camera->posAbsValid && utils::timer.tickCounter <= camera->posAbsTick + 1;
+    char posAbsTracks = 0;
+    if (camera->posAbsValid) {
+        double drift2 = 0.0;
+        for (int i = 0; i < 3; i++) {
+            double drift = static_cast<double>(transform->pos[i]) - camera->posAbs[i];
+            drift2 += drift * drift;
+        }
+        posAbsTracks = drift2 <= 0.05 * 0.05;
+    }
+    if (posAbsFresh || posAbsTracks) {
+        for (int i = 0; i < 3; i++) {
+            eyeAbs[i] = camera->prevPosAbs[i] +
+                        (camera->posAbs[i] - camera->prevPosAbs[i]) *
+                            static_cast<double>(utils::timer.alpha);
+            eyeAbs[i] += static_cast<double>(currentPos[i]) -
+                         static_cast<double>(transformPos[i]);
+        }
+    } else {
+        for (int i = 0; i < 3; i++) eyeAbs[i] = static_cast<double>(currentPos[i]);
+    }
+
+    char anchored = cameraWorldAnchorDisabled() ? 0 : 1;
+    vec3 renderPos;
+    for (int i = 0; i < 3; i++) {
+        camera->worldAnchorAbs[i] = anchored ? eyeAbs[i] : 0.0;
+        float anchorF = static_cast<float>(camera->worldAnchorAbs[i]);
+        renderPos[i] = static_cast<float>(eyeAbs[i] - camera->worldAnchorAbs[i]);
+        camera->cameraUbo.worldAnchor[i] = anchorF;
+        camera->cameraUbo.worldAnchorResidual[i] =
+            static_cast<float>(camera->worldAnchorAbs[i] - static_cast<double>(anchorF));
+    }
+    camera->cameraUbo.worldAnchor[3] = 1.0f;
+    camera->cameraUbo.worldAnchorResidual[3] = 0.0f;
+    camera->worldAnchorValid = 1;
+
     if (camera->frameIndex > 0) {
         glm_vec4_copy(camera->cameraUbo.renderLocation, camera->cameraUbo.prevRenderLocation);
     }
@@ -167,6 +218,8 @@ void perspective(u32 cameraEntity) {
     glm_vec3_copy(currentDir, camera->cameraUbo.renderDirection);
     camera->cameraUbo.renderDirection[3] = 0.0f;
 
+    mat4 viewRender;
+    glm_look(renderPos, currentDir, Y_UP, viewRender);
     glm_look(currentPos, currentDir, Y_UP, camera->cameraUbo.view);
 
     // Build the stable projection.
@@ -180,6 +233,10 @@ void perspective(u32 cameraEntity) {
     // Stable VP (used for velocity calculation and frustum planes)
     mat4 vpNoJitter;
     glm_mat4_mul(projectionNoJitter, camera->cameraUbo.view, vpNoJitter);
+    mat4 vpNoJitterRender;
+    glm_mat4_mul(projectionNoJitter, viewRender, vpNoJitterRender);
+    glm_mat4_copy(vpNoJitterRender,
+                  camera->cameraUbo.viewProjectionNoJitterRender);
     glm_mat4_copy(vpNoJitter, camera->cameraUbo.viewProjectionNoJitter);
     glm_mat4_inv(vpNoJitter, camera->cameraUbo.invViewProjectionNoJitter);
 
@@ -253,6 +310,9 @@ void perspective(u32 cameraEntity) {
     glm_mat4_mul(camera->cameraUbo.projection,
                  camera->cameraUbo.view,
                  camera->cameraUbo.viewProjection);
+    glm_mat4_mul(camera->cameraUbo.projection,
+                 viewRender,
+                 camera->cameraUbo.viewProjectionRender);
     glm_mat4_inv(camera->cameraUbo.viewProjection, camera->cameraUbo.invViewProjection);
     glm_mat4_inv(camera->cameraUbo.view, camera->cameraUbo.invView);
     glm_mat4_inv(camera->cameraUbo.projection, camera->cameraUbo.invProjection);
@@ -292,6 +352,37 @@ void perspective(u32 cameraEntity) {
 
     glm_mat4_copy(camera->cameraUbo.viewProjection, camera->prevViewProjection);
     glm_mat4_copy(vpNoJitter, camera->prevViewProjectionNoJitter);
+    if (camera->frameIndex <= 1) {
+        glm_mat4_copy(vpNoJitterRender,
+                      camera->cameraUbo.prevViewProjectionNoJitterRender);
+    }
+}
+
+void cameraSetPositionAbs(Camera* camera, const double* posAbs) {
+    if (!camera || !posAbs) return;
+
+    char fresh = camera->posAbsValid &&
+                 utils::timer.tickCounter <= camera->posAbsTick + 1;
+    if (fresh) {
+        for (int i = 0; i < 3; i++) camera->prevPosAbs[i] = camera->posAbs[i];
+    } else {
+        for (int i = 0; i < 3; i++) camera->prevPosAbs[i] = posAbs[i];
+        camera->posAbsValid = 1;
+    }
+    for (int i = 0; i < 3; i++) camera->posAbs[i] = posAbs[i];
+    camera->posAbsTick = utils::timer.tickCounter;
+}
+
+char cameraGetWorldAnchor(double* out) {
+    Camera* camera = getComponent(scene, Camera, cameraEntity);
+    if (!camera || !camera->worldAnchorValid) {
+        if (out) out[0] = out[1] = out[2] = 0.0;
+        return 0;
+    }
+    if (out) {
+        for (int i = 0; i < 3; i++) out[i] = camera->worldAnchorAbs[i];
+    }
+    return 1;
 }
 
 Entity* cameraGetEntity(void) {

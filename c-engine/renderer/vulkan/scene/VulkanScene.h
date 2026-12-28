@@ -51,6 +51,12 @@ struct SceneDrawIndexedCommand {
 // stored per VulkanScene and mirrored in the culling / silhouette shaders.
 #define MAX_SILHOUETTE_ENTITIES 8
 
+struct JointWorldAbs {
+    versor rot;
+    double pos[3];
+    float scale;
+};
+
 struct VulkanScene {
     // Geometry buffers
     VulkanBuffer vertexBuffer;   // SceneVertex[]
@@ -99,6 +105,9 @@ struct VulkanScene {
     VulkanBuffer jointMatrixBuffer[FRAMES_IN_FLIGHT];
     VulkanBuffer prevJointMatrixBuffer[FRAMES_IN_FLIGHT];
     VulkanBuffer entitySkinMapBuffer[FRAMES_IN_FLIGHT];
+
+    std::vector<JointWorldAbs> jointWorldAbs[FRAMES_IN_FLIGHT];
+    u64 jointWorldFrame[FRAMES_IN_FLIGHT];
 
     u32 totalSkinJointCount;
     u32 totalSkinnedEntityCount;

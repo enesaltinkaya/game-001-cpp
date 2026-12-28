@@ -10,6 +10,9 @@ namespace game {
 
 // ── Player component ────────────────────────────────────────────────────────
 struct Player {
+    double posAbs[3];
+    bool posAbsValid;
+
     float moveSpeed;
     float turnSpeed;
     float cameraYaw;        // horizontal orbit angle (radians)

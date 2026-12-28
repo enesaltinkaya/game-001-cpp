@@ -53,7 +53,11 @@ struct Camera {
     float prevJitterX;
     float prevJitterY;
     vec4 prevPosition;  /* previous frame's camera position (card motion vectors) */
-    float _pad2[4];
+    vec4 worldAnchor;
+    vec4 worldAnchorResidual;
+    mat4 viewProjectionRender;
+    mat4 viewProjectionNoJitterRender;
+    mat4 prevViewProjectionNoJitterRender;
 };
 
 struct DirectionalLight {
@@ -147,7 +151,7 @@ struct TerrainData {
     // 0 when the world has no climate data / non-Azgaar scenes).
     vec4 climateParams;
     uint splatGroupCount;
-    uint pomEnabled;
+    uint roadPomEnabled;
     uint biomeColorIndex;   // RGBA8 world biome tint (alpha = 255)
     uint climateIndex;      // RGBA8: R=temp+64, G=prec, B=coast+11, A=biome id
     uint snowAlbedoIndex;
@@ -447,4 +451,9 @@ float cameraOccluderAlpha(uint entity) {
         }
     }
     return 1.0;
+}
+
+vec3 anchorToWorld(vec3 anchorRelative) {
+    return anchorRelative + sceneBuffer.cameras[0].worldAnchor.xyz +
+           sceneBuffer.cameras[0].worldAnchorResidual.xyz;
 }

@@ -62,11 +62,13 @@ tuft sees exactly the ground under it:
   feathers the boundary by one mask texel.
 - `TerrainSurface.grassMask` — turf density. 1.0 on soil, `0.22` on parched
   straw, `0.35` on sand, `0` on rock, snow and under water
-  (`TERRAIN_GRASS_*_FLOOR` in the include). It drives both whether a cell grows
+  (`TERRAIN_GRASS_*_FLOOR` in the include). Snow buries blades early: density
+  ramps out over `snowT` 0.15→0.55, so a dusted fringe keeps green tufts
+  instead of white-tinted blades. It drives both whether a cell grows
   anything and how thick the patch is.
 - `TerrainSurface.albedo` — the ground colour, brightened by
   `ENGINE_GRASS_GAIN` (1.6) and mixed into the blade base colour by
-  `ENGINE_GRASS_TINT` (0.35). This is what makes the dry, whitish ground grow
+  `ENGINE_GRASS_TINT` (0.35). This is what makes the dry straw ground grow
   pale straw-coloured grass and the green ground grow saturated green.
 - `TerrainSurface.dryMask` / `snowT` — push the blade hue toward dry straw /
   toward pale white independently of the albedo gain.
@@ -79,9 +81,9 @@ per-tile descriptor sets.
 
 ## Distance bands
 
-Five nested bands (`bandUnit[]` in `VulkanGrassPass.cpp`), multiplied by
+Seven nested bands (`bandUnit[]` in `VulkanGrassPass.cpp`), multiplied by
 `ENGINE_GRASS_RANGE_SCALE` (default 2.0, so the numbers below are doubled at
-runtime):
+runtime; outermost unit 512 m → 1024 m live radius):
 
 | Band | Inner (m) | Outer (m) | Cell (m) | Segments | Blades/tuft | Capacity |
 | ---- | --------- | --------- | -------- | -------- | ----------- | -------- |
@@ -90,35 +92,54 @@ runtime):
 | 2 | 16 | 32 | 0.40 | 2 | 4 | 41984 |
 | 3 | 32 | 64 | 0.80 | 2 | 4 | 49152 |
 | 4 | 64 | 128 | 1.60 | 2 | 4 | 49152 |
+| 5 | 128 | 256 | 3.20 | 1 | 8 | 32768 |
+| 6 | 256 | 512 | 6.40 | 1 | 12 | 32768 |
 
 Cells are **nested** (each band's cell size is a power-of-two multiple of the
 base), so a tuft keeps its world position when the LOD changes instead of
 flickering; adjacent bands cross-fade over their shared border
-(`ENGINE_GRASS_FADE`, `ENGINE_GRASS_SEAMFADE`).
+(`ENGINE_GRASS_FADE`, `ENGINE_GRASS_SEAMFADE`). The two far bands are clumped
+(8–12 single-segment blades per tuft) and span the wider ground rings where
+individual blades are sub-pixel; their colour follows the terrain surface, so
+they read as a grass haze over distant slopes.
 
-Tuft slots live in a double-buffered (per flight) storage buffer, ~18 MB per
-flight at the default settings.
+Tuft slots live in a double-buffered (per flight) storage buffer, ~24 MB per
+flight at the default settings (265216 slots × 96 B).
 
 ## Field centre
 
 The field is centred on the **player** (`vulkanGrassSetFieldCenter`, called from
 `PlayerSystem::postUpdate`), not on the camera, so a debug or cutscene camera
 does not drag grass under geometry the player is not near. Once the camera gets
-further from the player than the field's outer radius, the centre hands over to
-the camera — otherwise a flying camera would stare at bare ground.
+further from the player than the field's outer radius (1024 m at the default
+range scale), the centre hands over to the camera — otherwise a flying camera
+would stare at bare ground.
 
 ## Grass cards vs blades
 
-`AzgaarProps.cpp` scatters crossed grass cards (`AZGAAR_PROP_GRASS_TUFT`). Those
-occupy the same ground as the blades, so by default they are **not scattered
-while the blade pass is on** (`grassCardsActive()`):
+`AzgaarProps.cpp` scatters crossed grass cards (`AZGAAR_PROP_GRASS_TUFT`) as a
+second ground-cover tier:
 
-- `ENGINE_GRASS=0` → blades off, cards come back (the pre-port look).
-- `ENGINE_GRASS_CARDS=1` → force cards on together with the blades (A/B).
+- **Blades live (default):** the card scatter switches to a sparse clump
+  layer — two crossed clumps per site (~0.08 texel probability), 5× scale, over
+  the full card range up to the 2200 m cap. The clumps read as shrubs near the
+  player and as grass cover far away, and use the same frustum and distance
+  pass as every other prop, so they stay consistent while turning.
+- **Blades off (`ENGINE_GRASS=0`):** cards return to the dense 4-card
+  0.25/m² undergrowth (the pre-port look), capped at 400 m.
+- `ENGINE_GRASS_CARDS=1` → force the dense cards on together with the blades
+  (A/B; disables the far-card scaling).
 - `ENGINE_GRASS_CARDS=0` → force cards off even with blades off.
 
 The gate is read at tile-scatter time, so a runtime toggle only affects tiles
 scattered after it.
+
+The card PNGs are straight-alpha with `RGB = 0` in transparent texels. On load
+`AzgaarProps.cpp` bleeds the nearest opaque texel's RGB into the transparent
+area and generates a mip chain; without both, bilinear/mip filtering mixes
+black into the cutout edge and the minified card aliases into a shimmering
+dark fringe. New grass textures added to the set get the same treatment
+automatically.
 
 ## Debug views — `ENGINE_GRASS_DEBUG`
 

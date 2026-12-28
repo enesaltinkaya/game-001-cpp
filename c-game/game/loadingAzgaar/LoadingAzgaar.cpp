@@ -60,7 +60,7 @@ static const char* const stageTexts[] = {
     [AZGAAR_LOAD_STAGE_ERROR]      = "Failed to load Azgaar world.",
 };
 
-static const char* const azgaarMapPath = "azgaar/Chilerel 2026-08-11-15-35.map";
+static const char* const azgaarMapPath = "azgaar/azgaar1.map";
 
 static AzgaarLoadStage loadStage;
 static char cancelled;

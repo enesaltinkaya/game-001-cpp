@@ -86,7 +86,7 @@ struct VulkanTerrainData {
     // x = snowLo (deg C), y = snowHi (deg C), z = beachHeight (m), w = enable.
     float climateParams[4];
     u32 splatGroupCount;
-    u32 pomEnabled;
+    u32 roadPomEnabled;
     u32 biomeColorIndex;   // RGBA8 world biome tint
     u32 climateIndex;      // RGBA8 temp/prec/coast/biome field
     u32 snowAlbedoIndex;
@@ -188,9 +188,11 @@ static UploadQueue uploadQueue[FRAMES_IN_FLIGHT];
 
 static VulkanFogData fogData = {
     .fogColor            = {0.45f, 0.53f, 0.65f, 0.0f},
-    .fogDensity          = 0.04f,
-    .fogStartDistance     = 5.0f,
-    .fogMaxDistance       = 300.0f,
+    // Aerial haze for the 4 km terrain view: clear until 1.2 km, full at
+    // 3 km.  Density is per metre; with exp^2 this reaches ~0.96 at 3 km.
+    .fogDensity          = 0.001f,
+    .fogStartDistance     = 1200.0f,
+    .fogMaxDistance       = 3000.0f,
     .fogType              = 2,
     .fogHeightBase        = 0.0f,
     .fogHeightFalloff     = 0.02f,
@@ -1357,7 +1359,7 @@ void vulkanResourceSetTerrainDefaults(u32 grassAlbedo, u32 grassNormal,
         buf->terrain.grassNormalIndex = grassNormal;
         buf->terrain.cliffAlbedoIndex = cliffAlbedo;
         buf->terrain.cliffNormalIndex = cliffNormal;
-        buf->terrain.pomEnabled = 1;  // POM on by default
+        buf->terrain.roadPomEnabled = 1;  // road decal POM on by default
     }
 }
 
@@ -1462,15 +1464,15 @@ void vulkanResourceSetTerrainSplatGroupCount(u32 count) {
     }
 }
 
-u32 vulkanResourceGetTerrainPomEnabled(void) {
+u32 vulkanResourceGetRoadPomEnabled(void) {
     VulkanSceneBuffer* buf = (VulkanSceneBuffer*)sceneBuffer[0].vmaInfo.pMappedData;
-    return buf->terrain.pomEnabled;
+    return buf->terrain.roadPomEnabled;
 }
 
-void vulkanResourceSetTerrainPomEnabled(u32 enabled) {
+void vulkanResourceSetRoadPomEnabled(u32 enabled) {
     for (i32 i = 0; i < FRAMES_IN_FLIGHT; i++) {
         VulkanSceneBuffer* buf  = static_cast<VulkanSceneBuffer*>(sceneBuffer[i].vmaInfo.pMappedData);
-        buf->terrain.pomEnabled = enabled;
+        buf->terrain.roadPomEnabled = enabled;
     }
 }
 

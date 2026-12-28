@@ -11,7 +11,8 @@
 // climate snow line) lives in includes/terrain_surface.shader, shared with the
 // grass pass so blades are tinted by (and thin out over) the exact surface they
 // grow out of.  What stays here is everything that needs the rasterizer: the
-// micro-band shading-normal perturbation, the PBR lighting, and the debug ramps.
+// micro-band shading-normal perturbation, the PBR lighting, and the debug
+// ramps.
 
 layout(location = 0) in vec3 inNormal;
 layout(location = 1) in vec3 inWorldPos;
@@ -98,14 +99,39 @@ float microBumpFaded(vec2 p, float dpx, float dpy) {
            0.25 * terrainMicroNoise(p / 4.0 + 3.7) * octaveFade(4.0, dpx, dpy);
 }
 
+// Large-wavelength shading relief (90-610 m).  Geometry detail stops at the
+// 64 m fBm octave and the micro band fades out at distance, leaving far hills
+// flat-shaded; this restores gentle ridge/gully shading without moving the
+// surface.  Weights are metres so the finite-difference slopes are readable at
+// distance (~0.05-0.10), and each octave fades out by its on-screen footprint.
+float macroBumpFaded(vec2 p, float dpx, float dpy) {
+    return 24.0 * terrainMicroNoise(p / 90.0 + 7.11) * octaveFade(90.0, dpx, dpy) +
+           48.0 * terrainMicroNoise(p / 230.0 + 2.37) * octaveFade(230.0, dpx, dpy) +
+           90.0 * terrainMicroNoise(p / 610.0 + 4.93) * octaveFade(610.0, dpx, dpy);
+}
+
+// Procedural turf grain (3-31 m) for the albedo.  The 4K grass detail texture
+// tiles every 3.4 m, so past a few tens of metres it mips to an average colour;
+// these world-anchored octaves keep the same fine mottling all the way to the
+// horizon, each fading out by its on-screen footprint to avoid shimmer.
+float turfGrainFaded(vec2 p, float dpx, float dpy) {
+    return 0.42 * terrainMicroNoise(p / 31.0 + 4.1) * octaveFade(31.0, dpx, dpy) +
+           0.34 * terrainMicroNoise(p / 15.0 + 9.7) * octaveFade(15.0, dpx, dpy) +
+           0.28 * terrainMicroNoise(p / 7.0 + 17.3) * octaveFade(7.0, dpx, dpy) +
+           0.20 * terrainMicroNoise(p / 3.0 + 27.9) * octaveFade(3.0, dpx, dpy) +
+           0.14 * terrainMicroNoise(p / 1.5 + 3.3) * octaveFade(1.5, dpx, dpy);
+}
+
 void main() {
     vec3 geometryNormal = normalize(inNormal);
     if (!gl_FrontFacing) geometryNormal = -geometryNormal;
 
-    vec3 V = normalize(sceneBuffer.cameras[0].position.xyz - inWorldPos);
+    vec3 fragPos = inWorldPos;
+
+    vec3 V = normalize(sceneBuffer.cameras[0].position.xyz - fragPos);
 
     // Ground material: the shared surface chain (see terrain_surface.shader).
-    TerrainSurface surface = terrainSurface(inWorldPos, geometryNormal, gl_FrontFacing);
+    TerrainSurface surface = terrainSurface(fragPos, geometryNormal, gl_FrontFacing);
     vec3 baseColor         = surface.albedo;
     float roughness        = surface.roughness;
     vec3 N                 = surface.normal;
@@ -126,7 +152,7 @@ void main() {
     vec3 microN = vec3(0.0);
     {
         const float e = 0.5;
-        vec2 p        = inWorldPos.xz;
+        vec2 p        = fragPos.xz;
         // True on-screen sampling rate of the noise input (metres/pixel),
         // in both screen axes — captures grazing-angle depth compression.
         float dpx = length(dFdx(p));
@@ -136,9 +162,42 @@ void main() {
         float hZ  = microBumpFaded(p + vec2(0.0, e), dpx, dpy);
         microN    = vec3((hC - hX) / e, 0.0, (hC - hZ) / e);
 
+        // Macro band: same finite difference, larger wavelengths, so distant
+        // terrain keeps readable relief after the micro octaves have faded.
+        float mC = macroBumpFaded(p, dpx, dpy);
+        float mX = macroBumpFaded(p + vec2(e, 0.0), dpx, dpy);
+        float mZ = macroBumpFaded(p + vec2(0.0, e), dpx, dpy);
+        vec3  macroN = vec3((mC - mX) / e, 0.0, (mC - mZ) / e);
+
+        // Albedo grain: let the ground keep turf texture in the distance.
+        // Only turf-derived surfaces get it (rock/snow/sand are mostly left
+        // alone by the grassMask weight).
+        float grain = turfGrainFaded(p, dpx, dpy);
+        float turfW = smoothstep(0.02, 0.14, surface.grassMask) *
+                      (1.0 - max(surface.snowT, max(surface.rockT, surface.beachT)));
+        // Use the same grain to break the colour into lush green vs sun-bleached
+        // straw flecks: at distance this is what makes a turf surface read as
+        // grass rather than a flat painted hillside.
+        float gm = 0.5 + 0.5 * grain;
+        vec3 strawTint = baseColor * vec3(1.12, 1.02, 0.78);
+        vec3 lushTint  = baseColor * vec3(0.82, 1.06, 0.78);
+        baseColor = mix(baseColor, mix(strawTint, lushTint, gm), 0.36 * turfW);
+        baseColor *= 1.0 + 0.18 * grain * turfW;
+
+        float gX = turfGrainFaded(p + vec2(e, 0.0), dpx, dpy);
+        float gZ = turfGrainFaded(p + vec2(0.0, e), dpx, dpy);
+        vec3  grainN = vec3((grain - gX) / e, 0.0, (grain - gZ) / e);
+
         float geomNdotV   = max(dot(geometryNormal, V), 0.0);
         float grazingGain = smoothstep(0.05, 0.30, geomNdotV);
-        N                 = terrainSafeNormalize(N + microN * (MICRO_NOISE_STRENGTH * grazingGain), N);
+        // The micro/grain bands are grazing-attenuated (their high-frequency
+        // specular would smear), but the macro relief must survive: distant
+        // hills are viewed almost edge-on, and fading it there is what left
+        // them looking flat.
+        N = terrainSafeNormalize(
+            N + microN * MICRO_NOISE_STRENGTH * grazingGain +
+                    grainN * 0.35 * turfW * grazingGain + macroN,
+            N);
         if (!gl_FrontFacing) N = -N;
     }
 
@@ -172,7 +231,7 @@ void main() {
 
     // Shadows: cascaded directional (objects/characters cast onto the terrain)
     // multiplied by screen-space contact shadows.
-    vec4 shadowFull     = sampleShadowFull(inWorldPos, N);
+    vec4 shadowFull     = sampleShadowFull(fragPos, N);
     float contactShadow = sampleContactShadow();
     vec3 shadow         = shadowFull.rgb * contactShadow;
     float cascadeShadow = shadowFull.a;
@@ -244,7 +303,7 @@ void main() {
     {
         vec3 T_aniso = vec3(0.0);
         vec3 B_aniso = vec3(0.0);
-        color += evaluateForwardPlusLights(inWorldPos,
+        color += evaluateForwardPlusLights(fragPos,
                                            N,
                                            V,
                                            NdotV,
@@ -260,7 +319,7 @@ void main() {
 
     // Debug: height ramp (periodic hue cycle, one full cycle per 256 m).
     if (pc.flags.w != 0.0) {
-        float h = inWorldPos.y;
+        float h = fragPos.y;
         color   = 0.5 + 0.5 * cos(6.2831853 * (h * (1.0 / 256.0) + vec3(0.0, 0.33, 0.67)));
     }
 

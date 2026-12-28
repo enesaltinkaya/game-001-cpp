@@ -71,9 +71,12 @@ Texture* getTextureByName(const char* name) {
     }
     utils::threadUnlock(&textureLock);
 
-    // Try loading from pak
+    // Try loading from pak.  KTX2 files carry their own mip chain (ignored by
+    // the loader when present); PNG/JPG files do not, so let the upload
+    // generate one — without it every minified PNG (the grass-card textures)
+    // point-samples its base level and shimmers.
     if (utils::dataManagerFileExists(name)) {
-        return createTexture(.path = name, .genMips = 0);
+        return createTexture(.path = name, .genMips = 1);
     }
 
     return nullptr;
