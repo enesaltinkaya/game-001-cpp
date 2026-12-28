@@ -31,6 +31,7 @@ layout(push_constant) uniform PropPush {
     uint  cascadeIndex;   // shadow card pass only
     uint  impostorCutoffMilli; // coverage cutout threshold, /1000
     uint  impostorDitherMilli; // dither width around the cutoff, /1000
+    float cullDistance;        // opacity reaches zero at this XZ distance
 } pc;
 
 // Direction from the variant pivot toward the camera for one baked tile.

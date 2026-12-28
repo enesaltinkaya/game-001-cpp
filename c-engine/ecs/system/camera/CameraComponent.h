@@ -37,6 +37,8 @@ typedef struct CameraUbo {
     mat4 viewProjectionRender;
     mat4 viewProjectionNoJitterRender;
     mat4 prevViewProjectionNoJitterRender;
+    vec4 prevWorldAnchor;
+    vec4 prevWorldAnchorResidual;
 } CameraUbo;
 
 REGISTER_COMPONENT(Camera);

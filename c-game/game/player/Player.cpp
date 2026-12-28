@@ -5,6 +5,7 @@
 #include "azgaar/AzgaarWater.h"
 #include "azgaar/AzgaarWeather.h"
 #include "ecs/system/heightmap/HeightmapTerrain.h"
+#include "ecs/system/physics/PhysicsSystem.h"
 #include "renderer/Renderer.h"
 #include "renderer/gui/rmlui/GuiManagerRmlUi.h"
 #include "renderer/vulkan/pass/debug_physics/VulkanDebugPhysicsPass.h"
@@ -748,6 +749,8 @@ namespace game {
         u32 hitCount = joltSphereOverlap(footPos, kickHitRadius, hits, 8);
 
         for (u32 i = 0; i < hitCount; i++) {
+            // Static prop colliders (trees / rocks / cacti) cannot take impulses.
+            if (hits[i].userData == engine::PHYSICS_PROP_USER_DATA) continue;
             // Build impulse direction: from foot toward hit contact point (outward)
             vec3 dir;
             glm_vec3_sub(hits[i].contactPoint, footPos, dir);

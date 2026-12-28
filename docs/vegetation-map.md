@@ -131,6 +131,12 @@ and villages while leaving settlement buildings and landmarks intact.
 ## Runtime Tile Streaming
 
 - Only tiles near the camera are loaded (typically a 3×3 neighbourhood).
+- Distant props fade their opacity to zero over the final 25% of their species'
+  cull range (clamped to 64–400 m).  The fade reaches zero before the cull
+  stage removes an instance, so running the camera does not make far props
+  pop into existence.  Mesh and impostor colour passes use alpha blending and
+  depth-test only; partially faded props are excluded from the depth prepass so
+  the terrain behind them stays visible.  Shadows dither the same fade.
 - A tile cache prevents reloading on chunk boundary crossings.
 - Tile index maps directly to world position:
   `tile(x,y)` covers `[x*819.2 .. (x+1)*819.2] × [y*819.2 .. (y+1)*819.2]` meters.

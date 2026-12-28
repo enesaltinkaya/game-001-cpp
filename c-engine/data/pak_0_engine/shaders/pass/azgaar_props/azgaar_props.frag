@@ -28,6 +28,7 @@ layout(location = 10) in vec2       inImpostorQ;       // card-plane coord / rad
 layout(location = 11) flat in vec2  inImpostorTile;    // nearest baked tile (col, row)
 layout(location = 12) flat in vec2  inImpostorBlend;   // continuous (col, row) grid units
 layout(location = 13) flat in vec3  inImpostorTileDir; // nearest tile view dir (toward camera)
+layout(location = 14) flat in float inDistanceOpacity; // cull-distance opacity ramp
 
 layout(location = 0) out vec4 outColor;
 layout(location = 1) out vec2 outNormal;   // oct-encoded world normal (R16G16)
@@ -107,6 +108,7 @@ void main() {
     // screen-anchored noise and gl_FragCoord, so colour and motion vectors
     // discard the same pixels).
     if (lodDitherDiscard(gl_FragCoord.xy, inLodRange)) discard;
+    if (inDistanceOpacity <= 0.0) discard;
 
     // Impostor card tier (plans/proctree-impostors.md Phase 2): the card vertex
     // shader (azgaar_props_impostor.vert) selects a baked view tile and the
@@ -319,7 +321,9 @@ void main() {
             // Tint only the tintable (white) parts; non-tintable parts (trunk)
             // keep their own base-color texture (brown bark) unchanged.
             vec3 tint = mix(vec3(1.0), inColor, tintable);
-            albedo = tint * tex.rgb;
+            vec3 texColour = tex.rgb;
+            if ((pc.flags & 16u) != 0u) texColour *= inVertColor;
+            albedo = tint * texColour;
             // Alpha-masked textures (leaf / flower) discard transparent pixels.
             // HARD test (frameIndex 0) + the UV jitter compensation above:
             // the cutout boundary is pinned to the world point, so in a static
@@ -543,7 +547,7 @@ void main() {
     color += evaluateForwardPlusLightsDiffuse(inWorldPos, Nlight, albedo);
 
     if (any(isnan(color)) || any(isinf(color))) color = vec3(0.0);
-    outColor    = vec4(color, 1.0); // opaque: the LOD fade is a dithered discard, not blending
+    outColor    = vec4(color, inDistanceOpacity); // alpha=1 for opaque props; ramps at the cull edge
     outNormal   = OctEncode(N);
     // Vegetation is matte: high roughness, no metal.  Minerals carry their
     // look's roughness/metalness so SSR and the composite see them.  alphaMask

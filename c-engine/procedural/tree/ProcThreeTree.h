@@ -703,6 +703,7 @@ struct Mesh {
     std::vector<float> normals;
     std::vector<float> uvs;
     std::vector<uint32_t> indices;
+    std::vector<float> colors;  // optional rgb per vertex (nature meshes)
 };
 
 struct Lod {

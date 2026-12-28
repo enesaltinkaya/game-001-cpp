@@ -24,6 +24,7 @@ layout(location = 6) in float inPhase;   // 0..2pi wind de-sync
 layout(location = 0) out vec2 outUV;
 layout(location = 1) flat out uint outTexId;
 layout(location = 2) flat out vec2 outLodRange; // dithered LOD survival interval
+layout(location = 3) flat out float outDistanceOpacity;
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
@@ -36,6 +37,7 @@ layout(push_constant) uniform PropShadowPush {
     float lodRole;      // PROPS_LOD_ROLE_* (globalset.shader)
     uint  cascadeIndex; // selects sceneBuffer.shadow.shadowViewProjection[i]
     float playerPush;   // 0..1, reaction to the player brushing past (0 = trees)
+    float cullDistance;
 } pc;
 
 void main() {
@@ -45,6 +47,7 @@ void main() {
     float dist    = length(inPos.xz - sceneBuffer.cameras[0].position.xz);
     vec2 lodRange = propsLodRange(dist, pc.lodRole);
     float visScale = (lodRange.y > lodRange.x) ? 1.0 : 0.0;
+    float distanceOpacity = propsDistanceOpacity(dist, pc.cullDistance);
 
     vec3 local = inPosition * (inScale * visScale);
 
@@ -83,4 +86,5 @@ void main() {
     outUV    = inUV;
     outTexId = inTexId;
     outLodRange = lodRange;
+    outDistanceOpacity = distanceOpacity;
 }

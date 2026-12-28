@@ -29,6 +29,7 @@ layout(location = 5) out vec2 outImpostorQ;
 layout(location = 6) flat out vec2 outImpostorTile;
 layout(location = 7) flat out vec2 outImpostorBlend;
 layout(location = 8) flat out vec3 outImpostorTileDir;
+layout(location = 9) flat out float outDistanceOpacity;
 
 void main() {
     ImpostorCardGeom g = impostorCardGeometry(inPos, inYaw, inScale, inPhase);
@@ -56,4 +57,5 @@ void main() {
     outImpostorTile    = g.tile;
     outImpostorBlend   = g.blend;
     outImpostorTileDir = g.tileDir;
+    outDistanceOpacity = g.distanceOpacity;
 }

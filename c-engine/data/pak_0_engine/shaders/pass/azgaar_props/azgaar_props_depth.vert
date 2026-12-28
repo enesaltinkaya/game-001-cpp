@@ -29,6 +29,21 @@ layout(push_constant) uniform PropPush {
     float swayFactor;
     float lodRole; // PROPS_LOD_ROLE_* (globalset.shader)
     float playerPush; // 0..1, reaction to the player brushing past (0 = trees)
+    float mineralClarity;
+    float mineralMetal;
+    float mineralRough;
+    uint  flags;
+    uint  impostorAlbedo;
+    uint  impostorNormal;
+    uint  impostorDepth;
+    uint  impostorGrid;
+    uint  impostorTile;
+    uint  impostorFlags;
+    uint  impostorParallaxSteps;
+    uint  cascadeIndex;
+    uint  impostorCutoffMilli;
+    uint  impostorDitherMilli;
+    float cullDistance;
 } pc;
 
 layout(location = 0) out vec4 outClipCurrent;
@@ -38,6 +53,7 @@ layout(location = 3) out vec2 outUV;
 layout(location = 4) flat out uint outTexId;
 layout(location = 5) flat out uint outSpecies;
 layout(location = 6) flat out vec2 outLodRange; // dithered LOD survival interval
+layout(location = 7) flat out float outDistanceOpacity;
 
 void main() {
     // Match azgaar_props.vert: dithered LOD cross-fade, collapse a fully hidden
@@ -46,6 +62,7 @@ void main() {
     float dist    = length(inPos.xz - sceneBuffer.cameras[0].position.xz);
     vec2 lodRange = propsLodRange(dist, pc.lodRole);
     float visScale = (lodRange.y > lodRange.x) ? 1.0 : 0.0;
+    float distanceOpacity = propsDistanceOpacity(dist, pc.cullDistance);
 
     vec3 local = inPosition * (inScale * visScale);
 
@@ -107,4 +124,5 @@ void main() {
     outTexId   = inTexId;
     outSpecies = inSpecies;
     outLodRange = lodRange;
+    outDistanceOpacity = distanceOpacity;
 }

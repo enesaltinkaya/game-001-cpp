@@ -28,12 +28,16 @@ layout(location = 5) in vec2 inImpostorQ;
 layout(location = 6) flat in vec2 inImpostorTile;
 layout(location = 7) flat in vec2 inImpostorBlend;
 layout(location = 8) flat in vec3 inImpostorTileDir;
+layout(location = 9) flat in float inDistanceOpacity;
 
 layout(location = 0) out vec2 outVelocity;
 layout(location = 1) out vec2 outViewNormalXY; // masked off by the pipeline
 
 void main() {
     if (lodDitherDiscard(gl_FragCoord.xy, inLodRange)) discard;
+    // Partial cards are alpha-blended over the terrain in the colour pass and
+    // must not write depth in the prepass.  Fully opaque cards still do.
+    if (inDistanceOpacity < 1.0) discard;
 
     // Must match azgaar_props.frag impostor branch (coverage only).
     vec2 gradX    = dFdx(inUV);

@@ -18,6 +18,7 @@ layout(location = 3) in vec2 inUV;
 layout(location = 4) flat in uint inTexId;
 layout(location = 5) flat in uint inSpecies;
 layout(location = 6) flat in vec2 inLodRange; // dithered LOD survival interval
+layout(location = 7) flat in float inDistanceOpacity;
 
 layout(location = 0) out vec2 outVelocity;
 layout(location = 1) out vec2 outViewNormalXY;
@@ -27,6 +28,11 @@ void main() {
     // screen-anchored noise and gl_FragCoord, so the pixels the colour pass
     // discards carry the background's motion vector, not the hidden tier's.
     if (lodDitherDiscard(gl_FragCoord.xy, inLodRange)) discard;
+    // Partially faded props are alpha-blended over the terrain in the colour
+    // pass.  They must not enter the depth prepass at all: writing depth here
+    // would reject the terrain behind them and turn the fade start into a hard
+    // dark silhouette.  Fully opaque props still write depth normally.
+    if (inDistanceOpacity < 1.0) discard;
 
     /* ── Alpha discard — must match azgaar_props.frag exactly. ──
      *

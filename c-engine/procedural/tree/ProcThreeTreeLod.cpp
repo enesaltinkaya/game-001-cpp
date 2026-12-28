@@ -577,6 +577,7 @@ namespace engine::proctree::detail {
         out_->normals.resize(static_cast<size_t>(vertices) * 3u);
         out_->uvs.resize(static_cast<size_t>(vertices) * 2u);
         out_->indices.resize(static_cast<size_t>(triangles) * 3u);
+        if (source_.color) out_->colors.resize(static_cast<size_t>(vertices) * 3u);
     }
 
     void GridWriter::write(const GridSpec& spec) {
@@ -590,6 +591,7 @@ namespace engine::proctree::detail {
         const float* srcPos = source_.position;
         const float* srcNor = source_.normal;
         const float* srcUv = source_.uv;
+        const float* srcCol = source_.color;
 
         for (uint32_t y = 0; y <= h; y++) {
             const uint32_t sample =
@@ -622,6 +624,11 @@ namespace engine::proctree::detail {
                 if (srcUv) {
                     out.uvs[o2] = srcUv[p2];
                     out.uvs[o2 + 1u] = srcUv[p2 + 1u];
+                }
+                if (srcCol) {
+                    out.colors[o3] = srcCol[p3];
+                    out.colors[o3 + 1u] = srcCol[p3 + 1u];
+                    out.colors[o3 + 2u] = srcCol[p3 + 2u];
                 }
                 if (scale != 1.0 || spec.support) {
                     for (int k = 0; k < 3; k++) {
@@ -698,6 +705,11 @@ namespace engine::proctree::detail {
                     if (srcUv) {
                         out.uvs[o2] = srcUv[p2];
                         out.uvs[o2 + 1u] = srcUv[p2 + 1u];
+                    }
+                    if (srcCol) {
+                        out.colors[o3] = srcCol[p3];
+                        out.colors[o3 + 1u] = srcCol[p3 + 1u];
+                        out.colors[o3 + 2u] = srcCol[p3 + 2u];
                     }
                 }
             }

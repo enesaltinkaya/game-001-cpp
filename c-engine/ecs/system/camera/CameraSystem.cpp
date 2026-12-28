@@ -195,6 +195,11 @@ void perspective(u32 cameraEntity) {
     }
 
     char anchored = cameraWorldAnchorDisabled() ? 0 : 1;
+    if (camera->frameIndex > 0) {
+        glm_vec4_copy(camera->cameraUbo.worldAnchor, camera->cameraUbo.prevWorldAnchor);
+        glm_vec4_copy(camera->cameraUbo.worldAnchorResidual,
+                      camera->cameraUbo.prevWorldAnchorResidual);
+    }
     vec3 renderPos;
     for (int i = 0; i < 3; i++) {
         camera->worldAnchorAbs[i] = anchored ? eyeAbs[i] : 0.0;
@@ -206,6 +211,11 @@ void perspective(u32 cameraEntity) {
     }
     camera->cameraUbo.worldAnchor[3] = 1.0f;
     camera->cameraUbo.worldAnchorResidual[3] = 0.0f;
+    if (camera->frameIndex == 0) {
+        glm_vec4_copy(camera->cameraUbo.worldAnchor, camera->cameraUbo.prevWorldAnchor);
+        glm_vec4_copy(camera->cameraUbo.worldAnchorResidual,
+                      camera->cameraUbo.prevWorldAnchorResidual);
+    }
     camera->worldAnchorValid = 1;
 
     if (camera->frameIndex > 0) {

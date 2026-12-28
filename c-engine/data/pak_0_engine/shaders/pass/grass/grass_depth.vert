@@ -36,10 +36,10 @@ void main() {
                               v.lodDist,
                               grassWindTime(),
                               v.tuft.push.xy);
-    vec3 worldPos = grassDepthBias(v.tuft.base.xyz + b.offset);
+    vec3 relPos = grassDepthBias(worldToAnchor(v.tuft.base.xyz) + b.offset);
 
-    gl_Position    = sceneBuffer.cameras[0].viewProjection * vec4(worldPos, 1.0);
-    outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitter * vec4(worldPos, 1.0);
+    gl_Position    = sceneBuffer.cameras[0].viewProjectionRender * vec4(relPos, 1.0);
+    outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitterRender * vec4(relPos, 1.0);
 
     GrassBlade pb = grassBlade(v.tuft,
                                v.bladeIndex,
@@ -51,8 +51,8 @@ void main() {
                                v.lodDist,
                                grassWindPrevTime(),
                                v.tuft.push.zw);
-    vec3 prevWorldPos = grassDepthBias(v.tuft.base.xyz + pb.offset);
-    outClipPrev = sceneBuffer.cameras[0].prevViewProjectionNoJitter * vec4(prevWorldPos, 1.0);
+    vec3 prevRelPos = grassDepthBias(prevWorldToAnchor(v.tuft.base.xyz) + pb.offset);
+    outClipPrev = sceneBuffer.cameras[0].prevViewProjectionNoJitterRender * vec4(prevRelPos, 1.0);
 
     outViewNormal = normalize((sceneBuffer.cameras[0].view * vec4(b.normal, 0.0)).xyz);
 }

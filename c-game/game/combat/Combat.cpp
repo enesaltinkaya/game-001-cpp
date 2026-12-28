@@ -39,6 +39,8 @@ static void markHit(AttackHitbox* hitbox, u32 entityId);
 /// not possible.  We skip the owner (self) and damage the first entity
 /// with CharacterStats.
 static void processHit(AttackHitbox* hb, const JoltOverlapHit* hit, vec3 center) {
+    // Static prop colliders (trees / rocks / cacti) are not damageable entities.
+    if (hit->userData == engine::PHYSICS_PROP_USER_DATA) return;
     u32 hitEntityId = static_cast<u32>(hit->userData);
     if (hitEntityId == 0) return;
 

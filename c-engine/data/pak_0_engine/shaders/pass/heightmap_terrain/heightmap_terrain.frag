@@ -170,11 +170,12 @@ void main() {
         vec3  macroN = vec3((mC - mX) / e, 0.0, (mC - mZ) / e);
 
         // Albedo grain: let the ground keep turf texture in the distance.
-        // Only turf-derived surfaces get it (rock/snow/sand are mostly left
-        // alone by the grassMask weight).
+        // Only turf-derived surfaces get it (rock/snow/sand/desert are mostly
+        // left alone by the grassMask weight and the explicit exclusion).
         float grain = turfGrainFaded(p, dpx, dpy);
         float turfW = smoothstep(0.02, 0.14, surface.grassMask) *
-                      (1.0 - max(surface.snowT, max(surface.rockT, surface.beachT)));
+                      (1.0 - max(surface.snowT,
+                                 max(surface.rockT, max(surface.beachT, surface.desertT))));
         // Use the same grain to break the colour into lush green vs sun-bleached
         // straw flecks: at distance this is what makes a turf surface read as
         // grass rather than a flat painted hillside.

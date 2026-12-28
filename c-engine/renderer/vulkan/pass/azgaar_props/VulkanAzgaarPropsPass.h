@@ -47,8 +47,10 @@ static_assert(sizeof(PropsVertex) == 48, "PropsVertex must be 48 bytes");
  * weight so the wind animation is identical for procedural placeholders and the
  * hand-authored .dat models (D11).  Per-tile CPU frustum culling (v1).
  *
- * Opaque, depth-write on, MSAA like the terrain pass.  Registered right after
- * vulkanHeightmapTerrainPass so props occlude correctly against terrain.
+ * Depth prepass writes opaque props only; the colour pass is depth-test-only
+ * and alpha-blends the cull-distance opacity fade over the terrain.  Registered
+ * right after vulkanHeightmapTerrainPass so props occlude correctly against
+ * terrain.
  */
 
 // One scatter instance (CPU/GPU identical, 44 B).  `pos` is the world position
@@ -82,6 +84,7 @@ static_assert(sizeof(PropInstance) == 44, "PropInstance must be 44 bytes");
 #define PROPS_VARIANT_FLAG_MINERAL        (1u << 1)  // mineral / crystal material
 #define PROPS_VARIANT_FLAG_MINERAL_PAGES  (1u << 2)  // crystal pages atlas (non-whole layouts)
 #define PROPS_VARIANT_FLAG_MINERAL_FACETS (1u << 3)  // true crystal facets (not rounded / sawn)
+#define PROPS_VARIANT_FLAG_VERTEX_COLOR   (1u << 4)  // texture * per-vertex colour (nature)
 
 typedef struct PropVariantRange {
     u32   species;
@@ -103,6 +106,10 @@ typedef struct PropVariantRange {
     float mineralClarity;  // 0..1 crystal clarity (gem / translucency)
     float mineralMetal;    // 0..1 metalness factor
     float mineralRough;    // 0..1 roughness factor
+    // Camera XZ distance at which this variant is culled.  The shader fades
+    // opacity to zero over the final portion of this range, before the cull
+    // stage removes the instance.
+    float cullDistance;
 } PropVariantRange;
 
 // Within a tile's instance array, instances are grouped by (species, variant).

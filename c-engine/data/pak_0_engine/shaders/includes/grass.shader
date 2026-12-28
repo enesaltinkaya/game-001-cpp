@@ -11,8 +11,9 @@
  * (no vertex buffer), as a quadratic-bezier ribbon.
  *
  * Engine adaptations vs the source pass:
- *   - world space is the render space here (no world-anchor residual), so
- *     tuft positions are plain world metres;
+ *   - tuft positions are plain world metres; the vertex shaders subtract the
+ *     camera world anchor and render through viewProjectionRender (like
+ *     skinned meshes), so blade motion stays precise far from the origin;
  *   - the blade ribbon is drawn as an INDEXED triangle list (this engine's
  *     pipeline helper has no triangle-strip topology).  The vertex ladder is
  *     identical to the strip version - 2 vertices per ring, ring i at
@@ -508,16 +509,17 @@ GrassVertexRef grassResolveVertex(void) {
 }
 
 // Push the blade bases slightly toward the camera so thin blades cannot be
-// rejected by the depth test against the ground they grow out of.
-vec3 grassDepthBias(vec3 worldPos) {
-    if (depthBiasMax <= 0.0) return worldPos;
+// rejected by the depth test against the ground they grow out of.  The
+// position is anchor-relative (world minus the camera world anchor).
+vec3 grassDepthBias(vec3 anchorRelPos) {
+    if (depthBiasMax <= 0.0) return anchorRelPos;
 
-    vec3 toCam = sceneBuffer.cameras[0].position.xyz - worldPos;
+    vec3 toCam = cameraAnchorPosition() - anchorRelPos;
     float dist = length(toCam);
-    if (dist < 1e-3) return worldPos;
+    if (dist < 1e-3) return anchorRelPos;
 
     float bias = min(depthBiasScale * dist, depthBiasMax);
-    return worldPos + toCam * (bias / dist);
+    return anchorRelPos + toCam * (bias / dist);
 }
 
 float grassWindSway(vec4 base, uint bladeIndex, float time) {

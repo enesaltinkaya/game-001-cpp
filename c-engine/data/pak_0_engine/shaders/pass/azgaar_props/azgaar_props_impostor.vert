@@ -39,6 +39,7 @@ layout(location = 10) out vec2      outImpostorQ;       // card-plane coord / ra
 layout(location = 11) flat out vec2 outImpostorTile;    // nearest tile (col, row)
 layout(location = 12) flat out vec2 outImpostorBlend;   // continuous (col, row) grid units
 layout(location = 13) flat out vec3 outImpostorTileDir; // nearest tile view dir (toward camera)
+layout(location = 14) flat out float outDistanceOpacity;
 
 void main() {
     ImpostorCardGeom g = impostorCardGeometry(inPos, inYaw, inScale, inPhase);
@@ -53,6 +54,7 @@ void main() {
     outTexId      = 0xFFFFFFFFu; // no mesh texture on the card path
     outVertColor  = vec3(1.0);
     outLodRange   = g.lodRange;
+    outDistanceOpacity = g.distanceOpacity;
     outImpostorYaw = inYaw;
     outImpostorViewDir = g.viewDir;
     outImpostorQ       = g.q;

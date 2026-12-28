@@ -15,6 +15,12 @@ public:
 
 extern PhysicsSystem pyhsicsSystem;
 
+/// userData sentinel marking static prop collider bodies (trees, rocks, cacti)
+/// created outside the ECS by the Azgaar props streamer.  Combat overlap and
+/// kick queries filter these out; the terrain sentinel is separate so the
+/// character controller still depenetrates from props.
+inline constexpr u64 PHYSICS_PROP_USER_DATA = 0xFFFFFFFFFFFFFFFEULL;
+
 /// True while the Jolt physics world is alive (between the physics system's
 /// added() and removed()). Consumers that create/destroy Jolt bodies outside
 /// the ECS (e.g. the heightmap terrain's streaming heightfields) must check

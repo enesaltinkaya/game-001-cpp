@@ -36,6 +36,7 @@ layout(push_constant) uniform PropPush {
     uint  cascadeIndex;
     uint  impostorCutoffMilli;
     uint  impostorDitherMilli;
+    float cullDistance;
 } pc;
 
 layout(location = 7) flat in vec2 inLodRange;
@@ -43,6 +44,7 @@ layout(location = 9) flat in vec3 inImpostorViewDir;
 layout(location = 10) in vec2 inImpostorQ;
 layout(location = 11) flat in vec2 inImpostorTile;
 layout(location = 12) flat in vec2 inImpostorBlend;
+layout(location = 13) flat in float inDistanceOpacity;
 
 vec2 impostorShadowTileUV(vec2 tileCoord, vec2 frac) {
     float tile    = float(pc.impostorTile);
@@ -77,6 +79,7 @@ void main() {
     // Dithered LOD cross-fade: complementary to the mesh tier, so exactly one
     // caster survives each shadow texel.
     if (lodDitherDiscard(gl_FragCoord.xy, inLodRange)) discard;
+    if (interleavedGradientNoise(gl_FragCoord.xy, 0u) >= inDistanceOpacity) discard;
 
     vec3 camDir = inImpostorViewDir;
     vec3 camRight = abs(camDir.y) > 0.99999

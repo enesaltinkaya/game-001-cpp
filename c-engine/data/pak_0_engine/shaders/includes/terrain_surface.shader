@@ -49,7 +49,8 @@
 //   bilinear filtering cannot ring across a sign change.
 #define TERRAIN_CLIMATE_TEMP_BIAS 64.0
 #define TERRAIN_CLIMATE_COAST_BIAS 11.0
-// Biome ids (FMG): 11 = Glacier.
+// Biome id (FMG): 11 = Glacier.  Desert sand is driven by the blurred
+// Hot/Cold-desert mask packed in the biome-colour texture's alpha.
 #define TERRAIN_BIOME_GLACIER 11.0
 
 // Sun-bleached straw (linear space; the grass albedo is sRGB-decoded).
@@ -57,11 +58,17 @@
 // frost under dim light, especially once mixed flat over the grass texture.
 #define TERRAIN_DRY_COLOR vec3(0.44, 0.35, 0.20)
 
+// Warm brown tint applied to the default sand albedo in FMG desert biomes.
+// The default sand texture is pale beach sand; multiplying keeps its grain
+// while pulling it toward the brown desert sand the biome should read as.
+#define TERRAIN_DESERT_SAND_TINT vec3(0.72, 0.56, 0.40)
+
 // ── Turf (grass blade) density tuning ───────────────────────────────
 // Each surface state keeps a floor: how much turf still grows there.
 // 1 = full density, 0 = nothing grows.
 #define TERRAIN_GRASS_DRY_FLOOR 0.22 // sun-bleached straw patches stay sparse
 #define TERRAIN_GRASS_SAND_FLOOR 0.05 // beach sand: a few scattered blades
+#define TERRAIN_GRASS_DESERT_FLOOR 0.03 // desert sand: sparse dry tufts only
 #define TERRAIN_GRASS_SNOW_FLOOR 0.0  // snow cover: nothing shows through
 #define TERRAIN_GRASS_ROCK_FLOOR 0.0  // bare rock: nothing to root in
 // Blades are buried before the ground reaches full white: partial snowT (a
@@ -81,6 +88,7 @@ struct TerrainSurface {
     float snowT;
     float rockT;
     float beachT;
+    float desertT;   // 0 non-desert .. 1 FMG desert sand surface
 };
 
 // World-anchored value noise in [-1,1]. World-anchored + stateless -> stable
@@ -174,10 +182,13 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
     bool climateOn  = sceneBuffer.terrain.climateParams.w > 0.5 && biomeColorIndex != 0u &&
                      climateIndex != 0u && mapExtent.x > 1.0 && mapExtent.y > 1.0;
     vec4 climate    = vec4(0.0);
+    vec4 climateNearest = vec4(0.0);
     vec2 mapUV      = vec2(0.0);
     float landMask  = smoothstep(0.0, 0.2, worldPos.y);  // sea level = 0 m
     float snowT     = 0.0;
     float beachT    = 0.0;
+    float desertT   = 0.0;
+    float biomeId   = 0.0;
     uint sandAlbedo = sceneBuffer.terrain.sandAlbedoIndex;
     uint snowAlbedo = sceneBuffer.terrain.snowAlbedoIndex;
     vec3 sandColor  = TERRAIN_FALLBACK_SAND_COLOR;
@@ -190,14 +201,36 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
 
         // 1) Biome tint over the grass base — soft multiply keeps the grass
         // texture detail while the world reads as FMG's authored biome map.
-        vec3 biomeT = texture(
+        // Alpha carries the blurred Hot/Cold-desert mask (packed by
+        // azgaarWorldPackBiomeColorTexture) so the sand swap below eases
+        // across neighbouring texels instead of following the nearest-sampled
+        // biome-id staircase.
+        vec4 biomeSample = texture(
             sampler2D(textures[nonuniformEXT(biomeColorIndex)], samplers[SAMPLER_LINEAR]),
-            mapUV).rgb;
+            mapUV);
+        vec3 biomeT      = biomeSample.rgb;
+        float desertMask = biomeSample.a;
         baseColor = mix(baseColor, baseColor * (biomeT * 2.0), 0.55);
 
         climate = texture(
             sampler2D(textures[nonuniformEXT(climateIndex)], samplers[SAMPLER_LINEAR]),
             mapUV);
+
+        // Biome ids are discrete: sample nearest so bilinear filtering cannot
+        // invent intermediate ids.  Reused by the snow section below.
+        climateNearest = texture(
+            sampler2D(textures[nonuniformEXT(climateIndex)], samplers[SAMPLER_NEAREST]),
+            mapUV);
+        biomeId = floor(climateNearest.a * 255.0 + 0.5);
+
+        // FMG Hot/Cold desert biomes read as bare sand, not yellow-tinted
+        // turf.  `desertMask` is the blurred biome mask (smooth over the
+        // climate-grid blur width), shaped so the biome edge stays defined
+        // while the transition eases; the blurred precipitation field still
+        // gates the arid fringe (desert cells carry precipitation 0).
+        float precipFrac = clamp(climate.g * 2.55, 0.0, 1.0);
+        desertT = smoothstep(0.2, 0.8, desertMask) *
+                  (1.0 - smoothstep(0.0, 0.02, precipFrac));
     }
 
     // ── Turf colour variation (dry-grass patches) ───────────────
@@ -248,6 +281,21 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
         float wobble  = 0.88 + 0.24 * (0.5 + 0.5 * terrainMicroNoise(p / 3.0 + 13.9));
         baseColor     = mix(baseColor, dryColor, dryMask) * wobble;
         baseColor *= mix(0.84, 1.16, macro01);
+    }
+
+    // 1b) Desert sand: FMG Hot/Cold desert biomes are bare sand, not
+    // grass-textured ground tinted yellow.  Blend to the sand albedo tinted
+    // warm brown; the texture keeps grain instead of replacing it with a
+    // flat fill.  Runs before beach/cliff/snow so those still override.
+    if (desertT > 0.001) {
+        vec3 sandTex = sandAlbedo != 0u
+                           ? texture(sampler2D(textures[nonuniformEXT(sandAlbedo)],
+                                               samplers[SAMPLER_LINEAR]),
+                                     grassUV)
+                                 .rgb
+                           : TERRAIN_FALLBACK_SAND_COLOR;
+        baseColor = mix(baseColor, sandTex * TERRAIN_DESERT_SAND_TINT, desertT);
+        roughness = mix(roughness, 0.92, desertT);
     }
 
     // 2) Beach band: low land near sea level becomes sand, with a darker
@@ -354,17 +402,10 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
     // The Glacier biome is snow unconditionally; the small intensity wobble
     // at the end keeps full-snow areas from reading as a flat fill.
     if (climateOn) {
-        // The A channel carries discrete biome ids (nearest-cell values), so
-        // it must be read through a NEAREST sampler: bilinear-filtering ids
-        // invents bogus intermediate biomes, and Wetland (id 12) numerically
-        // outranks Glacier (id 11), which made whole wetlands render as snow
-        // behind the old >= 10.5 threshold.  Exact-id match on the snapped
-        // value instead.
-        vec4 climateNearest = texture(
-            sampler2D(textures[nonuniformEXT(climateIndex)], samplers[SAMPLER_NEAREST]),
-            mapUV);
+    // `climateNearest` / `biomeId` were sampled nearest in the climate block
+    // above: bilinear-filtering discrete ids invents bogus intermediate
+    // biomes, and Wetland (id 12) numerically outranks Glacier (id 11).
         float tempC   = climate.r * 255.0 - TERRAIN_CLIMATE_TEMP_BIAS;
-        float biomeId = floor(climateNearest.a * 255.0 + 0.5);
         float snowLo  = sceneBuffer.terrain.climateParams.x;
         float snowHi  = sceneBuffer.terrain.climateParams.y;
 
@@ -448,6 +489,7 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
     float grassMask = 1.0;
     grassMask *= mix(1.0, TERRAIN_GRASS_DRY_FLOOR, dryMask);
     grassMask *= mix(1.0, TERRAIN_GRASS_SAND_FLOOR, beachT);
+    grassMask *= mix(1.0, TERRAIN_GRASS_DESERT_FLOOR, desertT);
     grassMask *= mix(1.0, TERRAIN_GRASS_ROCK_FLOOR, rockT);
     grassMask *= mix(1.0, TERRAIN_GRASS_SNOW_FLOOR,
                      smoothstep(TERRAIN_GRASS_SNOW_CUT_LO, TERRAIN_GRASS_SNOW_CUT_HI, snowT));
@@ -461,6 +503,7 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
     ts.snowT      = snowT;
     ts.rockT      = rockT;
     ts.beachT     = beachT;
+    ts.desertT    = desertT;
     return ts;
 }
 

@@ -57,6 +57,7 @@ struct ImpostorCardGeom {
     vec3  tileDir;      // nearest tile view direction (toward camera)
     vec3  viewDir;      // unit camera direction, variant space
     vec2  lodRange;     // dithered LOD survival interval
+    float distanceOpacity; // cull-distance opacity ramp
     vec2  uv;           // nearest tile atlas UV at the card corner
 };
 
@@ -167,6 +168,7 @@ ImpostorCardGeom impostorCardGeometryFrom(vec3 inPos, float inYaw, float inScale
     g.worldPos    = worldPos;
     g.q           = vec2(corner.x * extX, corner.y * extY);
     g.lodRange    = lodRange;
+    g.distanceOpacity = propsDistanceOpacity(dist, pc.cullDistance);
 
     // Nearest-tile UV for the corner (the fragment projects onto each tile's
     // basis when blending; this is the nearest tile's value and is used for

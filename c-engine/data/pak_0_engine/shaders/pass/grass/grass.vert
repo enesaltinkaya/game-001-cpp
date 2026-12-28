@@ -11,6 +11,7 @@ layout(location = 2) out vec4 outTint;
 layout(location = 3) out vec4 outMisc;
 layout(location = 4) out vec3 outClumpNormal;
 layout(location = 5) out float outSway;
+layout(location = 6) out vec3 outRelPos;
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
@@ -27,6 +28,7 @@ void main() {
         outMisc = vec4(0.0);
         outClumpNormal = vec3(0.0, 1.0, 0.0);
         outSway = 0.0;
+        outRelPos = vec3(0.0);
         return;
     }
 
@@ -40,7 +42,8 @@ void main() {
                               v.lodDist,
                               grassWindTime(),
                               v.tuft.push.xy);
-    vec3 worldPos = grassDepthBias(v.tuft.base.xyz + b.offset);
+    vec3 relPos   = grassDepthBias(worldToAnchor(v.tuft.base.xyz) + b.offset);
+    vec3 worldPos = anchorToWorld(relPos);
 
     outWorldPos    = worldPos;
     outNormal      = b.normal;
@@ -48,6 +51,7 @@ void main() {
     outMisc        = vec4(b.t, v.tuft.color.w, float(gl_DrawID), v.lodDist);
     outClumpNormal = normalize(v.tuft.clump.xyz);
     outSway        = grassWindSway(v.tuft.base, v.bladeIndex, grassWindTime());
+    outRelPos      = relPos;
 
-    gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(worldPos, 1.0);
+    gl_Position = sceneBuffer.cameras[0].viewProjectionRender * vec4(relPos, 1.0);
 }

@@ -70,18 +70,17 @@ namespace engine::proctree::detail {
             }
         };
 
-        /* grow.js Batch: float32 position/normal/uv + u32 index.  Vertex tint
-           is not part of Mesh, but the paint functions still consume the RNG
-           stream that produces it. */
+        /* grow.js Batch: float32 position/normal/uv/color + u32 index. */
         struct NatureBatch {
             std::vector<float> pos;
             std::vector<float> nor;
             std::vector<float> uv;
+            std::vector<float> col;
             std::vector<uint32_t> idx;
             uint32_t count = 0;
             uint32_t triangles = 0;
 
-            void vertex(const math::Vec3& p, double u, double v) {
+            void vertex(const math::Vec3& p, double u, double v, const math::Color& c) {
                 pos.push_back(f32(p.x));
                 pos.push_back(f32(p.y));
                 pos.push_back(f32(p.z));
@@ -90,6 +89,9 @@ namespace engine::proctree::detail {
                 nor.push_back(0.0f);
                 uv.push_back(f32(u));
                 uv.push_back(f32(v));
+                col.push_back(f32(c.r));
+                col.push_back(f32(c.g));
+                col.push_back(f32(c.b));
                 count++;
             }
             void quad(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
@@ -259,7 +261,8 @@ namespace engine::proctree::detail {
                         const uint32_t k = batch.count;
                         batch.vertex(pt,
                                      (static_cast<double>(tile % 2u) + 0.024 + 0.952 * u) / 2.0,
-                                     (static_cast<double>(tile >> 1u) + 0.024 + 0.952 * t) / 2.0);
+                                     (static_cast<double>(tile >> 1u) + 0.024 + 0.952 * t) / 2.0,
+                                     c);
                         if (j && i) batch.quad(k - cols - 2u, k - cols - 1u, k, k - 1u);
                     }
                     if (wrap) {
@@ -511,6 +514,7 @@ namespace engine::proctree::detail {
                 foliage.normals = std::move(batch.nor);
                 foliage.uvs = std::move(batch.uv);
                 foliage.indices = std::move(batch.idx);
+                foliage.colors = std::move(batch.col);
             }
         };
 
@@ -13458,6 +13462,7 @@ namespace engine::proctree::detail {
                 colour(golden ? "#f6cd4b" : hooked ? "#b5533a" : lily ? "#a5825a" : "#c9a273");
             const math::Color pale =
                 colour(golden ? "#ffe9a0" : hooked ? "#d9b08c" : "#e8dcc0");
+            const math::Color crest = colour(golden ? "#e8dc94" : "#d9b08c");
             auto radius = [&](double t) {
                 return w * std::pow(math::jsMax(0.02, std::sin(kPi * t)), 0.66);
             };
@@ -13465,8 +13470,8 @@ namespace engine::proctree::detail {
             po.ribs = ribs;
             po.depth = golden ? 0.17 : lily ? 0.13 : 0.2;
             po.rows = golden ? 22u : 24u;
-            po.ridge = mixColor(b.base, pale, golden ? 0.75 : 0.35);
-            po.tint = 0.7;
+            po.ridge = golden ? crest : mixColor(b.base, pale, 0.35);
+            po.tint = golden ? 0.4 : 0.7;
             po.tone = [](double t, const math::Color& c) { return shade(c, 0.78 + 0.34 * t); };
             auto lines = pleated(b, path, radius, b.varied(b.base), po);
             const double width = w * (golden ? 0.022 : 0.017);
@@ -23416,6 +23421,28 @@ namespace engine::proctree::detail {
                         const double fibre = field.noise(u + 0.02 * warp, v, 83.0, 21.0) - 0.5;
                         elevation += 0.3 * plate + 0.24 * fibre - 0.5 * furrow;
                         shade += 0.3 * fibre + 0.12 * plate - 0.46 * furrow + 0.2 * warp;
+                    } else if (tile == 3.0 && strIs(kind, "cactus")) {
+                        // Pleated barrel/columnar skin: dark furrows, pale
+                        // ridges, mottled wax and one felted areole per tier.
+                        const double skinRibs = m.count > 0.0 ? m.count : 16.0;
+                        const double phase = u * skinRibs;
+                        const double crest = 0.5 - 0.5 * std::cos(kTau * phase);
+                        const double tier = v * 16.0;
+                        const double row = math::jsRound(phase - 0.5);
+                        const double du = (phase - 0.5) - row;
+                        const double shiftRow = 0.5 * std::fmod(std::fabs(row), 2.0);
+                        const double tpos = tier - shiftRow;
+                        const double ti = math::jsRound(tpos);
+                        const double dv = tpos - ti;
+                        const double areole =
+                            std::exp(-du * du * 26.0 - dv * dv * 42.0);
+                        const double lump = field.noise(u, v, 13.0, 17.0) - 0.5;
+                        const double fine = field.noise(u, v, 53.0, 41.0) - 0.5;
+                        elevation = 0.44 + 0.18 * crest + 0.2 * areole +
+                                    0.06 * lump + 0.04 * fine;
+                        shade = 0.76 + 0.2 * crest + 0.2 * areole + 0.12 * lump +
+                                0.08 * fine;
+                        polish = 0.05 * areole;
                     } else if (tile == 0.0) {
                         const double fibre = field.noise(u + 0.017 * warp, v, 43.0, 5.0);
                         const double crack =
@@ -24116,7 +24143,8 @@ namespace engine::proctree::detail {
                                  foliage.indices.data(),
                                  brush.batch.count,
                                  static_cast<uint32_t>(foliage.indices.size()),
-                                 false};
+                                 false,
+                                 foliage.colors.data()};
         model.crownGrids = &crownGrids;
         model.leaves = static_cast<uint32_t>(crownGrids.size());
         out.lods.clear();

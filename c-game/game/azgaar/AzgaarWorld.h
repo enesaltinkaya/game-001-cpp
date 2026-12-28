@@ -214,13 +214,15 @@ struct AzgaarWorld {
     // Climate grids (workstream A).
     // Rasterized from the per-cell temp/prec/coast scalars at the same
     // dimensions as heightGrid, then Gaussian-blurred like it (biomeGrid is
-    // a nearest-cell id field and is NOT blurred).  Sampled by
-    // azgaarWorldSampleClimate and baked into the terrain pass' `climate`
+    // a nearest-cell id field and is NOT blurred; desertGrid is the blurred
+    // Hot/Cold-desert mask that eases the grass->sand transition).  Sampled
+    // by azgaarWorldSampleClimate and baked into the terrain pass' `climate`
     // texture.  `climateGridWidth == heightGridWidth` when hasClimate.
     std::vector<float> tempGrid;    // degrees C
     std::vector<float> precGrid;    // 0..100
     std::vector<float> coastGrid;   // cell units, + land / - water (see AzgaarCell.coast)
     std::vector<u8>    biomeGrid;   // biome id per texel
+    std::vector<float> desertGrid;  // 0..1 blurred Hot/Cold-desert biome mask
     u32    climateGridWidth;
     u32    climateGridHeight;
     // Peak land elevation in metres (azgaarHeightToMeters of the tallest
@@ -300,6 +302,10 @@ void azgaarMapToWorld(const AzgaarWorld* world, float mapX, float mapY, float* o
 #define AZGAAR_COAST_INTERIOR_LAND 2.0f
 #define AZGAAR_COAST_DEEP_WATER   -11.0f
 
+// FMG biome ids (section 3 order) used by the scatter/terrain code.
+#define AZGAAR_BIOME_HOT_DESERT  1u
+#define AZGAAR_BIOME_COLD_DESERT 2u
+
 // Biome id returned by azgaarWorldSampleClimate when nothing is known
 // (no cells / no climate grids).  Distinct from every real FMG biome id
 // (0..12).
@@ -352,8 +358,10 @@ void azgaarWorldSampleClimate(const AzgaarWorld* world,
 // at 0).  Returns an empty vector when the climate grids are unavailable.
 std::vector<u8> azgaarWorldPackClimateTexture(const AzgaarWorld* world, u32* outWidth, u32* outHeight);
 
-// Pack biomeColorGrid (RGB u8) into an RGBA8 buffer (A = 255) for GPU upload.
-// Empty vector when the grid is absent.
+// Pack biomeColorGrid (RGB u8) + the blurred desert mask into an RGBA8 buffer
+// for GPU upload: RGB = smoothed biome tint, A = blurred Hot/Cold-desert mask
+// (0..255, sampled bilinearly by the terrain shader).  Empty vector when the
+// grid is absent.
 std::vector<u8> azgaarWorldPackBiomeColorTexture(const AzgaarWorld* world, u32* outWidth, u32* outHeight);
 
 // Samples the political zone (province + state) at a map-space position by

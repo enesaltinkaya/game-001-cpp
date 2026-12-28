@@ -4,6 +4,7 @@
 #include "azgaar/AzgaarWeather.h"
 #include "ecs/system/heightmap/HeightmapTerrain.h"
 #include "ecs/system/heightmap/HeightmapSource.h"
+#include "ecs/system/physics/PhysicsSystem.h"
 #include "ecs/system/camera/CameraComponent.h"
 #include "ecs/system/camera/CameraSystem.h"
 #include "ecs/system/transform/TransformComponent.h"
@@ -19,6 +20,7 @@
 #include "logger/Logger.h"
 #include "timer/Timer.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cfloat>
 #include <cmath>
@@ -31,6 +33,30 @@
 namespace game {
     static u32 g_variantCount[AZGAAR_PROP_COUNT];  // per-species variant slot count
     static std::vector<engine::PropVariantRange> g_variantTable;  // live variant rows
+    static u32 g_variantBase[AZGAAR_PROP_COUNT];  // row offset of each species in g_variantTable
+    static std::vector<float> g_variantColliderRadius;  // per-row capsule radius fraction (0 = none)
+    static float propsCullDist(u32 sp);
+
+    // Species that get a solid physics proxy (near-LOD only; FAR/FAR2 twins are
+    // render-only duplicates at the same transform).  Trees and cacti use a
+    // vertical capsule; rocks use a box from the variant AABB.
+    static bool propsSpeciesIsSolidCollider(u32 sp) {
+        switch (sp) {
+            case AZGAAR_PROP_CONIFER:
+            case AZGAAR_PROP_DECIDUOUS:
+            case AZGAAR_PROP_ACACIA:
+            case AZGAAR_PROP_PALM:
+            case AZGAAR_PROP_CACTUS:
+            case AZGAAR_PROP_DEAD_TREE:
+            case AZGAAR_PROP_ROCK:
+                return true;
+            default:
+                return false;
+        }
+    }
+    static bool propsSpeciesIsCapsuleCollider(u32 sp) {
+        return sp != AZGAAR_PROP_ROCK;
+    }
     static u32 g_mapSeed;                          // map hash only: scatter is stable across loads
     static u32 g_treeSeedBase;                     // map hash only: tree variant seeds are cached
     static u32 g_treeVariantLimit = 8;             // variant pool size, capped by kTreeVariants
@@ -303,7 +329,7 @@ namespace game {
         [AZGAAR_PROP_PALM] =
             {"palm", 5.0f, 8.0f, 0.20f, 0.4f, 0.0f, AZGAAR_PROP_PALM, 0},
         [AZGAAR_PROP_CACTUS] =
-            {"cactus", 1.0f, 2.5f, 0.35f, 0.15f, 0.0f, AZGAAR_PROP_CACTUS, 0},
+            {"cactus", 0.6f, 1.4f, 0.35f, 0.15f, 0.0f, AZGAAR_PROP_CACTUS, 0},
         [AZGAAR_PROP_DEAD_TREE] =
             {"dead_tree", 3.0f, 7.0f, 0.5f, 0.5f, 0.0f, AZGAAR_PROP_DEAD_TREE, 0},
         [AZGAAR_PROP_REED] =
@@ -397,6 +423,7 @@ namespace game {
         u32 vertCap, vertCount;
         std::vector<u32> idx;
         u32 idxCap, idxCount;
+        bool hasVertexColors = false;
     };
 
     static void mbInit(MeshBuilder* mb, u32 vertCap, u32 idxCap) {
@@ -1029,7 +1056,7 @@ namespace game {
           "Canary Island Date Palm", "Queen Palm", "Majesty Palm", "Doum Palm"},
          {1016, 1027, 1038, 1049}},
         {{AZGAAR_PROP_CACTUS, AZGAAR_PROP_CACTUS, AZGAAR_PROP_CACTUS},
-         1, 8, "single",
+         1, 8, "cactus",
          {"Golden Barrel Cactus", "Prickly Pear", "Bunny Ears Cactus", "Blue Column Cactus",
           "Beavertail Cactus", "Organ Pipe Cactus", "Old Man Cactus", "Peruvian Apple Cactus"},
          {1117, 1128, 1139, 1150}},
@@ -1099,23 +1126,31 @@ namespace game {
         const u32 vertexCount = static_cast<u32>(mesh.positions.size() / 3);
         const u32 indexCount  = static_cast<u32>(mesh.indices.size());
         mbEnsureCapacity(mb, vertexCount, indexCount);
+        const bool hasColors = mesh.colors.size() == static_cast<size_t>(vertexCount) * 3u;
+        if (hasColors) mb->hasVertexColors = true;
         const u32 base = mb->vertCount;
         for (u32 i = 0; i < vertexCount; i++) {
             const u32 vertex = mbAddVert(mb,
-                                         mesh.positions[i * 3],
-                                         mesh.positions[i * 3 + 1],
-                                         mesh.positions[i * 3 + 2],
-                                         mesh.normals[i * 3],
-                                         mesh.normals[i * 3 + 1],
-                                         mesh.normals[i * 3 + 2],
-                                         mesh.uvs[i * 2],
-                                         mesh.uvs[i * 2 + 1]);
+                      mesh.positions[i * 3],
+                      mesh.positions[i * 3 + 1],
+                      mesh.positions[i * 3 + 2],
+                      mesh.normals[i * 3],
+                      mesh.normals[i * 3 + 1],
+                      mesh.normals[i * 3 + 2],
+                      mesh.uvs[i * 2],
+                      mesh.uvs[i * 2 + 1]);
             if (vertex == (u32)-1) return;
             mb->verts[vertex].texId = texId;
             const float part = leaf ? 1.0f : 0.5f;
-            mb->verts[vertex].color[0] = part;
-            mb->verts[vertex].color[1] = part;
-            mb->verts[vertex].color[2] = part;
+            if (hasColors) {
+                mb->verts[vertex].color[0] = mesh.colors[i * 3];
+                mb->verts[vertex].color[1] = mesh.colors[i * 3 + 1];
+                mb->verts[vertex].color[2] = mesh.colors[i * 3 + 2];
+            } else {
+                mb->verts[vertex].color[0] = part;
+                mb->verts[vertex].color[1] = part;
+                mb->verts[vertex].color[2] = part;
+            }
         }
         for (u32 i = 0; i < indexCount; i++) mb->idx[mb->idxCount++] = base + mesh.indices[i];
     }
@@ -1144,8 +1179,8 @@ namespace game {
     // part of the file name, so bumping kTreeGeneratorVersion invalidates the
     // cache automatically.
     static const u32 kTreeCacheMagic       = 0x32535450u;  // 'PTS2'
-    static const u32 kTreeCacheVersion     = 2u;
-    static const u32 kTreeGeneratorVersion = 2u;
+    static const u32 kTreeCacheVersion     = 6u;
+    static const u32 kTreeGeneratorVersion = 6u;
 
     static void treeCachePutU32(std::vector<u8>& buf, u32 value) {
         const u8 bytes[4] = {static_cast<u8>(value & 0xFFu),
@@ -1166,10 +1201,12 @@ namespace game {
         treeCachePutU32(buf, static_cast<u32>(mesh.normals.size()));
         treeCachePutU32(buf, static_cast<u32>(mesh.uvs.size()));
         treeCachePutU32(buf, static_cast<u32>(mesh.indices.size()));
+        treeCachePutU32(buf, static_cast<u32>(mesh.colors.size()));
         treeCachePutRaw(buf, mesh.positions.data(), mesh.positions.size() * sizeof(float));
         treeCachePutRaw(buf, mesh.normals.data(), mesh.normals.size() * sizeof(float));
         treeCachePutRaw(buf, mesh.uvs.data(), mesh.uvs.size() * sizeof(float));
         treeCachePutRaw(buf, mesh.indices.data(), mesh.indices.size() * sizeof(u32));
+        treeCachePutRaw(buf, mesh.colors.data(), mesh.colors.size() * sizeof(float));
     }
 
     static void treeCachePath(char* out,
@@ -1240,22 +1277,24 @@ namespace game {
     };
 
     static bool treeCacheGetMesh(TreeCacheReader& r, engine::proctree::Mesh& mesh) {
-        u32 posCount = 0, normCount = 0, uvCount = 0, idxCount = 0;
+        u32 posCount = 0, normCount = 0, uvCount = 0, idxCount = 0, colorCount = 0;
         if (!r.readU32(posCount) || !r.readU32(normCount) || !r.readU32(uvCount) ||
-            !r.readU32(idxCount))
+            !r.readU32(idxCount) || !r.readU32(colorCount))
             return false;
         const u32 vertexCount = posCount / 3;
         if (posCount % 3 != 0 || normCount != vertexCount * 3 || uvCount != vertexCount * 2 ||
-            idxCount % 3 != 0)
+            idxCount % 3 != 0 || (colorCount != 0 && colorCount != vertexCount * 3))
             return false;
         mesh.positions.resize(posCount);
         mesh.normals.resize(normCount);
         mesh.uvs.resize(uvCount);
         mesh.indices.resize(idxCount);
+        mesh.colors.resize(colorCount);
         if (!r.readRaw(mesh.positions.data(), posCount * sizeof(float)) ||
             !r.readRaw(mesh.normals.data(), normCount * sizeof(float)) ||
             !r.readRaw(mesh.uvs.data(), uvCount * sizeof(float)) ||
-            !r.readRaw(mesh.indices.data(), idxCount * sizeof(u32)))
+            !r.readRaw(mesh.indices.data(), idxCount * sizeof(u32)) ||
+            !r.readRaw(mesh.colors.data(), colorCount * sizeof(float)))
             return false;
         for (u32 index : mesh.indices) {
             if (index >= vertexCount) return false;
@@ -1799,6 +1838,7 @@ namespace game {
         u32 totalRows = 0;
         for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) totalRows += g_variantCount[s];
         outVariants.resize(totalRows);
+        g_variantColliderRadius.assign(totalRows, 0.0f);
         engine::PropVariantRange* variants = outVariants.data();
         g_variantSphereC.assign(3 * totalRows, 0.0f);
         g_variantSphereR.assign(totalRows, 0.0f);
@@ -1830,13 +1870,33 @@ namespace game {
                     vr->boundsMin[c] = bmin[c];
                     vr->boundsMax[c] = bmax[c];
                 }
+                // Capsule radius for trees / cacti, from the lowest 15% of the
+                // unit-height mesh (canopy cards start higher).  Clamped so a
+                // stray low branch cannot turn a tree into a fat cylinder.
+                // Rocks use a box from boundsMin/Max instead (radius stays 0).
+                float colliderRadius = 0.0f;
+                if (propsSpeciesIsCapsuleCollider(s)) {
+                    float maxR = 0.0f;
+                    for (u32 k = 0; k < mb.vertCount; k++) {
+                        const float* p = mb.verts[k].position;
+                        if (p[1] <= 0.15f) {
+                            float r = sqrtf(p[0] * p[0] + p[2] * p[2]);
+                            if (r > maxR) maxR = r;
+                        }
+                    }
+                    if (maxR <= 0.0f) maxR = 0.05f;
+                    colliderRadius = fminf(fmaxf(maxR, 0.03f), 0.45f);
+                }
+                g_variantColliderRadius[row] = colliderRadius;
                 vr->swayFactor = kSpecies[s].sway;
                 vr->playerPush = kSpecies[s].playerPush;
                 vr->flags      = kSpecies[s].flags;
+                if (mb.hasVertexColors) vr->flags |= PROPS_VARIANT_FLAG_VERTEX_COLOR;
                 vr->lodRole    = propsLodRole(s);
                 vr->mineralClarity = 0.0f;
                 vr->mineralMetal   = 0.0f;
                 vr->mineralRough   = 0.0f;
+                vr->cullDistance   = propsCullDist(s);
                 u32 mineralFlags = 0;
                 propsMineralMaterial(s,
                                      v,
@@ -2327,6 +2387,7 @@ namespace game {
         u32 weight[AZGAAR_PROP_COUNT];
         u32 count;
         u32 totalWeight;
+        u32 grassWeight;  // summed "grass" icon weight; 0 = no grass cards
         // Fraction of the icon mix made of tree icons (0..1).  Drives the
         // understory shrub roll (see kUnderstoryDensity): FMG forest biomes
         // list only trees ("Temperate deciduous forest" = ["deciduous"]), so
@@ -2407,6 +2468,23 @@ namespace game {
         static const float density = [] {
             const float base = 3.0f;
             const char* env  = getenv("ENGINE_AZGAAR_TREE_DENSITY");
+            if (!env || !*env) return base;
+            const float v = static_cast<float>(atof(env));
+            return (v > 0.0f) ? v : 0.0f;
+        }();
+        return density;
+    }
+
+    // Desert density multiplier (main vegetation roll only, FMG Hot/Cold
+    // desert biomes: cactus / dead tree / dune).  The FMG icon mix for Hot
+    // desert is sparse (cactus 6, dune 3, deadTree 1 with iconsDensity 27), so
+    // the raw scatter reads nearly empty; default 3.0 lifts the whole desert
+    // mix.  ENGINE_AZGAAR_DESERT_DENSITY overrides it (1.0 = old density,
+    // 0 = no desert vegetation); read once at boot like the other knobs.
+    static float propsDesertDensity(void) {
+        static const float density = [] {
+            const float base = 3.0f;
+            const char* env  = getenv("ENGINE_AZGAAR_DESERT_DENSITY");
             if (!env || !*env) return base;
             const float v = static_cast<float>(atof(env));
             return (v > 0.0f) ? v : 0.0f;
@@ -2681,6 +2759,7 @@ namespace game {
             for (u32 s = 0; s < out[b].count; s++) {
                 if (out[b].species[s] == AZGAAR_PROP_GRASS_TUFT) grassW = out[b].weight[s];
             }
+            out[b].grassWeight = grassW;
             if (grassW > 0) {
                 u32 fslot = (u32)-1;
                 for (u32 s = 0; s < out[b].count; s++) {
@@ -2715,6 +2794,33 @@ namespace game {
 
     // ── Per-tile scatter state + job ───────────────────────────────────────────
 
+    // Solid-prop collider proxies.  Trees / cacti get a vertical capsule (trunk
+    // / body), rocks a box from the variant AABB.  Bodies are streamed per
+    // 64 m cell around the player on the main thread (frame-budgeted) and
+    // destroyed when the cell leaves the radius or the tile is evicted.
+    static constexpr u32   kPropColliderCellsPerSide = 32;
+    static constexpr u32   kPropColliderCellCount =
+        kPropColliderCellsPerSide * kPropColliderCellsPerSide;
+    static constexpr float kPropColliderRadiusM         = 200.0f;
+    static constexpr float kPropColliderHysteresisM     = 32.0f;
+    static constexpr u32   kPropColliderBodiesPerFrame  = 64u;
+
+    struct PropColliderDesc {
+        float pos[3];
+        float yaw;
+        float scale;
+        u16   species;
+        u16   pad;
+        u32   variantRow;  // row in g_variantTable (bounds + capsule radius)
+    };
+
+    struct PropColliderCell {
+        u32  start   = 0;  // first desc index in this cell
+        u32  count   = 0;  // descs in this cell
+        u32  created = 0;  // bodies created so far (0..count)
+        bool active  = false;
+    };
+
     struct PropsTileState {
         i32 tileX = 0, tileZ = 0;
         u64 readyStamp = 0;  // readyStamp this tile was built for
@@ -2736,6 +2842,12 @@ namespace game {
         float cullCamPos[3] = {};
         float cullYaw = 0.0f, cullPitch = 0.0f;
         bool cullCamValid = false;
+        // Lazily built solid-prop collider proxies (main thread only; built
+        // when the tile is near the player, freed when it leaves the window).
+        bool collidersBuilt = false;
+        std::vector<PropColliderDesc> colliderDescs = {};
+        std::vector<PropColliderCell> colliderCells = {};
+        std::vector<JoltBody*> colliderBodies = {};
     };
 
     static const AzgaarWorld* g_world = nullptr;
@@ -2747,8 +2859,314 @@ namespace game {
     static bool g_initialized;
     static bool g_propsDisabled;
 
+    // Bodies dropped by propsTileDrop (which may run on a scatter worker) are
+    // queued here and destroyed on the main thread (Jolt is not thread-safe).
+    static std::vector<JoltBody*> g_pendingBodyDestroy = {};
+
     static void propsTileDrop(PropsTileState* t) {
+        for (JoltBody* b : t->colliderBodies) {
+            if (b) g_pendingBodyDestroy.push_back(b);
+        }
         *t = PropsTileState{};
+    }
+
+    static inline void propsColliderCellOf(float wx,
+                                           float wz,
+                                           float originX,
+                                           float originZ,
+                                           float cellSize,
+                                           u32* cx,
+                                           u32* cz) {
+        i32 ix = static_cast<i32>(floorf((wx - originX) / cellSize));
+        i32 iz = static_cast<i32>(floorf((wz - originZ) / cellSize));
+        if (ix < 0) ix = 0;
+        else if (ix >= static_cast<i32>(kPropColliderCellsPerSide))
+            ix = static_cast<i32>(kPropColliderCellsPerSide) - 1;
+        if (iz < 0) iz = 0;
+        else if (iz >= static_cast<i32>(kPropColliderCellsPerSide))
+            iz = static_cast<i32>(kPropColliderCellsPerSide) - 1;
+        *cx = static_cast<u32>(ix);
+        *cz = static_cast<u32>(iz);
+    }
+
+    // Build the tile's solid-instance cell table from the full scatter set
+    // (tile->instances / tile->ranges, not the camera-culled copy).  Main
+    // thread only, under g_stateLock.
+    static void propsColliderBuildTile(PropsTileState* tile) {
+        tile->collidersBuilt = true;
+        tile->colliderDescs.clear();
+        tile->colliderCells.clear();
+        tile->colliderBodies.clear();
+        if (tile->instanceCount == 0 || tile->rangeCount == 0) return;
+
+        engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
+        const float tileSize = ht ? ht->tileSizeMeters : 2048.0f;
+        const float cellSize = tileSize / static_cast<float>(kPropColliderCellsPerSide);
+        const float originX  = static_cast<float>(tile->tileX) * tileSize;
+        const float originZ  = static_cast<float>(tile->tileZ) * tileSize;
+
+        std::array<u32, kPropColliderCellCount> counts = {};
+        u32 total                                      = 0;
+        for (u32 r = 0; r < tile->rangeCount; r++) {
+            const engine::PropTileRange& range = tile->ranges[r];
+            if (!propsSpeciesIsSolidCollider(range.species)) continue;
+            for (u32 i = 0; i < range.count; i++) {
+                const engine::PropInstance& inst = tile->instances[range.start + i];
+                u32 cx, cz;
+                propsColliderCellOf(inst.pos[0], inst.pos[2], originX, originZ, cellSize, &cx, &cz);
+                counts[cz * kPropColliderCellsPerSide + cx]++;
+                total++;
+            }
+        }
+        if (total == 0) return;
+
+        tile->colliderDescs.resize(total);
+        tile->colliderBodies.assign(total, nullptr);
+        tile->colliderCells.assign(kPropColliderCellCount, PropColliderCell{});
+        u32 acc = 0;
+        for (u32 c = 0; c < kPropColliderCellCount; c++) {
+            tile->colliderCells[c].start = acc;
+            tile->colliderCells[c].count = counts[c];
+            acc += counts[c];
+        }
+
+        std::array<u32, kPropColliderCellCount> cursor = {};
+        for (u32 r = 0; r < tile->rangeCount; r++) {
+            const engine::PropTileRange& range = tile->ranges[r];
+            if (!propsSpeciesIsSolidCollider(range.species)) continue;
+            const u32 rowBase = g_variantBase[range.species];
+            for (u32 i = 0; i < range.count; i++) {
+                const engine::PropInstance& inst = tile->instances[range.start + i];
+                u32 cx, cz;
+                propsColliderCellOf(inst.pos[0], inst.pos[2], originX, originZ, cellSize, &cx, &cz);
+                const u32 cell = cz * kPropColliderCellsPerSide + cx;
+                const u32 dst  = tile->colliderCells[cell].start + cursor[cell]++;
+                PropColliderDesc& d = tile->colliderDescs[dst];
+                d.pos[0]           = inst.pos[0];
+                d.pos[1]           = inst.pos[1];
+                d.pos[2]           = inst.pos[2];
+                d.yaw              = inst.yaw;
+                d.scale            = inst.scale;
+                d.species          = static_cast<u16>(range.species);
+                d.pad              = 0;
+                d.variantRow       = rowBase + range.variant;
+            }
+        }
+        if (g_propsDebug) {
+            utils::info("azgaarProps: tile(%d,%d) collider proxies: %u",
+                        tile->tileX,
+                        tile->tileZ,
+                        total);
+        }
+    }
+
+    static JoltBody* propsColliderCreateBody(const PropColliderDesc& d) {
+        if (d.variantRow >= g_variantTable.size()) return nullptr;
+        const engine::PropVariantRange& vr = g_variantTable[d.variantRow];
+        const float cy = cosf(d.yaw);
+        const float sy = sinf(d.yaw);
+        float rot[4]   = {0.0f, sinf(d.yaw * 0.5f), 0.0f, cosf(d.yaw * 0.5f)};
+
+        if (!propsSpeciesIsCapsuleCollider(d.species)) {
+            // Rock: box from the variant's local AABB, scaled by the instance
+            // height and rotated about Y.
+            const float hx = (vr.boundsMax[0] - vr.boundsMin[0]) * 0.5f * d.scale;
+            const float hy = (vr.boundsMax[1] - vr.boundsMin[1]) * 0.5f * d.scale;
+            const float hz = (vr.boundsMax[2] - vr.boundsMin[2]) * 0.5f * d.scale;
+            if (hx <= 0.0f || hy <= 0.0f || hz <= 0.0f) return nullptr;
+            const float lx = (vr.boundsMin[0] + vr.boundsMax[0]) * 0.5f * d.scale;
+            const float ly = (vr.boundsMin[1] + vr.boundsMax[1]) * 0.5f * d.scale;
+            const float lz = (vr.boundsMin[2] + vr.boundsMax[2]) * 0.5f * d.scale;
+            float pos[3]   = {d.pos[0] + lx * cy + lz * sy,
+                              d.pos[1] + ly,
+                              d.pos[2] - lx * sy + lz * cy};
+            float halfExtents[3] = {hx, hy, hz};
+            return joltCreateBoxShape(halfExtents,
+                                      pos,
+                                      rot,
+                                      JOLT_MOTION_STATIC,
+                                      0.0f,
+                                      0.6f,
+                                      0.0f,
+                                      engine::PHYSICS_PROP_USER_DATA);
+        }
+
+        // Tree / cactus: vertical capsule covering the trunk/body height.
+        float radiusFrac = (d.variantRow < g_variantColliderRadius.size())
+                               ? g_variantColliderRadius[d.variantRow]
+                               : 0.05f;
+        if (radiusFrac <= 0.0f) radiusFrac = 0.05f;
+        float radius = radiusFrac * d.scale;
+        const float height = d.scale;
+        if (radius > height * 0.45f) radius = height * 0.45f;
+        if (radius < 0.03f) radius = 0.03f;
+        float halfHeight = height * 0.5f - radius;
+        if (halfHeight < 0.0f) halfHeight = 0.0f;
+        float pos[3] = {d.pos[0], d.pos[1] + height * 0.5f, d.pos[2]};
+        return joltCreateCapsuleShape(halfHeight,
+                                      radius,
+                                      pos,
+                                      rot,
+                                      JOLT_MOTION_STATIC,
+                                      0.0f,
+                                      0.6f,
+                                      0.0f,
+                                      engine::PHYSICS_PROP_USER_DATA);
+    }
+
+    static void propsColliderDrainPending(void) {
+        std::vector<JoltBody*> pending;
+        utils::threadLock(&g_stateLock);
+        pending.swap(g_pendingBodyDestroy);
+        utils::threadUnlock(&g_stateLock);
+        for (JoltBody* b : pending) {
+            if (b) joltBodyDestroy(b);
+        }
+    }
+
+    // Per-frame collider streaming: activate cells within kPropColliderRadiusM
+    // of the player, deactivate cells past the hysteresis radius, and free
+    // tiles that left the collider window.  Body creation is frame-budgeted
+    // (nearest tiles first) so a tile entry does not hitch.  Main thread only.
+    static void propsColliderSync(void) {
+        if (!engine::physicsSystemJoltActive()) return;
+        vec3 playerPos = {};
+        if (!playerGetPosition(playerPos)) return;
+
+        engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
+        if (!ht || !ht->initialized) return;
+
+        const float tileSize     = ht->tileSizeMeters;
+        const float cellSize     = tileSize / static_cast<float>(kPropColliderCellsPerSide);
+        const float radius       = kPropColliderRadiusM;
+        const float radiusSq     = radius * radius;
+        const float radiusHyst   = kPropColliderRadiusM + kPropColliderHysteresisM;
+        const float radiusHystSq = radiusHyst * radiusHyst;
+        const float tileReach    = radiusHyst + cellSize;
+        const float tileReachSq  = tileReach * tileReach;
+
+        struct TileCand {
+            PropsTileState* tile;
+            float dist2;
+        };
+        TileCand cands[64];
+        u32 candCount = 0;
+
+        utils::threadLock(&g_stateLock);
+
+        // Free tiles that left the collider window; collect the ones near the
+        // player, nearest first for the body budget.
+        for (u32 i = 0; i < g_tiles.size(); i++) {
+            PropsTileState* t = &g_tiles[i];
+            if (!t->inUse || t->building) continue;
+            const float originX = static_cast<float>(t->tileX) * tileSize;
+            const float originZ = static_cast<float>(t->tileZ) * tileSize;
+            const float dx = (playerPos[0] < originX) ? originX - playerPos[0]
+                             : (playerPos[0] > originX + tileSize) ? playerPos[0] - (originX + tileSize)
+                             : 0.0f;
+            const float dz = (playerPos[2] < originZ) ? originZ - playerPos[2]
+                             : (playerPos[2] > originZ + tileSize) ? playerPos[2] - (originZ + tileSize)
+                             : 0.0f;
+            const float tileDist2 = dx * dx + dz * dz;
+            if (tileDist2 > tileReachSq) {
+                if (t->collidersBuilt) {
+                    for (JoltBody* b : t->colliderBodies) {
+                        if (b) joltBodyDestroy(b);
+                    }
+                    t->colliderBodies.clear();
+                    t->colliderDescs.clear();
+                    t->colliderCells.clear();
+                    t->collidersBuilt = false;
+                }
+                continue;
+            }
+            if (candCount < 64) {
+                cands[candCount].tile  = t;
+                cands[candCount].dist2 = tileDist2;
+                candCount++;
+            }
+        }
+
+        // Insertion sort nearest first (candCount is tiny).
+        for (u32 i = 1; i < candCount; i++) {
+            TileCand key = cands[i];
+            u32 j        = i;
+            while (j > 0 && cands[j - 1].dist2 > key.dist2) {
+                cands[j] = cands[j - 1];
+                j--;
+            }
+            cands[j] = key;
+        }
+
+        u32 budget           = kPropColliderBodiesPerFrame;
+        u32 createdThisFrame = 0;
+        for (u32 ci = 0; ci < candCount; ci++) {
+            PropsTileState* t = cands[ci].tile;
+            if (!t->collidersBuilt) propsColliderBuildTile(t);
+            if (!t->collidersBuilt || t->colliderCells.empty()) continue;
+
+            const float originX = static_cast<float>(t->tileX) * tileSize;
+            const float originZ = static_cast<float>(t->tileZ) * tileSize;
+            for (u32 cellIndex = 0; cellIndex < kPropColliderCellCount; cellIndex++) {
+                PropColliderCell& cell = t->colliderCells[cellIndex];
+                if (cell.count == 0 && !cell.active) continue;
+
+                const u32 cx = cellIndex % kPropColliderCellsPerSide;
+                const u32 cz = cellIndex / kPropColliderCellsPerSide;
+                const float minX = originX + static_cast<float>(cx) * cellSize;
+                const float maxX = minX + cellSize;
+                const float minZ = originZ + static_cast<float>(cz) * cellSize;
+                const float maxZ = minZ + cellSize;
+                const float ddx = (playerPos[0] < minX) ? minX - playerPos[0]
+                                  : (playerPos[0] > maxX) ? playerPos[0] - maxX
+                                  : 0.0f;
+                const float ddz = (playerPos[2] < minZ) ? minZ - playerPos[2]
+                                  : (playerPos[2] > maxZ) ? playerPos[2] - maxZ
+                                  : 0.0f;
+                const float d2 = ddx * ddx + ddz * ddz;
+
+                if (cell.active) {
+                    if (d2 > radiusHystSq) {
+                        for (u32 k = 0; k < cell.created; k++) {
+                            JoltBody* b = t->colliderBodies[cell.start + k];
+                            if (b) {
+                                joltBodyDestroy(b);
+                                t->colliderBodies[cell.start + k] = nullptr;
+                            }
+                        }
+                        cell.created = 0;
+                        cell.active  = false;
+                    } else if (cell.created < cell.count && budget > 0) {
+                        u32 n = cell.count - cell.created;
+                        if (n > budget) n = budget;
+                        for (u32 k = 0; k < n; k++) {
+                            const u32 idx = cell.start + cell.created + k;
+                            JoltBody* body = propsColliderCreateBody(t->colliderDescs[idx]);
+                            t->colliderBodies[idx] = body;
+                            if (body) createdThisFrame++;
+                        }
+                        cell.created += n;
+                        budget -= n;
+                    }
+                } else if (cell.count > 0 && d2 <= radiusSq && budget > 0) {
+                    cell.active = true;
+                    u32 n = cell.count;
+                    if (n > budget) n = budget;
+                    for (u32 k = 0; k < n; k++) {
+                        const u32 idx = cell.start + k;
+                        JoltBody* body = propsColliderCreateBody(t->colliderDescs[idx]);
+                        t->colliderBodies[idx] = body;
+                        if (body) createdThisFrame++;
+                    }
+                    cell.created = n;
+                    budget -= n;
+                }
+            }
+        }
+        utils::threadUnlock(&g_stateLock);
+        if (g_propsDebug && createdThisFrame > 0) {
+            utils::info("azgaarProps: collider bodies created this frame: %u", createdThisFrame);
+        }
     }
 
     // ── Per-instance culling (v2) ─────────────────────────────────────────────
@@ -2885,8 +3303,8 @@ namespace game {
 
 // Near/far LOD switch threshold (m).  Pushed to the GPU each frame
 // (propsLodRange in globalset.shader steps on this live camera distance).
-// The switch dissolves over the dithered fade band (PROPS_LOD_FADE), so no
-// blend state is needed.
+// The switch dissolves over the dithered fade band (PROPS_LOD_FADE).  The
+// species cull edge additionally fades opacity to zero in the shader.
 #define PROPS_LOD_SWITCH 100.0f
 
 // Second far LOD switch (m): trees beyond this use the *_FAR2 meshes.  Far2
@@ -3888,12 +4306,14 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                 if (forestBoost > 1.5f) keep = 1.0f;
 
                 // ── Grass undergrowth (runs before the main pass so its `continue` can't skip it)
+                // ── Only biomes whose FMG icon mix carries grass get grass cards; deserts,
+                // forests and wetlands have no grass icon and must not grow a grass card layer.
                 // ── Independent density roll, 2 m offset to avoid the tree at the texel centre. No
                 // overlap gate: grass-vs-grass overlap is visually harmless and the offset avoids
                 // the tree.
                 if (biome < g_world->biomeCount && biome < AZGAAR_PROPS_MAX_BIOMES &&
-                    g_biomeSpecies[biome].count > 0 && g_variantCount[AZGAAR_PROP_GRASS_TUFT] > 0 &&
-                    grassCardsActive() &&
+                    g_biomeSpecies[biome].grassWeight > 0 &&
+                    g_variantCount[AZGAAR_PROP_GRASS_TUFT] > 0 && grassCardsActive() &&
                     slope <= kSpecies[AZGAAR_PROP_GRASS_TUFT].slopeMax &&
                     !roadNear(&g_roadHash, wx, wz, 20.0f) &&
                     vegetationMaskAllows(wx, wz)) {
@@ -3909,6 +4329,17 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                         const PropSpeciesDef* gdef = &kSpecies[AZGAAR_PROP_GRASS_TUFT];
                         float baseAng =
                             propsRand(tileSeed, tx, tz, 0xD6) * 2.0f * static_cast<float>(M_PI);
+                        // The far blade-on clump packs its two cards 0.25 m apart
+                        // at 2.5x scale, so the cards are one plant: they must
+                        // share variant, height and tint, or two unrelated grass
+                        // textures fuse into one two-species bush.  The dense
+                        // blades-off mode places four separate tufts 2 m out, so
+                        // each keeps its own silhouette and jitter.
+                        u32 gvc = g_variantCount[AZGAAR_PROP_GRASS_TUFT];
+                        u32 clumpVariant = (gvc > 1)
+                                               ? static_cast<u32>(propsRand(tileSeed, tx, tz, 0xD8) *
+                                                                  static_cast<float>(gvc))
+                                               : 0;
                         for (u32 gi = 0; gi < clusterCards; gi++) {
                             float ang = baseAng + static_cast<float>(gi) * 0.5f *
                                                              static_cast<float>(M_PI);
@@ -3925,7 +4356,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                                 physHeights.data(), PSN, (gwx - originX) * psnScale, (gwz - originZ) * psnScale);
                             float gScale =
                                 gdef->baseMin + (gdef->baseMax - gdef->baseMin) *
-                                                    propsRand(tileSeed, tx, tz, 0xD2 + gi);
+                                                    propsRand(tileSeed, tx, tz,
+                                                              farCards ? 0xD2u : 0xD2u + gi);
                             if (farCards) gScale *= 2.5f;  // smaller distant clumps
                             engine::PropInstance inst = {};
                             inst.pos[0]               = gwx;
@@ -3941,7 +4373,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                                                  tileSeed,
                                                  tx,
                                                  tz,
-                                                 0xD7u + gi * 4u,
+                                                 farCards ? 0xD7u : 0xD7u + gi * 4u,
                                                  inst.color,
                                                  1.0f);
                             {
@@ -3955,14 +4387,16 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                             inst.phase   = propsRand(tileSeed, tx, tz, 0xD5 + gi) * 2.0f *
                                            static_cast<float>(M_PI);
                             inst.species = AZGAAR_PROP_GRASS_TUFT;
-                            // Deterministic per-instance variant pick (one card per
-                            // grass texture), same scheme as the main vegetation pass.
-                            u32 gvc = g_variantCount[AZGAAR_PROP_GRASS_TUFT];
+                            // Deterministic variant pick (one card per grass
+                            // texture), same scheme as the main vegetation pass.
                             inst.variant =
-                                (gvc > 1)
-                                    ? static_cast<u32>(propsRand(tileSeed, tx, tz, 0xD8 + gi) *
-                                                       static_cast<float>(gvc))
-                                    : 0;
+                                farCards
+                                    ? clumpVariant
+                                    : ((gvc > 1)
+                                           ? static_cast<u32>(propsRand(tileSeed, tx, tz,
+                                                                       0xD8 + gi) *
+                                                              static_cast<float>(gvc))
+                                           : 0);
                             if (tempCount < AZGAAR_PROPS_TILE_CAP) {
                                 temp[tempCount++] = inst;
                                 perSpecies[AZGAAR_PROP_GRASS_TUFT]++;
@@ -4011,6 +4445,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                         sp == AZGAAR_PROP_ACACIA || sp == AZGAAR_PROP_PALM ||
                         sp == AZGAAR_PROP_DEAD_TREE)
                         density *= propsTreeDensity();
+                    if (biome == AZGAAR_BIOME_HOT_DESERT || biome == AZGAAR_BIOME_COLD_DESERT)
+                        density *= propsDesertDensity();
                     if (density <= 0.0f) return;
                     float expected = density * keep * forestBoost * (tsz * tsz);
                     if (expected <= 0.0f) return;
@@ -4687,6 +5123,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
     // re-compact so the extended ring is uploaded.
     static void propsPollImpostorAtlases(void) {
         if (!g_impostorsEnabled) return;
+        bool cullDistancesChanged = false;
         for (u32 sp = 0; sp < AZGAAR_PROP_COUNT; sp++) {
             g_impostorAtlasMask[sp].store(0, std::memory_order_relaxed);
         }
@@ -4711,6 +5148,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             if (ready != was) {
                 g_impostorReady[sp].store(ready, std::memory_order_relaxed);
                 g_impostorCullDirty = true;
+                cullDistancesChanged = true;
                 if (ready) {
                     u32 loaded = 0;
                     for (u32 v = 0; v < kImpostorVariantSlots; v++) {
@@ -4724,6 +5162,13 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                                 static_cast<double>(kImpostorTreeCullDist));
                 }
             }
+        }
+        if (cullDistancesChanged && !g_variantTable.empty()) {
+            for (engine::PropVariantRange& v : g_variantTable) {
+                v.cullDistance = propsCullDist(v.species);
+            }
+            engine::vulkanAzgaarPropsSetVariants(
+                g_variantTable.data(), static_cast<u32>(g_variantTable.size()));
         }
     }
 
@@ -4909,6 +5354,13 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         u32 vCount = 0, vCap = 0, iCount = 0, iCap = 0, variantCount = 0;
         g_variantTable.clear();
         buildAllMeshes(g_variantTable, variantCount, vCount, vCap, iCount, iCap, verts, idx);
+        {
+            u32 base = 0;
+            for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
+                g_variantBase[s] = base;
+                base += g_variantCount[s];
+            }
+        }
         engine::vulkanAzgaarPropsSetMeshes(verts.data(), vCount, vCap, idx.data(), iCount, iCap);
         engine::vulkanAzgaarPropsSetVariants(g_variantTable.data(), variantCount);
 
@@ -5016,6 +5468,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         u32 enqNew = 0;
         propsPushWind(g_world);
         propsPollImpostorAtlases();
+        propsColliderDrainPending();
 
         engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
         if (!ht || !ht->initialized) return;
@@ -5158,18 +5611,27 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                 framesSinceScan = 0;
             }
         }
+
+        // Stream solid-prop collider bodies around the player (main thread,
+        // frame-budgeted).  Runs after the scatter/cull hand-over so freshly
+        // built tiles are eligible.
+        propsColliderSync();
     }
 
     void azgaarPropsDestroy(void) {
         g_variantTable.clear();
+        g_variantColliderRadius.clear();
         if (g_pool) {
             utils::threadPoolWait(g_pool);
         }
         utils::threadLock(&g_stateLock);
         for (u32 i = 0; i < g_tiles.size(); i++) {
-            if (g_tiles[i].inUse) propsTileDrop(&g_tiles[i]);
+            if (g_tiles[i].inUse || !g_tiles[i].colliderBodies.empty()) {
+                propsTileDrop(&g_tiles[i]);
+            }
         }
         utils::threadUnlock(&g_stateLock);
+        propsColliderDrainPending();
 
         // The whole-map global sets (settlement buildings / landmarks) are NOT
         // cleared here: they are registered by AzgaarSettlements/AzgaarLandmarks

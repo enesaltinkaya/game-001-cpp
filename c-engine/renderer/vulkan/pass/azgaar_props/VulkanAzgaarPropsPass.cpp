@@ -45,8 +45,9 @@ typedef struct PropPushConstants {
     u32   cascadeIndex;   // shadow card pass only
     u32   impostorCutoffMilli; // coverage cutout threshold, /1000
     u32   impostorDitherMilli; // dither width around the cutoff, /1000
+    float cullDistance;        // opacity reaches zero at this XZ distance
 } PropPushConstants;
-static_assert(sizeof(PropPushConstants) == 100, "PropPushConstants must be 100 bytes");
+static_assert(sizeof(PropPushConstants) == 104, "PropPushConstants must be 104 bytes");
 
 // PropVariantRange.lodRole values; keep in sync with PROPS_LOD_ROLE_* in
 // globalset.shader.
@@ -86,6 +87,7 @@ static PropPushConstants propsPushFromVariant(const PropVariantRange* v, float l
     pc.cascadeIndex       = 0;
     pc.impostorCutoffMilli = 500;
     pc.impostorDitherMilli = 0;
+    pc.cullDistance        = v->cullDistance;
     return pc;
 }
 
@@ -123,7 +125,9 @@ typedef struct PropShadowPushConstants {
     float lodRole;      // 0 near, 1 far, 2 always, 3 far2, 4 far-only
     u32   cascadeIndex; // selects sceneBuffer.shadow.shadowViewProjection[i]
     float playerPush;   // 0..1, reaction to the player brushing past (0 = trees)
+    float cullDistance; // opacity reaches zero at this XZ distance
 } PropShadowPushConstants;
+static_assert(sizeof(PropShadowPushConstants) == 52, "PropShadowPushConstants must be 52 bytes");
 
 // ── State ─────────────────────────────────────────────────────────────────
 
@@ -543,7 +547,14 @@ static void recreatePipelines(void) {
         .colorFormat4         = VK_FORMAT_R16G16B16A16_SFLOAT,
         .depthFormat          = VK_FORMAT_D32_SFLOAT,
         .noCull               = 1, // low-poly props: avoid back-face pops
-        .blend                = 0, // opaque: the LOD fade is a dithered discard, not blending
+        .blend                = 1, // distance opacity fade; alpha=1 preserves opaque props
+        .blendPreserveAlpha   = 1,
+        // Opaque props already wrote depth in the prepass.  Partial props are
+        // intentionally absent from the prepass (see azgaar_props_depth.frag)
+        // and must not write depth here, or they would black out the terrain
+        // behind them while blending.
+        .depthTestOnly        = 1,
+        .depthCompareOp       = VK_COMPARE_OP_GREATER_OR_EQUAL,
         .clearColor1          = {0, 0, 0, 0}, .clearColor1Enabled = 0,
         .clearColor2          = {0, 0, 0, 0}, .clearColor2Enabled = 0, // terrain pass clears; props load on top
         .clearColor3          = {0, 0, 0, 0}, .clearColor3Enabled = 0,
@@ -625,7 +636,12 @@ static void recreatePipelines(void) {
         .colorFormat4         = VK_FORMAT_R16G16B16A16_SFLOAT,
         .depthFormat          = VK_FORMAT_D32_SFLOAT,
         .noCull               = 1, // billboard card: keep it double-sided
-        .blend                = 0, // opaque: cutout is an alpha discard, not blending
+        .blend                = 1, // distance opacity fade; cutout remains an alpha discard
+        .blendPreserveAlpha   = 1,
+        // Same depth contract as the mesh pipe: partial cards blend over the
+        // terrain and never write depth.
+        .depthTestOnly        = 1,
+        .depthCompareOp       = VK_COMPARE_OP_GREATER_OR_EQUAL,
         .clearColor1          = {0, 0, 0, 0}, .clearColor1Enabled = 0,
         .clearColor2          = {0, 0, 0, 0}, .clearColor2Enabled = 0,
         .clearColor3          = {0, 0, 0, 0}, .clearColor3Enabled = 0,
@@ -1397,6 +1413,7 @@ static void drawGlobalSet(VulkanCommand* cmd, PropGpuGlobal* g, const vec4* cull
                     .lodRole      = (float)v->lodRole,
                     .cascadeIndex = cascadeIndex,
                     .playerPush   = v->playerPush,
+                    .cullDistance = v->cullDistance,
                 };
                 vulkanPush(cmd, pipe, sizeof(spc), &spc);
             }
@@ -1725,6 +1742,7 @@ void vulkanAzgaarPropsDrawShadow(VulkanCommand* cmd, u32 cascadeIndex, const vec
                     .lodRole      = shadowRole,
                     .cascadeIndex = cascadeIndex,
                     .playerPush   = gv->playerPush,
+                    .cullDistance = gv->cullDistance,
                 };
                 vulkanPush(cmd, &shadowPipe, sizeof(pc), &pc);
                 lastVariant = v;

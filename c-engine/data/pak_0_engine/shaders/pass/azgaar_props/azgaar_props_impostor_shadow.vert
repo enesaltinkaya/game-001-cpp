@@ -25,6 +25,7 @@ layout(location = 9)  flat out vec3 outImpostorViewDir;  // unit camera dir, var
 layout(location = 10) out vec2      outImpostorQ;        // card-plane coord / radius
 layout(location = 11) flat out vec2 outImpostorTile;     // nearest tile (col, row)
 layout(location = 12) flat out vec2 outImpostorBlend;    // continuous (col, row) grid units
+layout(location = 13) flat out float outDistanceOpacity;
 
 void main() {
     ImpostorCardGeom g = impostorCardGeometry(inPos, inYaw, inScale, inPhase);
@@ -37,4 +38,5 @@ void main() {
     outImpostorQ       = g.q;
     outImpostorTile    = g.tile;
     outImpostorBlend   = g.blend;
+    outDistanceOpacity = g.distanceOpacity;
 }

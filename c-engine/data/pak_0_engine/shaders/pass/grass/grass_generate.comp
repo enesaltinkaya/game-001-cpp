@@ -184,6 +184,8 @@ void main() {
 
     float tuftHeight = height * (1.0 - 0.5 * heightVar + heightVar * cellHash.y);
     tuftHeight      *= mix(1.0, 0.75 + 0.5 * clump.hash, clumpHeight);
+    // Sparse desert tufts stay short instead of reading as a meadow.
+    tuftHeight      *= mix(1.0, 0.55, surface.desertT);
 
     vec3 baseWorld = vec3(worldXZ.x, groundY - sink, worldXZ.y);
     if (!grassInsideFrustum(baseWorld, tuftHeight + cell)) return;
@@ -210,9 +212,11 @@ void main() {
 
     // Blade colour = the ground colour it grows out of, nudged toward leaf
     // green (pure ground colour reads as dirt, pure green reads as a lawn
-    // sticker), then boosted to a workable albedo range.
+    // sticker), then boosted to a workable albedo range.  Desert sand skips
+    // the green nudge so the few surviving tufts stay dry straw, not lawn.
     vec3 albedo = surface.albedo;
-    albedo      = mix(albedo, albedo * vec3(0.72, 1.16, 0.62), tintStrength);
+    float greenMix = tintStrength * (1.0 - surface.desertT);
+    albedo      = mix(albedo, albedo * vec3(0.72, 1.16, 0.62), greenMix);
     albedo     *= mix(1.0, 0.85 + 0.30 * clump.hash, clumpColor);
     albedo     *= albedoGain;
 

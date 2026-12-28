@@ -20,6 +20,7 @@ layout(location = 2) in vec4 inTint;
 layout(location = 3) in vec4 inMisc;
 layout(location = 4) in vec3 inClumpNormal;
 layout(location = 5) in float inSway;
+layout(location = 6) in vec3 inRelPos;
 
 layout(location = 0) out vec4 outColor;     // scene color (HDR, R16G16B16A16)
 layout(location = 1) out vec2 outNormal;    // oct-encoded world normal (R16G16)
@@ -156,7 +157,7 @@ void main() {
     }
 
     vec3 rawNormal  = normalize(inNormal);
-    vec3 V          = normalize(sceneBuffer.cameras[0].position.xyz - inWorldPos);
+    vec3 V          = normalize(cameraAnchorPosition() - inRelPos);
     // Two-sided ribbon: never let the back face shade as dark geometry.
     vec3 faceNormal = dot(rawNormal, V) < 0.0 ? vec3(-rawNormal.x, rawNormal.y, -rawNormal.z) : rawNormal;
     vec3 clumpN     = length(inClumpNormal) > 1e-4 ? normalize(inClumpNormal) : vec3(0.0, 1.0, 0.0);

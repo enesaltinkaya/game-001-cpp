@@ -48,6 +48,7 @@ layout(push_constant) uniform PropPush {
     uint  cascadeIndex;   // shadow card pass only (unused here)
     uint  impostorCutoffMilli;
     uint  impostorDitherMilli;
+    float cullDistance;
 } pc;
 
 layout(location = 0) out vec3 outWorldPos;
@@ -64,6 +65,7 @@ layout(location = 10) out vec2       outImpostorQ;
 layout(location = 11) flat out vec2  outImpostorTile;
 layout(location = 12) flat out vec2  outImpostorBlend;
 layout(location = 13) flat out vec3  outImpostorTileDir;
+layout(location = 14) flat out float outDistanceOpacity;
 
 void main() {
     // Dithered distance LOD cross-fade: propsLodRange returns the noise
@@ -75,6 +77,7 @@ void main() {
     float dist    = length(inPos.xz - sceneBuffer.cameras[0].position.xz);
     vec2 lodRange = propsLodRange(dist, pc.lodRole);
     float visScale = (lodRange.y > lodRange.x) ? 1.0 : 0.0;
+    float distanceOpacity = propsDistanceOpacity(dist, pc.cullDistance);
 
     // Uniform scale (mesh local is already metre-scale; inScale ==
     // targetMeters / unitHeight, identical for placeholders and .glb models).
@@ -131,6 +134,7 @@ void main() {
     outTexId    = inTexId;
     outVertColor = inVertColor;
     outLodRange = lodRange;
+    outDistanceOpacity = distanceOpacity;
     outImpostorYaw = 0.0;
     // Impostor card interface (shared fragment shader): the mesh path never
     // takes the card branch, so these are inert.

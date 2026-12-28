@@ -61,15 +61,19 @@ tuft sees exactly the ground under it:
   game. Zero suppresses blades on roads and village footprints; linear sampling
   feathers the boundary by one mask texel.
 - `TerrainSurface.grassMask` — turf density. 1.0 on soil, `0.22` on parched
-  straw, `0.35` on sand, `0` on rock, snow and under water
-  (`TERRAIN_GRASS_*_FLOOR` in the include). Snow buries blades early: density
-  ramps out over `snowT` 0.15→0.55, so a dusted fringe keeps green tufts
-  instead of white-tinted blades. It drives both whether a cell grows
-  anything and how thick the patch is.
+  straw, `0.05` on beach sand, `0.03` on FMG desert sand, `0` on rock, snow
+  and under water (`TERRAIN_GRASS_*_FLOOR` in the include). Snow buries blades
+  early: density ramps out over `snowT` 0.15→0.55, so a dusted fringe keeps
+  green tufts instead of white-tinted blades. It drives both whether a cell
+  grows anything and how thick the patch is.
 - `TerrainSurface.albedo` — the ground colour, brightened by
   `ENGINE_GRASS_GAIN` (1.6) and mixed into the blade base colour by
   `ENGINE_GRASS_TINT` (0.35). This is what makes the dry straw ground grow
   pale straw-coloured grass and the green ground grow saturated green.
+- `TerrainSurface.desertT` — FMG Hot/Cold desert biomes blend the ground to
+  warm brown sand (default sand albedo tinted by `TERRAIN_DESERT_SAND_TINT`)
+  and drop turf density to `TERRAIN_GRASS_DESERT_FLOOR`; the few surviving
+  blades skip the green nudge and stay short/dry.
 - `TerrainSurface.dryMask` / `snowT` — push the blade hue toward dry straw /
   toward pale white independently of the albedo gain.
 
@@ -124,7 +128,10 @@ second ground-cover tier:
   layer — two crossed clumps per site (~0.08 texel probability), 5× scale, over
   the full card range up to the 2200 m cap. The clumps read as shrubs near the
   player and as grass cover far away, and use the same frustum and distance
-  pass as every other prop, so they stay consistent while turning.
+  pass as every other prop, so they stay consistent while turning. Cards are
+  only scattered in biomes whose FMG icon mix carries grass; deserts, forests
+  and wetlands get no grass card layer (their ground cover comes from the
+  blade pass and, for forests, the understory shrub roll).
 - **Blades off (`ENGINE_GRASS=0`):** cards return to the dense 4-card
   0.25/m² undergrowth (the pre-port look), capped at 400 m.
 - `ENGINE_GRASS_CARDS=1` → force the dense cards on together with the blades

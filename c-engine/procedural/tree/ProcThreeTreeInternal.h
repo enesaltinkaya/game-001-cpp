@@ -187,6 +187,7 @@ struct GridSource {
     uint32_t vertexCount = 0;
     uint32_t indexCount = 0;
     bool coniferShoots = false;
+    const float* color = nullptr;  // optional 3 floats per vertex
 };
 
 struct BloomInfo {

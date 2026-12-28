@@ -58,6 +58,8 @@ struct Camera {
     mat4 viewProjectionRender;
     mat4 viewProjectionNoJitterRender;
     mat4 prevViewProjectionNoJitterRender;
+    vec4 prevWorldAnchor;
+    vec4 prevWorldAnchorResidual;
 };
 
 struct DirectionalLight {
@@ -152,7 +154,7 @@ struct TerrainData {
     vec4 climateParams;
     uint splatGroupCount;
     uint roadPomEnabled;
-    uint biomeColorIndex;   // RGBA8 world biome tint (alpha = 255)
+    uint biomeColorIndex;   // RGBA8 world biome tint (A = blurred desert mask)
     uint climateIndex;      // RGBA8: R=temp+64, G=prec, B=coast+11, A=biome id
     uint snowAlbedoIndex;
     uint sandAlbedoIndex;
@@ -443,6 +445,15 @@ vec2 propsLodRange(float dist, float lodRole) {
     else                    return vec2(0.0, t2);  // far2 fallback (no atlas)
 }
 
+// Fade a prop out before the CPU cull stage removes it.  The final 25% of
+// each species' range is the opacity ramp (clamped for very short/long
+// ranges), so distant props dissolve into the terrain instead of popping.
+float propsDistanceOpacity(float dist, float cullDistance) {
+    if (cullDistance <= 0.0) return 1.0;
+    float fadeWidth = clamp(cullDistance * 0.25, 64.0, 400.0);
+    return 1.0 - smoothstep(cullDistance - fadeWidth, cullDistance, dist);
+}
+
 float cameraOccluderAlpha(uint entity) {
     uint count = min(sceneBuffer.cameraOccluders.count, uint(MAX_CAMERA_OCCLUDERS));
     for (uint i = 0u; i < count; i++) {
@@ -455,5 +466,20 @@ float cameraOccluderAlpha(uint entity) {
 
 vec3 anchorToWorld(vec3 anchorRelative) {
     return anchorRelative + sceneBuffer.cameras[0].worldAnchor.xyz +
+           sceneBuffer.cameras[0].worldAnchorResidual.xyz;
+}
+
+vec3 worldToAnchor(vec3 worldPos) {
+    return worldPos - sceneBuffer.cameras[0].worldAnchor.xyz -
+           sceneBuffer.cameras[0].worldAnchorResidual.xyz;
+}
+
+vec3 prevWorldToAnchor(vec3 worldPos) {
+    return worldPos - sceneBuffer.cameras[0].prevWorldAnchor.xyz -
+           sceneBuffer.cameras[0].prevWorldAnchorResidual.xyz;
+}
+
+vec3 cameraAnchorPosition(void) {
+    return sceneBuffer.cameras[0].position.xyz - sceneBuffer.cameras[0].worldAnchor.xyz -
            sceneBuffer.cameras[0].worldAnchorResidual.xyz;
 }

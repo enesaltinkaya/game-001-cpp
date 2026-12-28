@@ -1404,7 +1404,9 @@ std::vector<u8> azgaarWorldPackBiomeColorTexture(const AzgaarWorld* world, u32* 
         px[i * 4u + 0u] = world->biomeColorGrid[i * 3u + 0u];
         px[i * 4u + 1u] = world->biomeColorGrid[i * 3u + 1u];
         px[i * 4u + 2u] = world->biomeColorGrid[i * 3u + 2u];
-        px[i * 4u + 3u] = 255u;
+        px[i * 4u + 3u] = world->desertGrid.empty()
+                              ? 0u
+                              : azgaarFloatToU8(world->desertGrid[i] * 255.0f);
     }
     if (outWidth) *outWidth = w;
     if (outHeight) *outHeight = h;
@@ -2183,6 +2185,7 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
         world->precGrid.resize(texels, 0.0f);
         world->coastGrid.resize(texels, 0.0f);
         world->biomeGrid.resize(texels, 0u);
+        world->desertGrid.resize(texels, 0.0f);
     }
 
     // Rasterize: for each grid pixel, find the nearest cell and assign its height
@@ -2210,6 +2213,10 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
                     world->precGrid[gi]    = cell->prec;
                     world->coastGrid[gi]   = cell->coast;
                     world->biomeGrid[gi]   = static_cast<u8>(biome <= 255u ? biome : 255u);
+                    world->desertGrid[gi]  = (biome == AZGAAR_BIOME_HOT_DESERT ||
+                                              biome == AZGAAR_BIOME_COLD_DESERT)
+                                                 ? 1.0f
+                                                 : 0.0f;
                 }
             }
         }
@@ -2228,20 +2235,22 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
                                .label   = "height"};
     utils::threadPoolAddWork(nullptr, azgaarBlurJobFn, &heightJob);
 
-    // Smooth the climate scalar fields with the same Gaussian so the snow
-    // line / weather fields don't follow pixel-hard Voronoi borders.  The
-    // biome id field stays nearest (ids are not interpolable).
+    // Smooth the climate scalar fields and the desert-biome mask with the
+    // same Gaussian so the snow line / weather fields and the grass->sand
+    // transition don't follow pixel-hard Voronoi borders.  The biome id field
+    // stays nearest (ids are not interpolable).
     // Declared at function scope (like heightJob): the jobs dereference these
     // from pool threads while main blocks in threadPoolWait, so the array must
     // stay in scope across that call (ASan flags it as stack-use-after-scope
     // otherwise).
-    AzgaarBlurJob climateJobs[3]       = {};
+    AzgaarBlurJob climateJobs[4]       = {};
     if (hasClimate) {
         const char* climateEnv         = "ENGINE_AZGAAR_CLIMATE_SIGMA";
         climateJobs[0] = {.world = world, .grid = &world->tempGrid,  .w = world->climateGridWidth, .h = world->climateGridHeight, .envName = climateEnv, .label = "temperature"};
         climateJobs[1] = {.world = world, .grid = &world->precGrid,  .w = world->climateGridWidth, .h = world->climateGridHeight, .envName = climateEnv, .label = "precipitation"};
         climateJobs[2] = {.world = world, .grid = &world->coastGrid, .w = world->climateGridWidth, .h = world->climateGridHeight, .envName = climateEnv, .label = "coast"};
-        for (u32 i = 0u; i < 3u; ++i) utils::threadPoolAddWork(nullptr, azgaarBlurJobFn, &climateJobs[i]);
+        climateJobs[3] = {.world = world, .grid = &world->desertGrid, .w = world->climateGridWidth, .h = world->climateGridHeight, .envName = climateEnv, .label = "desert mask"};
+        for (u32 i = 0u; i < 4u; ++i) utils::threadPoolAddWork(nullptr, azgaarBlurJobFn, &climateJobs[i]);
     }
     utils::threadPoolWait(nullptr);
 
@@ -2250,7 +2259,7 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     azgaarSmoothBiomeColorGrid(world);
 
     if (hasClimate) {
-        utils::info("Azgaar climate grids built: %ux%u (temp/prec/coast blurred, biome nearest), "
+        utils::info("Azgaar climate grids built: %ux%u (temp/prec/coast/desert-mask blurred, biome nearest), "
              "winds=[%.0f %.0f %.0f %.0f %.0f %.0f], maxLand=%.0f m",
              world->climateGridWidth,
              world->climateGridHeight,
@@ -2360,6 +2369,7 @@ void azgaarWorldDestroy(AzgaarWorld* world) {
     world->precGrid.clear();
     world->coastGrid.clear();
     world->biomeGrid.clear();
+    world->desertGrid.clear();
     world->routes.clear();
     world->rivers.clear();
     world->settlements.clear();

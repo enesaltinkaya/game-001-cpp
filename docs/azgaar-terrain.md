@@ -176,12 +176,16 @@ In the generator (`/home/enes/Apps/Fantasy-Map-Generator/src/`):
 precipitation, waterbody id, signed coast distance, temperature) on each
 `AzgaarCell`, plus the `winds[6]` array from the settings JSON (section 1,
 field 19).  At load they are rasterized alongside the height grid into
-`heightGrid`-sized fields (`tempGrid`/`precGrid`/`coastGrid`, Gaussian-blurred
-like the height grid; `biomeGrid` nearest) and uploaded once per world as two
-static RGBA8 textures sampled by `heightmap_terrain.frag`:
+`heightGrid`-sized fields (`tempGrid`/`precGrid`/`coastGrid` and the
+Hot/Cold-desert mask `desertGrid`, Gaussian-blurred like the height grid;
+`biomeGrid` nearest) and uploaded once per world as two static RGBA8 textures
+sampled by `heightmap_terrain.frag`:
 
 - **biomeColor** — the blurred biome-colour grid (authored FMG hex colours,
-  sRGB view); soft-multiplied over the grass base for the biome tint.
+  sRGB view); soft-multiplied over the grass base for the biome tint.  Its
+  alpha carries the blurred Hot/Cold-desert mask, so the grass→sand swap eases
+  over the climate-grid blur width instead of following the nearest-sampled
+  biome-id texel staircase.
 - **climate** — UNORM, filter-safe biased byte encodings so bilinear cannot
   ring across a sign change:
   `R = temp °C + 64`, `G = precipitation`, `B = coast cells + 11`,
@@ -211,4 +215,5 @@ Thresholds are env-overridable at load (`LoadingAzgaar.c`):
 `ENGINE_AZGAAR_SNOW_LO` / `ENGINE_AZGAAR_SNOW_HI` (°C, defaults −1/+3),
 `ENGINE_AZGAAR_BEACH_H` (m, default 2.5),
 `ENGINE_AZGAAR_CLIMATE_DISABLED=1` (kill switch),
-`ENGINE_AZGAAR_CLIMATE_SIGMA` (climate grid blur σ override, texels).
+`ENGINE_AZGAAR_CLIMATE_SIGMA` (climate grid blur σ override, texels; also the
+desert-mask blur width).

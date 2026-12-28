@@ -90,6 +90,12 @@ standard tier.
   `kCullDist` trees cap). Below 800 m the mesh tiers are unchanged (near
   < 100 m, far 100..250 m, far2 250..800 m); over the 788..812 m fade band the
   far2 mesh collapses and the card tier fills the extended 800..1600 m ring.
+- Distance opacity fade: every prop variant carries its active cull distance
+  (including the 1600 m impostor-ring extension).  The final 25% of that range
+  is an alpha-blended opacity ramp, clamped to 64–400 m, and reaches zero before
+  the CPU cull margin removes the instance.  Partially faded props skip the
+  depth/velocity prepass and the colour pass is depth-test-only, so the terrain
+  behind them remains visible; shadows dither the same fade.
 - LOD roles in `globalset.shader` (`propsLodRange`): near `[t1,1)`, far
   `[t2,t1)`, far2 `[t3,t2)`, impostor `[0,t3)`, mesh-to-impostor `[t3,1)`,
   far2 fallback `[0,t2)`. `props.lod.w` carries the mesh/card switch
