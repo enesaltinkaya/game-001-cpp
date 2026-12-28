@@ -120,6 +120,14 @@ if (vegetation_decode_alpha(a, &type, &density))
 6. Paint the desired areas.
 7. Save the UDIM tiles; the exporter skips fully black ones.
 
+## Roads and settlements
+
+Road capsules and settlement footprints are rasterized into a world-space R8
+clear mask during world initialization. The procedural grass generator samples
+this mask, and the CPU prop scatter rejects candidates in masked areas. This
+removes grass cards/blades, trees, shrubs and other biome vegetation from roads
+and villages while leaving settlement buildings and landmarks intact.
+
 ## Runtime Tile Streaming
 
 - Only tiles near the camera are loaded (typically a 3×3 neighbourhood).

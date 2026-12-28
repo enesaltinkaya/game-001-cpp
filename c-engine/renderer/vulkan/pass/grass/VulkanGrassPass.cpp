@@ -126,6 +126,11 @@ typedef struct GrassGenPush {
     float prevCenterX;
     float prevCenterZ;
     float flipWatch;
+    u32   clearMaskIndex;
+    float clearMaskMinX;
+    float clearMaskMinZ;
+    float clearMaskSizeX;
+    float clearMaskSizeZ;
 } GrassGenPush;
 static_assert(sizeof(GrassGenPush) <= 256, "GrassGenPush must fit the 256 byte push budget");
 
@@ -207,6 +212,21 @@ static VulkanBuffer indirectBuffer[FRAMES_IN_FLIGHT];
 static VulkanBuffer tileTableBuffer[FRAMES_IN_FLIGHT];
 static VulkanBuffer statsStaging[FRAMES_IN_FLIGHT];
 static VulkanBuffer bladeIbo;
+
+static VulkanImage clearMaskImage;
+static u32 clearMaskIndex = 0xFFFFFFFFu;
+static float clearMaskMinX;
+static float clearMaskMinZ;
+static float clearMaskSizeX;
+static float clearMaskSizeZ;
+
+static void clearMaskDestroy(void) {
+    if (clearMaskImage.img) {
+        vulkanDestroyImage(&clearMaskImage, VK_NULL_HANDLE);
+        clearMaskImage = VulkanImage{};
+    }
+    clearMaskIndex = 0xFFFFFFFFu;
+}
 
 static GrassBandPc bands[GRASS_BAND_COUNT];
 static u32 bandCount;
@@ -557,6 +577,7 @@ static void destroyResources(void) {
         if (statsStaging[f].buf) vulkanDestroyBuffer(&statsStaging[f], VK_NULL_HANDLE);
     }
     if (bladeIbo.buf) vulkanDestroyBuffer(&bladeIbo, VK_NULL_HANDLE);
+    clearMaskDestroy();
     resourcesReady = false;
 }
 
@@ -611,6 +632,38 @@ bool vulkanGrassIsEnabled(void) {
 
 int vulkanGrassDebugMode(void) {
     return debugMode;
+}
+
+void vulkanGrassSetClearMask(const u8* pixels, u32 width, u32 height,
+                             float minX, float minZ, float maxX, float maxZ) {
+    clearMaskDestroy();
+    if (!pixels || width == 0u || height == 0u || maxX <= minX || maxZ <= minZ) return;
+
+    VulkanImage img = vulkanCreateImage(.name   = "grass_vegetation_clear_mask",
+                                        .format = VK_FORMAT_R8_UNORM,
+                                        .usage  = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                        .width  = (int)width,
+                                        .height = (int)height);
+    if (!img.img) {
+        utils::warn("grass: vegetation clear mask creation failed");
+        return;
+    }
+
+    VulkanCommand* cmd = vulkanTransientBegin();
+    vulkanTransition(cmd, &img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 1);
+    vulkanCopy(.cmd = cmd,
+               .source.data = (void*)pixels,
+               .target.img = &img,
+               .size = static_cast<u32>(static_cast<u64>(width) * height));
+    vulkanTransition(cmd, &img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+    vulkanTransientEnd(cmd, 1);
+
+    clearMaskImage  = img;
+    clearMaskIndex  = static_cast<u32>(img.sampledPoolIndex);
+    clearMaskMinX   = minX;
+    clearMaskMinZ   = minZ;
+    clearMaskSizeX  = maxX - minX;
+    clearMaskSizeZ  = maxZ - minZ;
 }
 
 void vulkanGrassSetFieldCenter(const float* world) {
@@ -728,6 +781,11 @@ static void generate(VulkanCommand* cmd, u32 fi, u32 tileCount) {
     base.clumpColor    = clumpColor;
     base.clumpDensity  = clumpDensity;
     base.nestCell      = nestBaseCell;
+    base.clearMaskIndex = clearMaskIndex;
+    base.clearMaskMinX  = clearMaskMinX;
+    base.clearMaskMinZ  = clearMaskMinZ;
+    base.clearMaskSizeX = clearMaskSizeX;
+    base.clearMaskSizeZ = clearMaskSizeZ;
 
     (void)tileCount;
 

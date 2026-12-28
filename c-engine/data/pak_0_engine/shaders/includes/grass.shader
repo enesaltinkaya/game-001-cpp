@@ -155,6 +155,11 @@ layout(push_constant) uniform PushConstants {
     float prevCenterX;
     float prevCenterZ;
     float flipWatch;
+    uint clearMaskIndex;
+    float clearMaskMinX;
+    float clearMaskMinZ;
+    float clearMaskSizeX;
+    float clearMaskSizeZ;
 };
 
 #else
@@ -290,6 +295,17 @@ float grassHeightTexel(uint idx, ivec2 c) {
     // functions need GL_EXT_samplerless_texture_functions.
     return texelFetch(sampler2D(textures[nonuniformEXT(idx)], samplers[SAMPLER_CLAMP_NEAREST]), c, 0)
         .r;
+}
+
+// Zero inside roads and settlement footprints, one elsewhere. The mask is
+// uploaded by the game with the world and sampled linearly for a soft edge.
+float grassClearMask(vec2 worldXZ) {
+    if (clearMaskIndex == 0xFFFFFFFFu) return 1.0;
+    vec2 uv = (worldXZ - vec2(clearMaskMinX, clearMaskMinZ)) /
+              vec2(clearMaskSizeX, clearMaskSizeZ);
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 1.0;
+    return texture(sampler2D(textures[nonuniformEXT(clearMaskIndex)],
+                             samplers[SAMPLER_CLAMP_LINEAR]), uv).r;
 }
 
 // Bilinear fetch of the raw height grid in TEXEL SPACE (texel centres at

@@ -2068,6 +2068,171 @@ namespace game {
         return false;
     }
 
+    // ── Road + settlement vegetation clear mask ─────────────────────────────
+    // The same R8 mask is uploaded to the procedural grass pass and sampled by
+    // the CPU scatter. Zero marks a road or a settlement footprint; 255 is open
+    // ground. Rasterizing segments (rather than only route points) also covers
+    // the space between widely spaced route controls.
+    static constexpr u32 kVegetationMaskMaxSize = 8192u;
+    static constexpr float kVegetationMaskTargetMeters = 8.0f;
+    static constexpr float kVegetationRoadClearRadius = 20.0f;
+    static constexpr float kVegetationSettlementMargin = 30.0f;
+    static std::vector<u8> g_vegetationClearMask;
+    static u32 g_vegetationMaskW;
+    static u32 g_vegetationMaskH;
+    static float g_vegetationMaskMinX;
+    static float g_vegetationMaskMinZ;
+    static float g_vegetationMaskMaxX;
+    static float g_vegetationMaskMaxZ;
+    static float g_vegetationMaskSizeX;
+    static float g_vegetationMaskSizeZ;
+
+    // Clear a capsule around a route segment. A zero-length segment is a disc,
+    // which also handles isolated route points without a special case.
+    static void vegetationMaskClearSegment(float ax, float az, float bx, float bz, float radius) {
+        if (g_vegetationClearMask.empty() || radius <= 0.0f) return;
+        const float texelX = g_vegetationMaskSizeX / g_vegetationMaskW;
+        const float texelZ = g_vegetationMaskSizeZ / g_vegetationMaskH;
+        const float expandedRadius = radius + 0.5f * sqrtf(texelX * texelX + texelZ * texelZ);
+        const float minWX = fminf(ax, bx) - expandedRadius;
+        const float maxWX = fmaxf(ax, bx) + expandedRadius;
+        const float minWZ = fminf(az, bz) - expandedRadius;
+        const float maxWZ = fmaxf(az, bz) + expandedRadius;
+        i32 x0 = static_cast<i32>(floorf((minWX - g_vegetationMaskMinX) /
+                                        g_vegetationMaskSizeX * g_vegetationMaskW));
+        i32 x1 = static_cast<i32>(ceilf((maxWX - g_vegetationMaskMinX) /
+                                       g_vegetationMaskSizeX * g_vegetationMaskW));
+        i32 z0 = static_cast<i32>(floorf((minWZ - g_vegetationMaskMinZ) /
+                                        g_vegetationMaskSizeZ * g_vegetationMaskH));
+        i32 z1 = static_cast<i32>(ceilf((maxWZ - g_vegetationMaskMinZ) /
+                                       g_vegetationMaskSizeZ * g_vegetationMaskH));
+        if (x1 < 0 || z1 < 0 || x0 >= static_cast<i32>(g_vegetationMaskW) ||
+            z0 >= static_cast<i32>(g_vegetationMaskH)) return;
+        x0 = x0 < 0 ? 0 : x0;
+        z0 = z0 < 0 ? 0 : z0;
+        x1 = x1 >= static_cast<i32>(g_vegetationMaskW) ? static_cast<i32>(g_vegetationMaskW) - 1 : x1;
+        z1 = z1 >= static_cast<i32>(g_vegetationMaskH) ? static_cast<i32>(g_vegetationMaskH) - 1 : z1;
+
+        const float ex = bx - ax;
+        const float ez = bz - az;
+        const float len2 = ex * ex + ez * ez;
+        // Include the farthest of the four texels surrounding any point in
+        // the original shape. Bilinear sampling then returns zero everywhere
+        // on a road or inside a settlement, not just at texel centres.
+        const float radius2 = expandedRadius * expandedRadius;
+        for (i32 z = z0; z <= z1; ++z) {
+            const float wz = g_vegetationMaskMinZ +
+                             (static_cast<float>(z) + 0.5f) * g_vegetationMaskSizeZ / g_vegetationMaskH;
+            for (i32 x = x0; x <= x1; ++x) {
+                const float wx = g_vegetationMaskMinX +
+                                 (static_cast<float>(x) + 0.5f) * g_vegetationMaskSizeX / g_vegetationMaskW;
+                float t = 0.0f;
+                if (len2 > 1e-8f) {
+                    t = ((wx - ax) * ex + (wz - az) * ez) / len2;
+                    t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+                }
+                const float dx = wx - (ax + ex * t);
+                const float dz = wz - (az + ez * t);
+                if (dx * dx + dz * dz <= radius2) {
+                    g_vegetationClearMask[static_cast<size_t>(z) * g_vegetationMaskW + x] = 0u;
+                }
+            }
+        }
+    }
+
+    static void vegetationMaskBuild(const AzgaarWorld* world) {
+        g_vegetationClearMask = {};
+        g_vegetationMaskW = g_vegetationMaskH = 0u;
+        if (!world || (world->settlementCount == 0u && world->routeCount == 0u)) return;
+
+        const float halfW = static_cast<float>(world->widthPx * 0.5) *
+                            static_cast<float>(world->metersPerPixel);
+        const float halfH = static_cast<float>(world->heightPx * 0.5) *
+                            static_cast<float>(world->metersPerPixel);
+        const float worldW = 2.0f * halfW;
+        const float worldH = 2.0f * halfH;
+        g_vegetationMaskW = static_cast<u32>(ceilf(worldW / kVegetationMaskTargetMeters));
+        g_vegetationMaskH = static_cast<u32>(ceilf(worldH / kVegetationMaskTargetMeters));
+        g_vegetationMaskW = g_vegetationMaskW < 256u ? 256u :
+                            (g_vegetationMaskW > kVegetationMaskMaxSize ? kVegetationMaskMaxSize : g_vegetationMaskW);
+        g_vegetationMaskH = g_vegetationMaskH < 256u ? 256u :
+                            (g_vegetationMaskH > kVegetationMaskMaxSize ? kVegetationMaskMaxSize : g_vegetationMaskH);
+        g_vegetationMaskMinX = -halfW;
+        g_vegetationMaskMinZ = -halfH;
+        g_vegetationMaskMaxX = halfW;
+        g_vegetationMaskMaxZ = halfH;
+        g_vegetationMaskSizeX = worldW;
+        g_vegetationMaskSizeZ = worldH;
+        if (g_vegetationMaskSizeX <= 0.0f || g_vegetationMaskSizeZ <= 0.0f) {
+            g_vegetationClearMask = {};
+            g_vegetationMaskW = g_vegetationMaskH = 0u;
+            return;
+        }
+        g_vegetationClearMask.assign(static_cast<size_t>(g_vegetationMaskW) * g_vegetationMaskH, 255u);
+
+        // Clear the complete settlement footprint, including the margin used
+        // by the zone/building layout. Buildings themselves are registered
+        // separately and are not removed by this mask.
+        for (u32 i = 0; i < world->settlementCount; ++i) {
+            const AzgaarSettlement* s = &world->settlements[i];
+            vegetationMaskClearSegment(s->wx, s->wz, s->wx, s->wz,
+                                       s->radiusM + kVegetationSettlementMargin);
+        }
+
+        for (u32 r = 0; r < world->routeCount; ++r) {
+            const AzgaarRoute* route = &world->routes[r];
+            if (route->group == AZGAAR_ROUTE_SEAROUTE || route->pointCount == 0u) continue;
+            if (route->pointCount == 1u) {
+                float wx, wz;
+                azgaarMapToWorld(world, route->points[0].x, route->points[0].y, &wx, &wz);
+                vegetationMaskClearSegment(wx, wz, wx, wz, kVegetationRoadClearRadius);
+                continue;
+            }
+            for (u32 p = 0; p + 1u < route->pointCount; ++p) {
+                float ax, az, bx, bz;
+                azgaarMapToWorld(world, route->points[p].x, route->points[p].y, &ax, &az);
+                azgaarMapToWorld(world, route->points[p + 1u].x, route->points[p + 1u].y, &bx, &bz);
+                const float dx = bx - ax;
+                const float dz = bz - az;
+                const float len = sqrtf(dx * dx + dz * dz);
+                // Keep each rasterization bounding box small even for long SVG
+                // segments; splitting does not change the capsule geometry.
+                const u32 pieces = len > 64.0f ? static_cast<u32>(ceilf(len / 64.0f)) : 1u;
+                for (u32 piece = 0; piece < pieces; ++piece) {
+                    const float t0 = static_cast<float>(piece) / pieces;
+                    const float t1 = static_cast<float>(piece + 1u) / pieces;
+                    vegetationMaskClearSegment(ax + dx * t0, az + dz * t0,
+                                               ax + dx * t1, az + dz * t1,
+                                               kVegetationRoadClearRadius);
+                }
+            }
+        }
+    }
+
+    // Match the GPU's linear mask sampling. Requiring a fully open texel
+    // neighbourhood keeps prop candidates out of the one-texel feathered edge.
+    static bool vegetationMaskAllows(float wx, float wz) {
+        if (g_vegetationClearMask.empty()) return true;
+        if (wx < g_vegetationMaskMinX || wz < g_vegetationMaskMinZ ||
+            wx > g_vegetationMaskMaxX || wz > g_vegetationMaskMaxZ) return true;
+
+        float fx = (wx - g_vegetationMaskMinX) / g_vegetationMaskSizeX * g_vegetationMaskW - 0.5f;
+        float fz = (wz - g_vegetationMaskMinZ) / g_vegetationMaskSizeZ * g_vegetationMaskH - 0.5f;
+        fx = fmaxf(0.0f, fminf(fx, static_cast<float>(g_vegetationMaskW - 1u)));
+        fz = fmaxf(0.0f, fminf(fz, static_cast<float>(g_vegetationMaskH - 1u)));
+        const i32 x0 = static_cast<i32>(fx);
+        const i32 z0 = static_cast<i32>(fz);
+        const i32 x1 = x0 + 1 < static_cast<i32>(g_vegetationMaskW) ? x0 + 1 : x0;
+        const i32 z1 = z0 + 1 < static_cast<i32>(g_vegetationMaskH) ? z0 + 1 : z0;
+        const float tx = fx - x0;
+        const float tz = fz - z0;
+        const u8* row0 = g_vegetationClearMask.data() + static_cast<size_t>(z0) * g_vegetationMaskW;
+        const u8* row1 = g_vegetationClearMask.data() + static_cast<size_t>(z1) * g_vegetationMaskW;
+        const float v0 = row0[x0] + (row0[x1] - row0[x0]) * tx;
+        const float v1 = row1[x0] + (row1[x1] - row1[x0]) * tx;
+        return v0 + (v1 - v0) * tz >= 254.99f;
+    }
+
     // ── Per-biome species mix (from the biome table's icons / iconsDensity) ──
 
     struct BiomeSpecies {
@@ -3628,7 +3793,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                     g_biomeSpecies[biome].count > 0 && g_variantCount[AZGAAR_PROP_GRASS_TUFT] > 0 &&
                     grassCardsActive() &&
                     slope <= kSpecies[AZGAAR_PROP_GRASS_TUFT].slopeMax &&
-                    !roadNear(&g_roadHash, wx, wz, 20.0f)) {
+                    !roadNear(&g_roadHash, wx, wz, 20.0f) &&
+                    vegetationMaskAllows(wx, wz)) {
                     // Lush undergrowth: every eligible texel spawns a 4-card
                     // cluster (0.25/m² uniform, no clump gate) so grassland reads
                     // as a meadow rather than scattered tufts.
@@ -3642,6 +3808,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                                                              static_cast<float>(M_PI);
                             float gwx = wx + cosf(ang) * 2.0f;
                             float gwz = wz + sinf(ang) * 2.0f;
+                            if (!vegetationMaskAllows(gwx, gwz) ||
+                                roadNear(&g_roadHash, gwx, gwz, 20.0f)) continue;
                             // Ground under THIS card (its own xz, not the
                             // cluster centre): a 2 m arm on any slope changes
                             // the ground height by up to slope * 2 m, so
@@ -3723,7 +3891,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                         return;  // species has no mesh (e.g. its textures failed to load)
                     const PropSpeciesDef* def = &kSpecies[sp];
                     if (slope > def->slopeMax) return;  // too steep for this species
-                    if (roadNear(&g_roadHash, wx, wz, 20.0f)) return;  // road clearing
+                    if (roadNear(&g_roadHash, wx, wz, 20.0f) || !vegetationMaskAllows(wx, wz)) return;
                     float density =
                         kSpeciesDensity[sp] *
                         (static_cast<float>(g_world->biomes[biome].iconsDensity) / 120.0f);
@@ -3842,7 +4010,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                     g_biomeSpecies[biome].understory > 0.0f &&
                     g_variantCount[AZGAAR_PROP_SHRUB] > 0 &&
                     slope <= kSpecies[AZGAAR_PROP_SHRUB].slopeMax &&
-                    !roadNear(&g_roadHash, wx, wz, 20.0f)) {
+                    !roadNear(&g_roadHash, wx, wz, 20.0f) &&
+                    vegetationMaskAllows(wx, wz)) {
                     float usD = propsUnderstoryDensity() * g_biomeSpecies[biome].understory *
                                 (static_cast<float>(g_world->biomes[biome].iconsDensity) / 120.0f);
                     if (propsRand(tileSeed, tx, tz, 0x1B) < usD * keep * forestBoost * (tsz * tsz)) {
@@ -4605,6 +4774,11 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
 
         precomputeBiomeSpecies(world, g_biomeSpecies, AZGAAR_PROPS_MAX_BIOMES);
         roadHashBuild(&g_roadHash, world, 20.0f);
+        vegetationMaskBuild(world);
+        engine::vulkanGrassSetClearMask(g_vegetationClearMask.data(),
+                                        g_vegetationMaskW, g_vegetationMaskH,
+                                        g_vegetationMaskMinX, g_vegetationMaskMinZ,
+                                        g_vegetationMaskMaxX, g_vegetationMaskMaxZ);
 
         // Build the merged species-mesh buffer + variant table, push to the engine pass.
         std::vector<engine::PropsVertex> verts;
@@ -4883,6 +5057,9 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         // (Clearing them here wiped the load-time uploads right after gameplay
         // started, so no houses or landmarks ever rendered.)
         g_roadHash = RoadHash{};
+        g_vegetationClearMask = {};
+        g_vegetationMaskW = g_vegetationMaskH = 0u;
+        engine::vulkanGrassSetClearMask(nullptr, 0u, 0u, 0.0f, 0.0f, 1.0f, 1.0f);
 
         engine::vulkanAzgaarPropsClearAll();
         engine::vulkanAzgaarPropsSetMeshes(nullptr, 0, 0, nullptr, 0, 0);

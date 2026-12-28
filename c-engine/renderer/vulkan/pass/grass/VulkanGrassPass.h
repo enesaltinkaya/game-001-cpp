@@ -56,6 +56,12 @@ bool vulkanGrassIsEnabled(void);
 // Current ENGINE_GRASS_DEBUG render mode (0 = shaded, see grass.frag).
 int vulkanGrassDebugMode(void);
 
+// World-space R8 vegetation clear mask. Zero suppresses grass and 255 allows
+// it; sampling is linear so mask edges feather over one texel. The game uploads
+// road and settlement footprints whenever the Azgaar world changes.
+void vulkanGrassSetClearMask(const u8* pixels, u32 width, u32 height,
+                             float minX, float minZ, float maxX, float maxZ);
+
 // Keep the field centred on a world position instead of on the camera (the game
 // points this at the player, so grass follows the character while a debug camera
 // flies away).  NULL restores camera-centred.

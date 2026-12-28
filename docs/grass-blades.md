@@ -57,6 +57,9 @@ tuft record and replayed through a shared unit index buffer.
 `heightmap_terrain.frag` used to own. The generator includes the same file, so a
 tuft sees exactly the ground under it:
 
+- `grassClearMask` — world-space road/settlement clear mask uploaded by the
+  game. Zero suppresses blades on roads and village footprints; linear sampling
+  feathers the boundary by one mask texel.
 - `TerrainSurface.grassMask` — turf density. 1.0 on soil, `0.22` on parched
   straw, `0.35` on sand, `0` on rock, snow and under water
   (`TERRAIN_GRASS_*_FLOOR` in the include). It drives both whether a cell grows

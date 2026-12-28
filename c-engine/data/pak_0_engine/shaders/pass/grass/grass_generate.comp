@@ -121,6 +121,9 @@ void main() {
     if (dist > outer + bw.outerFade || dist < inner - bw.innerFade) return;
     atomicAdd(indirect.stats[statBase + 1u], 1u);
 
+    float clearMask = grassClearMask(worldXZ);
+    if (clearMask <= 0.0) return;
+
     float fadeOuter = (fieldOuter > 0.0) ? fieldOuter : outer;
     float rangeFade = 1.0 - smoothstep(fadeOuter * GRASS_RANGE_FADE, fadeOuter, dist);
 
@@ -136,7 +139,7 @@ void main() {
         terrainSurface(vec3(worldXZ.x, groundY, worldXZ.y), groundNormal, true);
 
     float coverage = clamp((surface.grassMask - coverageOffset) * coverageGain, 0.0, 1.0);
-    coverage       = min(coverage + coverageBias, 1.0) * rangeFade;
+    coverage       = min(coverage + coverageBias, 1.0) * rangeFade * clearMask;
     if (coverage <= 0.0) return;
     atomicAdd(indirect.stats[statBase + 3u], 1u);
 
