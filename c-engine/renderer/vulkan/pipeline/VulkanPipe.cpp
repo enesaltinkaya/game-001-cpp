@@ -292,16 +292,19 @@ if (info.clearColor1Enabled) {
             attachementStates[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             attachementStates[i].alphaBlendOp        = VK_BLEND_OP_ADD;
         } else if (info.blendRoad && i == 0) {
-            // Road "union" accumulation. RGB REPLACE keeps overlapping road
-            // fragments from accumulating color; alpha takes the MAX so
-            // overlapping junction rectangles don't add up (no darkening).
+            // Road layer accumulation. Source-over into a cleared premultiplied
+            // RGBA layer: RGB accumulates srcRGB*srcA + dstRGB*(1-srcA), and
+            // alpha accumulates coverage srcA + dstA*(1-srcA). The composite
+            // pass then adds the premultiplied road over the scene. This
+            // avoids additive/max-alpha junction artifacts while keeping
+            // overlapping opaque road interiors idempotent.
             attachementStates[i].blendEnable         = VK_TRUE;
-            attachementStates[i].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-            attachementStates[i].dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+            attachementStates[i].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            attachementStates[i].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             attachementStates[i].colorBlendOp        = VK_BLEND_OP_ADD;
             attachementStates[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-            attachementStates[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-            attachementStates[i].alphaBlendOp        = VK_BLEND_OP_MAX;
+            attachementStates[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            attachementStates[i].alphaBlendOp        = VK_BLEND_OP_ADD;
         } else if (info.blend && i == 0) {
             attachementStates[i].blendEnable         = VK_TRUE;
             attachementStates[i].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;

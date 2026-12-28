@@ -27,6 +27,7 @@ struct DecalGpu {
     vec4 params0;
     vec4 params1;
     uvec4 params2;
+    vec4 params3;
 };
 
 layout(buffer_reference, std430) buffer DecalBufferRef {
@@ -178,6 +179,14 @@ void main() {
     vec3 a = abs(local);
     if (any(greaterThan(a, vec3(1.0)))) discard;
 
+    // Road segments are miter-clipped in their local XZ frame so consecutive
+    // segments meet on the shared bisector plane (no wedge gap, no overlap).
+    if (roadDecal) {
+        const float eps = 1e-5;
+        if (local.z + eps < d.params3.x * local.x + d.params3.y) discard;
+        if (local.z - eps > d.params3.z * local.x + d.params3.w) discard;
+    }
+
     vec3 worldN = vec3(0.0, 1.0, 0.0);
     if (pc.normalsIndex != 0xffffffffu) {
         vec2 enc = texelFetch(sampler2D(textures[nonuniformEXT(pc.normalsIndex)], samplers[SAMPLER_NEAREST]), coord, 0).rg;
@@ -216,7 +225,7 @@ void main() {
     if (texturedRoad) {
         mat3 TBN = roadTangentFrame(worldN, d.model);
         vec3 viewTS = normalize(transpose(TBN) * V);
-        vec2 roadUV = duv * d.params1.xy;
+        vec2 roadUV = duv * d.params1.xy + d.params1.zw;
         vec2 ddx = dFdx(roadUV);
         vec2 ddy = dFdy(roadUV);
         float distanceToCamera = length(sceneBuffer.cameras[0].position.xyz - worldPos);

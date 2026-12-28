@@ -67,7 +67,7 @@ struct VulkanPipeInfo {
     bool blend = false;
     bool blendPreserveAlpha = false;
     bool blendOit = false;  // OIT accumulation: attachment0=additive, attachment1=multiplicative
-    bool blendRoad = false; // road "union": replace RGB, MAX alpha (overlapping rects stay idempotent)
+    bool blendRoad = false; // road layer: premultiplied alpha-over accumulation
     bool lineList = false;
     bool depthTestOnly = false;
     bool noCull = false;

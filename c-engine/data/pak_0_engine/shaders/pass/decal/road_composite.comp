@@ -7,8 +7,8 @@
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
 
-// Composites the road "union" layer (RGB = lit road color, A = coverage,
-// already deduped so overlaps don't accumulate) onto the scene color buffer.
+// Composites the premultiplied road layer (RGB = lit color * coverage,
+// A = coverage) onto the scene color buffer.
 // Runs as a compute pass so it can read+write sceneColor via a storage image
 // (sampling the live render target inside the same raster pass is a feedback
 // loop and not allowed).
@@ -32,6 +32,7 @@ void main() {
     if (road.a <= 0.0001) return;
 
     vec4 scene = imageLoad(storageImages[nonuniformEXT(pc.sceneColorIndex)], coord);
-    vec3 result = mix(scene.rgb, road.rgb, road.a);
+    // The road layer is premultiplied: RGB already carries coverage.
+    vec3 result = road.rgb + scene.rgb * (1.0 - road.a);
     imageStore(storageImages[nonuniformEXT(pc.sceneColorIndex)], coord, vec4(result, scene.a));
 }

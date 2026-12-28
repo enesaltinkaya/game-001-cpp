@@ -17,8 +17,9 @@ typedef struct DecalGpu {
     mat4 invModel;
     vec4 color;
     vec4 params0; // opacity, normalThreshold, edgeFeather, time
-    vec4 params1; // uvScale.xy, unused, unused
+    vec4 params1; // uvScale.xy, uvOffset.xy
     u32  params2[4]; // flags, textureId, normalTextureId, unused
+    vec4 params3; // road miter clip planes (slope/intercept x2)
 } DecalGpu;
 
 typedef struct DecalPushConstants {
@@ -61,10 +62,10 @@ void VulkanDecalPass::added() {
                                 .blend = 1,
                                 .blendPreserveAlpha = 1,
                                 .noCull = 1);
-    // Road decals render into a dedicated RGBA16F layer with a "union" blend
-    // (replace RGB / MAX alpha) so overlapping junction rectangles don't
-    // accumulate opacity. Reuses the same decal shaders; only the blend and
-    // the (cleared) color attachment differ.
+    // Road decals render into a dedicated RGBA16F premultiplied layer with
+    // alpha-over accumulation, avoiding double-blended / darkened overlaps.
+    // Reuses the same decal shaders; only the blend and the (cleared) color
+    // attachment differ. Road instances carry miter clip planes in params3.
     roadPipeline = vulkanCreatePipe(.name = "decal_road",
                                     .vs = "shaders/pass/decal/spv/decal.vert.spv",
                                     .fs = "shaders/pass/decal/spv/decal.frag.spv",
@@ -138,12 +139,16 @@ static void appendDecals(DecalGpu* dst, u32* count, const DecalInstance* src, si
         dst[*count].params0[3] = d->time;
         dst[*count].params1[0] = d->uvScale[0] == 0.0f ? 1.0f : d->uvScale[0];
         dst[*count].params1[1] = d->uvScale[1] == 0.0f ? 1.0f : d->uvScale[1];
-        dst[*count].params1[2] = 0.0f;
-        dst[*count].params1[3] = 0.0f;
+        dst[*count].params1[2] = d->uvOffset[0];
+        dst[*count].params1[3] = d->uvOffset[1];
         dst[*count].params2[0] = d->flags;
         dst[*count].params2[1] = d->textureId;
         dst[*count].params2[2] = d->normalTextureId;
         dst[*count].params2[3] = 0u;
+        dst[*count].params3[0] = d->clip[0];
+        dst[*count].params3[1] = d->clip[1];
+        dst[*count].params3[2] = d->clip[2];
+        dst[*count].params3[3] = d->clip[3];
         ++*count;
     }
 }
@@ -167,9 +172,9 @@ void VulkanDecalPass::update() {
     DecalGpu* gpu  = static_cast<DecalGpu*>(decalBuffer[fi].vmaInfo.pMappedData);
 
     // Road decals are packed at the front of the instance buffer so they can be
-    // drawn separately into a "union" layer, where overlapping junction
-    // rectangles take MAX coverage instead of accumulating alpha (which would
-    // darken forks/junctions). Non-road decals follow and are blended normally.
+    // drawn separately into a premultiplied road layer, where overlapping
+    // junction rectangles compose smoothly instead of darkening. Non-road
+    // decals follow and are blended normally.
     size_t np = 0, nt = 0;
     const DecalInstance* persistent = decalGetPersistent(&np);
     const DecalInstance* transient = decalGetTransient(&nt);
@@ -197,7 +202,7 @@ void VulkanDecalPass::update() {
         .materialIndex = material ? (u32)material->sampledPoolIndex : 0xffffffffu,
     };
 
-    // --- Roads: render into the union layer, then composite onto sceneColor ---
+    // --- Roads: render into the premultiplied layer, then composite onto sceneColor ---
     if (roadCount > 0) {
         VulkanImage* roadLayer = vulkanFrameResourcesGetRoadLayer();
         if (roadLayer) {

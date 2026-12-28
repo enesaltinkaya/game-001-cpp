@@ -57,44 +57,102 @@ void azgaarRoadDecalsSetVisible(bool isVisible) {
     if (!visible) azgaarRoadDecalsClear();
 }
 
-static void addSegment(const AzgaarWorld* world,
-                       AzgaarRouteGroup group,
-                       float ax,
-                       float ay,
-                       float bx,
-                       float by) {
-    if (handleCount >= AZGAAR_ROAD_DECAL_MAX_HANDLES) return;
+static constexpr float kRoadDetailTile = 2048.0f / 7000.0f;
+// Miter joins extend the corner slightly past the vertex. Cap the extension
+// (six road half-widths) so a hairpin never paints a long spike; the miter
+// plane is still the exact bisector for every bend below this limit.
+static constexpr float kRoadMiterLimit = 6.0f;
 
+static void worldXZ(const AzgaarWorld* world, const AzgaarRoutePoint* pt, float* wx, float* wz) {
+    azgaarMapToWorld(world, pt->x, pt->y, wx, wz);
+}
+
+// Miter plane normal is the bisector (u + neighbor). In the current segment's
+// local frame the boundary is z = -x * ratio + const, where
+// ratio = dot(b, right) / dot(b, forward). `u` and `neighbor` are normalized
+// world XZ travel directions.
+static float miterRatio(float ux, float uz, float nx, float nz) {
+    float bx = ux + nx;
+    float bz = uz + nz;
+    float bu = bx * ux + bz * uz;
+    if (bu <= 1e-4f) return 0.0f;
+    float ratio = (bx * uz - bz * ux) / bu;
+    if (fabsf(ratio) > kRoadMiterLimit) return 0.0f;
+    return ratio;
+}
+
+static float addRouteSegment(const AzgaarWorld* world,
+                             const AzgaarRoute* route,
+                             u32 segIndex,
+                             float cumulativeStart) {
+    const AzgaarRoutePoint* pa = &route->points[segIndex];
+    const AzgaarRoutePoint* pb = &route->points[segIndex + 1u];
     float awx, awz, bwx, bwz;
-    azgaarMapToWorld(world, ax, ay, &awx, &awz);
-    azgaarMapToWorld(world, bx, by, &bwx, &bwz);
+    worldXZ(world, pa, &awx, &awz);
+    worldXZ(world, pb, &bwx, &bwz);
 
     float dx = bwx - awx;
     float dz = bwz - awz;
     float len = sqrtf(dx * dx + dz * dz);
-    if (len < 1.0f) return;
+    if (len < 1.0f || handleCount >= AZGAAR_ROAD_DECAL_MAX_HANDLES) return len;
 
-    float width = routeWidth(group);
-    float maxLen = routeMaxLen(group);
+    float ux = dx / len;
+    float uz = dz / len;
+    float width = routeWidth(route->group);
+    float halfW = width * 0.5f;
+    float maxLen = routeMaxLen(route->group);
+
+    // Miter planes at the route bends. Interior piece boundaries stay
+    // perpendicular to the segment so the split pieces share an exact plane.
+    float startRatio = 0.0f;
+    if (segIndex > 0u) {
+        float px, pz;
+        worldXZ(world, &route->points[segIndex - 1u], &px, &pz);
+        float pdx = awx - px;
+        float pdz = awz - pz;
+        float plen = sqrtf(pdx * pdx + pdz * pdz);
+        if (plen >= 1.0f) startRatio = miterRatio(ux, uz, pdx / plen, pdz / plen);
+    }
+    float endRatio = 0.0f;
+    if (segIndex + 2u < route->pointCount) {
+        float nx, nz;
+        worldXZ(world, &route->points[segIndex + 2u], &nx, &nz);
+        float ndx = nx - bwx;
+        float ndz = nz - bwz;
+        float nlen = sqrtf(ndx * ndx + ndz * ndz);
+        if (nlen >= 1.0f) endRatio = miterRatio(ux, uz, ndx / nlen, ndz / nlen);
+    }
+
     u32 pieces = static_cast<u32>(ceilf(len / maxLen));
     if (pieces < 1u) pieces = 1u;
 
     for (u32 p = 0; p < pieces && handleCount < AZGAAR_ROAD_DECAL_MAX_HANDLES; ++p) {
         float t0 = static_cast<float>(p) / static_cast<float>(pieces);
         float t1 = static_cast<float>(p + 1u) / static_cast<float>(pieces);
-        float sx = awx + dx * t0;
-        float sz = awz + dz * t0;
-        float ex = awx + dx * t1;
-        float ez = awz + dz * t1;
-        float sdx = ex - sx;
-        float sdz = ez - sz;
-        float slen = sqrtf(sdx * sdx + sdz * sdz);
-        if (slen < 1.0f) continue;
+        float lp = len * (t1 - t0);
+        if (lp < 1e-4f) continue;
 
-        float mxPx = ax + (bx - ax) * ((t0 + t1) * 0.5f);
-        float myPx = ay + (by - ay) * ((t0 + t1) * 0.5f);
-        float midWx    = (sx + ex) * 0.5f;
-        float midWz    = (sz + ez) * 0.5f;
+        float ratioStart = p == 0u ? startRatio : 0.0f;
+        float ratioEnd = p + 1u == pieces ? endRatio : 0.0f;
+        float extStart = halfW * fabsf(ratioStart);
+        float extEnd = halfW * fabsf(ratioEnd);
+        float centerOffset = (extEnd - extStart) * 0.5f;
+        float boxLen = lp + extStart + extEnd;
+        float halfLen = boxLen * 0.5f;
+        float invHalfLen = halfLen > 1e-6f ? 1.0f / halfLen : 0.0f;
+
+        float pieceMidT = (t0 + t1) * 0.5f;
+        float midWx = awx + dx * pieceMidT;
+        float midWz = awz + dz * pieceMidT;
+        // Shift the projector box along the segment so it covers the whole
+        // mitered trapezoid (including the slanted corner extension).
+        float boxWx = midWx + ux * centerOffset;
+        float boxWz = midWz + uz * centerOffset;
+
+        float mapX = static_cast<float>(world->widthPx) * 0.5f -
+                     boxWx / static_cast<float>(world->metersPerPixel);
+        float mapY = static_cast<float>(world->heightPx) * 0.5f -
+                     boxWz / static_cast<float>(world->metersPerPixel);
         // The decal's natural height follows the heightmap surface (the same
         // source the terrain tiles bake, so decals stay glued through
         // streaming). While tiles are still generating the sample falls back
@@ -102,35 +160,40 @@ static void addSegment(const AzgaarWorld* world,
         // applies the settlement plateau (workstream D) so road decals that
         // run through a town stay glued to the flattened ground.
         engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
-        float naturalH = ht ? engine::heightmapTerrainSample(ht, midWx, midWz)
-                            : azgaarSettlementsPlateauY(world, midWx, midWz,
-                                                         azgaarHeightToMeters(world, azgaarWorldSampleHeightSmooth(world, mxPx, myPx)));
+        float naturalH = ht ? engine::heightmapTerrainSample(ht, boxWx, boxWz)
+                            : azgaarSettlementsPlateauY(world, boxWx, boxWz,
+                                                         azgaarHeightToMeters(world, azgaarWorldSampleHeightSmooth(world, mapX, mapY)));
         // The decal sits on the road centerline, so sample the corridor
         // (grade-limited) surface height when available; otherwise fall back
         // to the natural terrain height above.
         float h;
-        if (!azgaarRoadCorridorSample(midWx, midWz, naturalH, &h)) h = naturalH;
-        float yaw = atan2f(sdx, sdz);
+        if (!azgaarRoadCorridorSample(boxWx, boxWz, naturalH, &h)) h = naturalH;
+        float yaw = atan2f(ux, uz);
 
         engine::DecalInstance d = {};
-        d.position[0] = (sx + ex) * 0.5f;
+        d.position[0] = boxWx;
         // Tall projector so the box always covers the rendered terrain even
         // when the sampled height h is slightly off. The shader keeps only
         // back faces (one fragment per pixel per decal), so a tall volume no
         // longer causes double-blend bands when the camera is near.
         d.position[1] = h + 40.0f;
-        d.position[2] = (sz + ez) * 0.5f;
-        d.halfExtents[0] = width * 0.5f;
+        d.position[2] = boxWz;
+        d.halfExtents[0] = halfW;
         d.halfExtents[1] = 140.0f;
-        // Road segments share exact endpoints by construction (segment i's end
-        // == segment i+1's start), so adjacent projector boxes meet exactly
-        // along the shared segment boundary with no overlap. Any overlap would
-        // double alpha-blend and show up as a brighter cross-band at joints.
-        d.halfExtents[2] = slen * 0.5f;
+        d.halfExtents[2] = halfLen;
         glm_quatv(d.rotation, yaw, Y_UP);
-        routeColor(group, d.color);
-        u32 albedoId = group == AZGAAR_ROUTE_ROAD ? roadAlbedoTextureId : trailAlbedoTextureId;
-        u32 normalId = group == AZGAAR_ROUTE_ROAD ? roadNormalTextureId : trailNormalTextureId;
+        routeColor(route->group, d.color);
+
+        // Local normalized XZ clip planes. Adjacent road pieces meet exactly
+        // on these planes, so bends get a miter corner with no wedge gap and
+        // no double-painted overlap through the junction.
+        d.clip[0] = -(halfW * ratioStart) * invHalfLen;
+        d.clip[1] = (-lp * 0.5f - centerOffset) * invHalfLen;
+        d.clip[2] = -(halfW * ratioEnd) * invHalfLen;
+        d.clip[3] = (lp * 0.5f - centerOffset) * invHalfLen;
+
+        u32 albedoId = route->group == AZGAAR_ROUTE_ROAD ? roadAlbedoTextureId : trailAlbedoTextureId;
+        u32 normalId = route->group == AZGAAR_ROUTE_ROAD ? roadNormalTextureId : trailNormalTextureId;
         bool textured = albedoId != 0u && normalId != 0u;
         if (textured) {
             d.textureId = albedoId;
@@ -139,22 +202,29 @@ static void addSegment(const AzgaarWorld* world,
             d.color[1] = 1.0f;
             d.color[2] = 1.0f;
             d.color[3] = 1.0f;
+            // Keep texel density continuous along the route even though the
+            // projector box is extended to cover its mitered corner.
+            float pieceStartDist = cumulativeStart + len * t0;
+            float uvOffset = (pieceStartDist - extStart) * kRoadDetailTile;
+            uvOffset -= floorf(uvOffset);  // keep the offset small for texel precision
+            d.uvScale[0] = width * kRoadDetailTile;
+            d.uvScale[1] = boxLen * kRoadDetailTile;
+            d.uvOffset[0] = 0.0f;
+            d.uvOffset[1] = uvOffset;
         } else {
             d.textureId = DECAL_PROCEDURAL_CIRCLE_TEXTURE;
+            d.uvScale[0] = 1.0f;
+            d.uvScale[1] = fmaxf(1.0f, lp / width);
         }
-        // Road rectangles overlap at junctions; the union-blend road layer
-        // keeps coverage idempotent there so overlaps don't darken.
         d.flags = engine::DECAL_FLAG_GROUND_ONLY | engine::DECAL_FLAG_ROAD;
         d.opacity = 1.0f;
         d.normalThreshold = 0.28f;
-        d.edgeFeather = group == AZGAAR_ROUTE_ROAD ? 0.30f : 0.38f;
-        const float detailTile = 2048.0f / 7000.0f;
-        d.uvScale[0] = textured ? width * detailTile : 1.0f;
-        d.uvScale[1] = textured ? slen * detailTile : fmaxf(1.0f, slen / width);
+        d.edgeFeather = route->group == AZGAAR_ROUTE_ROAD ? 0.30f : 0.38f;
 
         u32 handle = engine::decalAdd(&d);
         if (handle != DECAL_INVALID_HANDLE) handles[handleCount++] = handle;
     }
+    return len;
 }
 
 void azgaarRoadDecalsBuild(const AzgaarWorld* world) {
@@ -172,13 +242,9 @@ void azgaarRoadDecalsBuild(const AzgaarWorld* world) {
         if (route->pointCount < 2u) continue;
         if (route->group == AZGAAR_ROUTE_SEAROUTE) { skipped++; continue; }
         if (route->group == AZGAAR_ROUTE_ROAD) roads++; else trails++;
+        float cumulative = 0.0f;
         for (u32 i = 0; i + 1u < route->pointCount; ++i) {
-            addSegment(world,
-                       route->group,
-                       route->points[i].x,
-                       route->points[i].y,
-                       route->points[i + 1u].x,
-                       route->points[i + 1u].y);
+            cumulative += addRouteSegment(world, route, i, cumulative);
         }
     }
 

@@ -15,9 +15,10 @@ enum DecalFlags {
     DECAL_FLAG_EMISSIVE    = 1u << 1,
     DECAL_FLAG_DEPTH_FADE  = 1u << 2,
     DECAL_FLAG_WORLD_UV    = 1u << 3,
-    // Route decals whose rectangles overlap at junctions (e.g. Azgaar
-    // roads/trails). Routed to a dedicated "union" layer so overlapping rects
-    // take the max coverage instead of accumulating alpha (which would darken).
+    // Route decals (e.g. Azgaar roads/trails). Routed to a dedicated
+    // premultiplied road layer and composited once over the scene. Road
+    // instances use clip[4] to cut their ends along the road-network miter
+    // planes instead of leaving gaps or overlaps at bends/junctions.
     DECAL_FLAG_ROAD        = 1u << 4,
 };
 
@@ -34,6 +35,13 @@ struct DecalInstance {
     float edgeFeather;
     float uvScale[2];
     float time;
+    // Road miter clip in the normalized decal-local XZ frame:
+    //   z >= clip[0] * x + clip[1]   (start boundary)
+    //   z <= clip[2] * x + clip[3]   (end boundary)
+    // Unused by non-road decals.
+    float clip[4];
+    // Road texture UV offset added after duv * uvScale.
+    float uvOffset[2];
 };
 
 #define DECAL_INVALID_HANDLE UINT32_MAX
