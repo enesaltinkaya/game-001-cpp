@@ -106,8 +106,8 @@ struct VulkanScene {
     VulkanBuffer prevJointMatrixBuffer[FRAMES_IN_FLIGHT];
     VulkanBuffer entitySkinMapBuffer[FRAMES_IN_FLIGHT];
 
-    std::vector<JointWorldAbs> jointWorldAbs[FRAMES_IN_FLIGHT];
-    u64 jointWorldFrame[FRAMES_IN_FLIGHT];
+    std::vector<JointWorldAbs> jointWorldAbs[2];
+    u64 jointWorldTick[2];
 
     u32 totalSkinJointCount;
     u32 totalSkinnedEntityCount;

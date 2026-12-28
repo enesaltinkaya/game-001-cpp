@@ -33,10 +33,10 @@ static float sanitizeRenderScale(float scale);
 
 Renderer renderer;
 static AAMode aaMode                     = AA_OFF;
-static RendererUpscalerMode upscalerMode = RENDERER_UPSCALER_OFF;
-static RendererUpscalerProvider upscalerProvider = RENDERER_UPSCALER_PROVIDER_FSR;
+static RendererUpscalerMode upscalerMode = RENDERER_UPSCALER_NATIVE_AA;
+static RendererUpscalerProvider upscalerProvider = RENDERER_UPSCALER_PROVIDER_DITTO;
 static RendererAASettings aaSettings     = {
-    .casStrength = 1.0f,
+    .casStrength = 1.2f,
     .taaWeight   = 0.9f,
     .taaGhost    = 1.0f,
     .taaDepth    = 0.06f,

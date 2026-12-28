@@ -17,66 +17,13 @@
         <div class="middle">
             <div class="buttonContainer" data-model="graphics">
 
-                <button id="first" class="option" autofocus>
-                    <div class="label">Upscaler</div>
+                <button id="antiAliasing" class="option" autofocus>
+                    <div class="label">Anti Aliasing</div>
                     <div class="widget">
                         <div class="slider">
-                            <p class="leftarrow" style="pointer-events:auto;" onclick="upscalerProviderPrev()">&#xe806;</p>
-                            <p onclick="upscalerProviderNext()">{{upscalerProviderLabel}}</p>
-                            <p class="rightarrow" style="pointer-events:auto;" onclick="upscalerProviderNext()">&#xe808;</p>
-                        </div>
-                    </div>
-                </button>
-
-                <button class="option" id="upscalerMode">
-                    <div class="label">Upscale Mode</div>
-                    <div class="widget">
-                        <div class="slider">
-                            <p class="leftarrow" style="pointer-events:auto;" onclick="upscalerPrev()">&#xe806;</p>
-                            <p onclick="upscalerNext()">{{upscalerLabel}}</p>
-                            <p class="rightarrow" style="pointer-events:auto;" onclick="upscalerNext()">&#xe808;</p>
-                        </div>
-                    </div>
-                </button>
-
-                <!-- <div style="padding:4dp 0 8dp 0; color:#bbb; font-size:12dp; line-height:16dp;">
-                    {{upscalePolicyLabel}}
-                </div> -->
-
-
-                <button class="option" id="toggleTaa" onclick="toggleTaa()">
-                    <div class="label">TAA</div>
-                    <div class="widget">
-                        <div class="slider">
-                            <p class="leftarrow">&#xe806;</p>
-                            <p>{{taaLabel}}</p>
-                            <p class="rightarrow">&#xe808;</p>
-                        </div>
-                    </div>
-                </button>
-
-                <!-- <div style="padding:4dp 0 8dp 0; color:#bbb; font-size:12dp; line-height:16dp;">
-                    {{aaPolicyLabel}}
-                </div> -->
-
-                <button class="option">
-                    <div class="label">Sharpening — {{sharpeningKernelLabel}} ({{format(casStrengthPercent,0)}}%)</div>
-                    <div class="widget">
-                        <div class="slider">
-                            <p class="leftarrow">&#xe806;</p>
-                            <p class="rightarrow">&#xe808;</p>
-                            <input type="range" min="0" max="150" step="1" data-value="casStrengthPercent" style="tab-index:none;" onchange="aaCasStrengthChange()" />
-                        </div>
-                    </div>
-                </button>
-
-                <button class="option" data-class-disabled="renderScaleDisabled">
-                    <div class="label">Resolution Scale ({{format(renderScalePercent,0)}}%)</div>
-                    <div class="widget">
-                        <div class="slider">
-                            <p class="leftarrow">&#xe806;</p>
-                            <p class="rightarrow">&#xe808;</p>
-                            <input type="range" min="50" max="200" step="10" data-value="renderScalePercent" data-class-disabled="renderScaleDisabled" style="tab-index:none;" onchange="renderScaleChange()" />
+                            <p class="leftarrow" style="pointer-events:auto;" onclick="antiAliasingPrev()">&#xe806;</p>
+                            <p onclick="antiAliasingNext()">{{antiAliasingLabel}}</p>
+                            <p class="rightarrow" style="pointer-events:auto;" onclick="antiAliasingNext()">&#xe808;</p>
                         </div>
                     </div>
                 </button>

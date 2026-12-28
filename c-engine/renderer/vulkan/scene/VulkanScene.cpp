@@ -593,6 +593,11 @@ void vulkanSceneInitSkinning(Scene* scene) {
 
     if (totalJointCount == 0) return;
 
+    for (int slot = 0; slot < 2; slot++) {
+        vs->jointWorldAbs[slot].resize(totalJointCount);
+        vs->jointWorldTick[slot] = 0;
+    }
+
     for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
         vs->jointMatrixBuffer[i] =
             vulkanCreateCpuBuffer(utils::strtmp("JointMatrices %i %s", i, scene->name.data),
@@ -615,9 +620,6 @@ void vulkanSceneInitSkinning(Scene* scene) {
         memset(vs->prevJointMatrixBuffer[i].vmaInfo.pMappedData,
                0,
                (u64)totalJointCount * sizeof(mat4));
-
-        vs->jointWorldAbs[i].resize(totalJointCount);
-        vs->jointWorldFrame[i] = 0;
 
         u32* skinMap  = static_cast<u32*>(vs->entitySkinMapBuffer[i].vmaInfo.pMappedData);
         for (u32 j = 0; j < MAX_ENTITIES; j++) {
@@ -643,7 +645,7 @@ void vulkanSceneFlushJoints(Scene* scene) {
 
     double anchor[3] = {0.0, 0.0, 0.0};
     cameraGetWorldAnchor(anchor);
-    u64 tick = utils::timer.frameCounter;
+    u64 tick = utils::timer.tickCounter;
 
     mat4* jointMatrices = static_cast<mat4*>(vs->jointMatrixBuffer[fi].vmaInfo.pMappedData);
     mat4* prevJointMatrices =
@@ -657,10 +659,12 @@ void vulkanSceneFlushJoints(Scene* scene) {
            previousFrameJointMatrices,
            (u64)vs->totalSkinJointCount * sizeof(mat4));
 
-    const std::vector<JointWorldAbs>& previousAbs = vs->jointWorldAbs[previousFi];
-    bool historyValid = tick > 0 && vs->jointWorldFrame[previousFi] == tick - 1 &&
+    const int slot = static_cast<int>(tick & 1u);
+    const int historySlot = static_cast<int>((tick + 1) & 1u);
+    const std::vector<JointWorldAbs>& previousAbs = vs->jointWorldAbs[historySlot];
+    bool historyValid = tick > 0 && vs->jointWorldTick[historySlot] == tick - 1 &&
                         previousAbs.size() == vs->totalSkinJointCount;
-    std::vector<JointWorldAbs>& currentAbs = vs->jointWorldAbs[fi];
+    std::vector<JointWorldAbs>& currentAbs = vs->jointWorldAbs[slot];
 
     for (u32 i = 0; i < MAX_ENTITIES; i++) skinMap[i] = ENTITY_SKIN_NOT_SKINNED;
 
@@ -735,7 +739,7 @@ void vulkanSceneFlushJoints(Scene* scene) {
         jointCursor += jointCount;
     }
 
-    vs->jointWorldFrame[fi] = tick;
+    vs->jointWorldTick[slot] = tick;
 }
 
 void vulkanSceneFlushTransforms(VulkanScene* vulkanScene) {

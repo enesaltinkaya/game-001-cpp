@@ -1,13 +1,11 @@
 local cycleHandlers = {
-  first           = { prev = "upscalerProviderPrev", next = "upscalerProviderNext" },
-  upscalerMode    = { prev = "upscalerPrev",        next = "upscalerNext" },
+  antiAliasing    = { prev = "antiAliasingPrev",    next = "antiAliasingNext" },
   toggleShadows   = { prev = "toggleShadows",       next = "toggleShadows" },
   toggleSsr       = { prev = "toggleSsr",           next = "toggleSsr" },
   toggleAo        = { prev = "toggleAo",            next = "toggleAo" },
   toggleSss       = { prev = "toggleSss",           next = "toggleSss" },
   toggleBloom     = { prev = "toggleBloom",       next = "toggleBloom" },
   toggleFog       = { prev = "toggleFog",         next = "toggleFog" },
-  toggleTaa       = { prev = "toggleTaa",         next = "toggleTaa" },
   toggleFogMode   = { prev = "toggleFogMode",       next = "toggleFogMode" },
 }
 
