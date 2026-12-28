@@ -226,7 +226,7 @@ static void refreshRowAtlases(void) {
 // table is replaced.  The render loop resolves one row per range; the linear
 // scan this replaces cost ~86 comparisons per range per pass on a props scene
 // with ~1000 ranges.  32 species * 32 variants covers the game's tables
-// (AZGAAR_PROP_COUNT = 31, kTreeVariants = 32).
+// (AZGAAR_PROP_COUNT = 32, kTreeVariants = 32).
 static const u32 kPropLookupSpecies = 32;
 static const u32 kPropLookupVariants = 32;
 static std::vector<i32> variantLookup;
@@ -1296,7 +1296,8 @@ static bool shadowCasterSkipped(u32 species) {
         case 9:  // AZGAAR_PROP_REED
         case 10: // AZGAAR_PROP_SHRUB
         case 12: // AZGAAR_PROP_FLOWER
-        case 29: // AZGAAR_PROP_SHRUB_FAR
+        case 29: // AZGAAR_PROP_SHRUB_FAR (skipped anyway)
+        case 31: // AZGAAR_PROP_DUNE
             return true;
         default:
             return false;

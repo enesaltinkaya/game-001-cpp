@@ -70,7 +70,8 @@ enum AzgaarPropSpecies {
     // Mineral specimens (catalog rocks/minerals): crystal / ore assets rendered
     // with the mineral material branch in azgaar_props.frag.
     AZGAAR_PROP_MINERAL       = 30,
-    AZGAAR_PROP_COUNT         = 31,
+    AZGAAR_PROP_DUNE          = 31,
+    AZGAAR_PROP_COUNT         = 32,
 };
 
 void azgaarPropsInit(const AzgaarWorld* world);

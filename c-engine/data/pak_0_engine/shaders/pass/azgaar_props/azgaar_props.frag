@@ -364,7 +364,8 @@ void main() {
     const bool treeLeafCard =
         tintable > 0.5 &&
         (inSpecies == 1u || inSpecies == 2u || inSpecies == 3u || inSpecies == 4u ||
-         inSpecies == 5u || inSpecies == 8u || inSpecies == 27u || inSpecies == 28u);
+         inSpecies == 5u || inSpecies == 8u || inSpecies == 27u || inSpecies == 28u ||
+         inSpecies == 31u);
     vec3 Nlight =
         isImpostor
             ? N
