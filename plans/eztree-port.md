@@ -402,11 +402,14 @@ are added).
 
 * ~~**Leaf cards are back-face culled.**~~ **Fixed** — the props pipelines set
   `noCull` (`VulkanAzgaarPropsPass.cpp`), and `azgaar_props.frag` flips the
-  stored normal on back faces so they shade correctly. Note the frag only
-  lights both sides with the unflipped normal for the thin-vegetation species
-  (0/6/9/12); the tree species keep the flipped normal, so a leaf card's
-  underside is unsunlit. If canopies ever read too dark from below, adding the
-  deciduous species to that list is the lever.
+  stored normal on back faces so they shade correctly. Tintable tree leaf
+  cards (species 1–5, 8, 27/28) now light with the authored unflipped
+  sky-facing normal on both faces, matching the impostor bake
+  (`azgaar_impostor_bake.frag`); non-tintable bark keeps the outward flip.
+  This is the lever that made canopies read dark from below: the near mesh
+  and the card tier now agree on leaf normals. The canopy sun gain was
+  retuned 2.1 → 1.4 and ambient tint blue 0.62 → 0.35 to keep the tuned look
+  after the extra back-face sun.
 * **Species coverage.** `acacia`, `palm`, `cactus` are still hand-written
   placeholders. The generator can drive any of them — add a `TreeSpeciesSpec`
   and list the species in `propsTreeSpec()`.
@@ -618,7 +621,9 @@ All three are global grade decisions, so they are compensated **in the props
 shader, for canopy species only** (`isCanopy` = 1–6 + 10; grass 0, reed 9,
 flower 12 and the solid props keep the scene's lighting exactly): sun gain 2.1,
 sun tint (1, 0.90, 0.70), shadow lift 0.6, ambient tint (1, 0.95, 0.62).  Named
-constants at the top of the block.
+constants at the top of the block.  After tintable leaf cards were switched to
+two-sided unflipped normals (see §7), the sun gain is 1.4 and the ambient tint
+is (1, 0.95, 0.35), which keeps the canopy mean near the reference (2026-12-28).
 
 **Seed pods off.**  `podEvery` 2–5 meant 20–50% of canopy cards rendered a brown
 pod sprite; the reference canopy is ~4% brown.  `podTex` is now −1 for the

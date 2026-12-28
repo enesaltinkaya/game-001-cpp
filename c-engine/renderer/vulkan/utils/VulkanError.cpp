@@ -18,9 +18,10 @@ int vulkanCheckQueueError(VkResult result, const char* op) {
         return 0;
     }
 
-    // Normal cases that don't require recovery
+    // The image is still usable, but the next frame needs a new swapchain.
     if (result == VK_SUBOPTIMAL_KHR) {
-        utils::warn("vulkanCheckQueueError: %s → %d (suboptimal, continuing)", op, result);
+        utils::warn("vulkanCheckQueueError: %s → %d (suboptimal, rebuilding)", op, result);
+        vulkanSwapchainRecreate();
         return 0;
     }
     if (result == VK_TIMEOUT) {

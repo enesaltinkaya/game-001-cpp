@@ -157,6 +157,10 @@ void perspective(u32 cameraEntity) {
         }
     }
 
+    if (camera->frameIndex > 0) {
+        glm_vec4_copy(camera->cameraUbo.renderLocation, camera->cameraUbo.prevRenderLocation);
+    }
+
     glm_vec3_copy(currentPos, camera->cameraUbo.renderLocation);
     camera->cameraUbo.renderLocation[3] = 1.0f;
 
@@ -182,6 +186,9 @@ void perspective(u32 cameraEntity) {
     camera->frameIndex++;
     camera->cameraUbo.frameIndex = camera->frameIndex;
     camera->cameraUbo.exposure   = camera->exposure;
+    if (camera->frameIndex <= 1) {
+        glm_vec4_copy(camera->cameraUbo.renderLocation, camera->cameraUbo.prevRenderLocation);
+    }
 
     /* Apply sub-pixel jitter when upscaler is enabled. */
     mat4 projectionJittered;

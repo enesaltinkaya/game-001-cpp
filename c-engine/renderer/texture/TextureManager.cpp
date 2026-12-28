@@ -155,6 +155,32 @@ Texture* createTextureFromRgba(const char* name,
     return texture;
 }
 
+Texture* textureManagerDetach(u32 id) {
+    utils::threadLock(&textureLock);
+    auto it = textureIdMap.find(id);
+    if (it == textureIdMap.end()) {
+        utils::threadUnlock(&textureLock);
+        return nullptr;
+    }
+    Texture* texture = it->second;
+    textureIdMap.erase(it);
+    for (auto nameIt = textureMap.begin(); nameIt != textureMap.end(); ++nameIt) {
+        if (nameIt->second == texture) {
+            textureMap.erase(nameIt);
+            break;
+        }
+    }
+    utils::threadUnlock(&textureLock);
+    return texture;
+}
+
+void textureManagerFreeDetached(Texture* texture) {
+    if (!texture) return;
+    rendererDestroyTexture(texture);
+    utils::stringDestroy(&texture->name);
+    delete texture;
+}
+
 void textureManagerDestroy(void) {
     for (const auto& entry : textureMap) {
         Texture* texture = entry.second;

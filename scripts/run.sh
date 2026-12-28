@@ -65,4 +65,5 @@ fi
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
 # export ENGINE_LOG_FPS=1
 # export ENGINE_GRASS=0
+# export ENGINE_AZGAAR_IMPOSTOR_NEAR_ONLY_M=100
 "$ROOT/build/c-game/c-game"

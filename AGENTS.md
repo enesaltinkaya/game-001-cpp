@@ -262,6 +262,15 @@ executable (`utils::platform.cacheDirectory`, the general folder for generated
 cache files). Cache file names carry `kTreeGeneratorVersion`, so bumping it
 invalidates them.
 
+Read `docs/tree-impostors.md` before touching distant-tree rendering. The
+impostor card tier (`azgaar_props_impostor*`, `azgaar_impostor` bake/cache pass)
+is an **extra** tier past the old tree mesh cap (`PROPS_IMPOSTOR_SWITCH` = 800 m):
+the near/far/far2 mesh tiers below 800 m are unchanged, and cards fill the
+extended 800..1600 m ring. Atlases are baked lazily for variants with instances
+in the card band under a frame budget, compressed to BC7/BC5 KTX2 in
+`cache/trees/impostors/`, and evicted LRU under `ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB`
+(default 64).
+
 ## Grass blades
 
 Read `docs/grass-blades.md` before touching ground cover. Ground cover is

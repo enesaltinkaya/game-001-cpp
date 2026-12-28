@@ -33,7 +33,7 @@ layout(push_constant) uniform PropShadowPush {
     vec4  boundsMin;    // xyz = local AABB min (metres), w unused
     vec4  boundsMax;    // xyz = local AABB max (metres), w unused
     float swayFactor;   // 0..1, how much this species sways
-    float lodRole;      // 0 near, 1 far, 2 always, 3 far2, 4 far-only
+    float lodRole;      // PROPS_LOD_ROLE_* (globalset.shader)
     uint  cascadeIndex; // selects sceneBuffer.shadow.shadowViewProjection[i]
     float playerPush;   // 0..1, reaction to the player brushing past (0 = trees)
 } pc;

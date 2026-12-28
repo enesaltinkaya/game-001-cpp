@@ -9,8 +9,23 @@ variant into a 3 × 3 @ 96 atlas (9/9 tiles filled, 12.25 ms one-shot bake) and
 the per-LOD triangle counts are on record. Phase 1 done — tile-local mips,
 BC7/BC5 KTX2 encoding + versioned cache, warm-boot load, RGBA8 debug/fallback,
 `textureCompressionBC` enabled/checked, memory accounting (cold boot 302 ms,
-warm boot 0.76–1.56 ms, 330,480 B per 3 × 3 @ 96 atlas incl. mips). Phase 2 (card
-draw path) not wired.
+warm boot 0.76–1.56 ms, 330,480 B per 3 × 3 @ 96 atlas incl. mips). Phase 2
+done — impostor card draw tier wired: instanced box card over the far2 instance
+rows, 3 × 3 nearest-view tile selection, dithered fade into a third LOD
+threshold (originally 300 m, corrected in Phase 4 to the 800 m mesh cap so the
+cards are an extra tier past the mesh tiers), tree cull extension to 1600 m, 28
+atlases (8.82 MiB) queued from the env switch. Phase 3 done — hemispherical 5 × 5 bilinear frame blend,
+iterative parallax, camera-facing per-tile projected card, coverage-weighted
+channels, ordered-dither alpha cutout, card shadows in the CSM pass, shared
+colour/shadow wind sway; new default preset 5 × 5 @ 128 (28 atlases =
+43.74 MiB, fits the 64 MiB budget). Phase 4 done — lazy per-variant atlas
+requests (nearest tile first, rescan every 10 frames or 32 m), 2 ms/frame
+render-thread budget, 2 concurrent encode workers, distance-then-LRU admission
+with eviction under the 64 MiB budget, `ENGINE_AZGAAR_IMPOSTORS` default flipped
+to 1, and the card switch moved to the old 800 m mesh cap so cards are an extra
+800..1600 m tier (493 card instances/frame, +122 k tris, GPU 5.88 ms vs
+5.82 ms vs impostors off), and atlases baked from the lowest LOD mesh row
+(layout version 4), docs in `docs/tree-impostors.md`.
 
 **Related:** `plans/proctree-catalog.md` (Phases A–F done; impostors are listed
 there as a deferred renderer extra: "optional, only if the renderer wants them:
@@ -87,8 +102,9 @@ From `docs/guides/impostors.md` (v2.27.0):
 
 ### 3.1 Bake (GPU, runtime)
 
-- **Input:** the variant's **near-LOD** sub-range of the merged props mesh
-  arena (the same mesh already generated and cached in `cache/trees/`,
+- **Input:** the variant's **lowest-LOD** mesh row of the merged props mesh
+  arena (far2 for conifer/deciduous, the row itself for single-LOD trees; the
+  same mesh already generated and cached in `cache/trees/`,
   `kTreeGeneratorVersion`-keyed), plus its bark/leaf texture ids. No geometry
   regeneration; the bake only renders the existing mesh. The arena grows and
   retires buffers on a grow (`retireMeshFlush`), so the bake reads the live
@@ -230,28 +246,31 @@ quads"). Add:
   object-space normal XY rotated to world by instance yaw + Z reconstructed,
   relight with sun/sky/IBL, write `outMaterial` roughness/metallic
   (SSR/composite already read it), alpha-masked for the FSR reactive mask.
-- **LOD switch:** impostor past far2 (250 m), or a separate
-  `PROPS_IMPOSTOR_SWITCH` (~300–350 m). This is not a copy of the current fade
-  logic — it is a third threshold. `propsLodRange` (`globalset.shader:406-416`)
-  partitions the dither noise with two thresholds today (near `[t1,1)`, far
-  `[t2,t1)`, far2 `[0,t2)`); a fourth tier needs near `[t3,1)`, far `[t2,t3)`,
-  far2 `[t1,t2)`, impostor `[0,t1)`. The free 4th float of
+- **LOD switch:** the cards are an **extra** tier past the old tree mesh cap
+  (`PROPS_IMPOSTOR_SWITCH` = `kCullDist` trees = 800 m), not a replacement for
+  far2. Below the switch the mesh tiers are unchanged (near < 100 m, far
+  100..250 m, far2 250..800 m); past it far2 collapses over the fade band and
+  the card tier draws the extended 800..1600 m ring. The 4th float of
   `sceneBuffer.props.lod` (`AzgaarProps.cpp:4081`, `{switch, far2, fade, 0}`)
-  can carry the third threshold, and the CPU cull gate needs a matching 4th
-  `lodRole` branch (`AzgaarProps.cpp:2703-2730`). Fade half-width and hysteresis
-  stay `PROPS_LOD_FADE` / `PROPS_LOD_CULL_MARGIN` (the same static_asserts
-  apply). Extending the tree cull cap costs more than one constant: the scatter
+  carries the threshold, and the CPU cull gate has the matching `lodRole`
+  branches. `propsLodRange` (`globalset.shader`) partitions the dither noise
+  across near `[t1,1)`, far `[t2,t1)`, far2 `[t3,t2)`, impostor `[0,t3)`, mesh
+  to impostor `[t3,1)` and far2 fallback `[0,t2)`. Fade half-width and
+  hysteresis stay `PROPS_LOD_FADE` / `PROPS_LOD_CULL_MARGIN` (the same
+  static_asserts apply). Extending the tree cull cap costs more than one constant: the scatter
   already stores every instance per tile (no scatter change), but the per-tile
   survivor set and uploaded instance buffer scale by area (~4× for 800 → 1600 m
   per tile), and `kCullDist` also drives the tile streaming distance
   (`AzgaarProps.cpp:3092, 3194`).
 - **Depth and shadow:** card depth write in the scene pass only (reconstructed
-  surface depth or flat card depth); reuse the existing far-distance prepass
-  skip instead of adding velocity plumbing — far2 is already skipped in the
-  depth/velocity prepass because parallax dominates at that range
-  (`VulkanAzgaarPropsPass.cpp:1360-1368`), so extend that same test to the
-  impostor role. Shadow-pass card variant, wind sway with previous-frame time
-  (same pattern as `azgaar_props_depth.vert` / `_shadow.vert`).
+  surface depth or flat card depth). The depth/velocity pre-pass draws card
+  rows through a velocity-only pipeline (`azgaar_props_impostor_depth_prepass`)
+  that mirrors the colour card geometry and coverage, writes the card's own
+  motion vector (previous-frame billboard rebuilt from `Camera.prevPosition`
+  and previous wind time), and masks off depth/view-normal writes so contact
+  shadow / HiZ keep the background surface behind the card. Shadow-pass card
+  variant, wind sway with previous-frame time (same pattern as
+  `azgaar_props_depth.vert` / `_shadow.vert`).
 - **Wind:** whole-card top-weighted sway (no leaf-level motion at distance);
   reuses per-instance phase and `swayFactor` + the shared wind vector.
 - **Kill switches:** `ENGINE_AZGAAR_IMPOSTORS` (default 0 until Phase 2 ships,
@@ -284,7 +303,7 @@ quads"). Add:
   atlas bytes within budget; compressed and uncompressed screenshots match
   within compression noise (`vulkanSaveImage` diffs).
 
-### Phase 2 — card draw path
+### Phase 2 — card draw path — done
 
 - Instanced card draw in the props pass, nearest-view 3 × 3 preset, box card,
   switch past far2 with dithered fade + hysteresis, tree cull extension, env
@@ -293,14 +312,17 @@ quads"). Add:
   trees past the old 800 m cap; no LOD popping in the fade band; boot log clean;
   shipped meshes and generation unchanged.
 
-### Phase 3 — quality
+### Phase 3 — quality — done (strip outline fit deferred)
 
-- Hemispherical 5 × 5 blend, parallax steps, strip outline fit, shadows, wind
+- Hemispherical 5 × 5 bilinear blend, iterative parallax steps, shadows, wind
   sway, depth/TSR/FSR reactive-mask handling, card alpha dither.
+- Card fit uses a tight projected box (per-tile AABB projection preimage); the
+  8-strip outline fit is deferred because the tier is instanced — upstream's
+  own guidance is one tight box for many trees, 8 strips for a single tree.
 - Acceptance: screenshots at 250 m / 350 m / 800 m show no silhouette gaps or
   shadow acne; distant trees look continuous with the mesh tier.
 
-### Phase 4 — budget, lazy bake and tuning
+### Phase 4 — budget, lazy bake and tuning — done
 
 - Lazy bake scheduling on a frame budget, LRU eviction, preset/budget defaults,
   perf validation against the current mesh far path.
@@ -332,9 +354,10 @@ quads"). Add:
 - **Lighting coupling.** Relighting needs baked normals/roughness and the IBL
   environment; a baked lit colour is only valid for one fixed sun.
 - **TAA/TSR/FSR.** Alpha-cutout cards and dithered fade need the same color
-  rejection / reactive-mask handling as mesh leaf cards. Motion vectors are
-  covered by the far2-style prepass skip (terrain parallax dominates at
-  impostor range); re-check if the switch moves inside ~250 m.
+  rejection / reactive-mask handling as mesh leaf cards. Card pixels write
+  their own motion vector in the depth/velocity pre-pass (card depth and
+  view-normal stay background, so contact shadow/HiZ are unchanged); re-check
+  if the switch moves inside the shadow cascade / ~250 m.
 - **Cache invalidation.** Generator version, variant seed, preset, channel
   layout and compressor version all go in the cache key.
 - **No shipped regression.** Meshes, variant rows and generation must stay
@@ -342,7 +365,8 @@ quads"). Add:
 
 ## 6. Open questions
 
-1. Impostor as an extra tier past far2 (recommended) or a replacement for far2?
+1. Impostor as an extra tier past the mesh cap (chosen: past the 800 m tree mesh
+   cap, additive — the mesh tiers below 800 m are untouched).
 2. Orthographic vs perspective capture; own grid layout or copy upstream's
    preset grid/tile sizes?
 3. Relightable channels vs fixed-sun baked lit colour for the first pass
@@ -352,8 +376,16 @@ quads"). Add:
 5. Default preset and memory budget. `3 × 3 @ 96` fits all 28 tree atlases in
    ~7 MiB and is the safe default; `5 × 5 @ 192` needs ~74 MiB for the whole
    pool, so it only fits in 64 MiB with a per-species atlas selection rule
-   (~24 atlases) — pick that rule or raise the budget.
-6. Box card first vs 8-strip outline fit from Phase 0.
+   (~24 atlases) — pick that rule or raise the budget. **Phase 3 chose**
+   `5 × 5 @ 128` (640², 6 mips): 1,638,000 B per atlas, 28 atlases =
+   45,864,000 B = 43.74 MiB, so the whole pool fits the default 64 MiB budget
+   with no selection rule; `3 × 3 @ 96` remains available through the preset
+   env for the nearest-view mobile path.
+6. Box card first vs 8-strip outline fit from Phase 0. **Phase 3 chose** the
+   tight projected box (AABB projection preimage covers every sampled tile);
+   the tier is instanced, and upstream's own guidance is one tight box for many
+   trees (8 strips are for a single non-instanced tree). Strip outline fit stays
+   a follow-up if the tier ever draws one tree per draw.
 7. Channel packing (all 3 B/px): BC5 (depth, roughness), two BC4s, or roughness
    in BC7 alpha with a separate BC4 coverage mask. The last option also drops
    the BC7 alpha precision risk for cutout coverage. **Phase 1 chose** BC7
@@ -486,3 +518,247 @@ bake source, and the libktx/BC facts checked against the repo.
   files (no transcode) dereferenced a null `pData`; both loaders now request
   image data explicitly.
 - No mesh/scatter/generation changes; Phase 2 (card draw path) not started.
+
+**Phase 2 done (2026-12-27).**
+
+- **Card draw path.** `VulkanAzgaarPropsPass` gains an `azgaar_props_impostor`
+  pipe: the new vertex shader
+  `c-engine/data/pak_0_engine/shaders/pass/azgaar_props/azgaar_props_impostor.vert`
+  draws one instanced, non-indexed quad per impostor range (6 vertices,
+  corner from `gl_VertexIndex`) over the same per-tile `PropInstance` buffer the
+  mesh tiers upload — no second scatter or instance stream. It shares
+  `azgaar_props.frag`; the push-constant block grew 64 → 96 B (three atlas
+  texture ids + grid + tile) in both vertex shaders and the fragment shader.
+- **Card geometry.** Tight box around the baked variant AABB projected onto the
+  nearest tile's view axes (support function; not the full square), billboarded
+  to the camera around Y and tilted to the selected tile's elevation. Nearest
+  tile: `col = round((camera azimuth − instance yaw) / (360°/grid))`, row by
+  camera elevation (−10°/30°/70° at grid 3). Tile UVs map the box onto the tile
+  content sub-rect; tile-local mips are sampled inside the tile. Whole-card
+  top-weighted wind sway reuses the instance phase / sway factor; `visScale
+  0` collapses the quad when the dithered interval is empty.
+- **Fragment relight.** `lodRole == PROPS_LOD_ROLE_IMPOSTOR` samples BC7 albedo
+  (0.5 alpha cutout, per-instance tint), octahedral normal rotated by instance
+  yaw, and depth+roughness (roughness written to `outMaterial`); lighting,
+  canopy compensation, shadows, IBL, forward+ and the G-buffer writes are the
+  shared mesh path (`alphaMask = 1` for the FSR reactive mask).
+- **Third LOD threshold.** `PROPS_IMPOSTOR_SWITCH` = 300 m is pushed in
+  `props.lod.w` (0 when impostors are off, so the old behaviour is unchanged).
+  `propsLodRange` now partitions the dither noise across four tiers: near
+  `[t1,1)`, far `[t2,t1)`, far2 `[t3,t2)`, impostor `[0,t3)`; role 6
+  (`MESH_TO_IMPOSTOR`, `[t3,1)`) lets a single-tier tree mesh die at the switch,
+  and role 7 (`FAR2_FALLBACK`, `[0,t2)`) keeps the far2 mesh visible when a
+  variant has no atlas, so nothing vanishes past the switch. The CPU cull gate
+  needs no new hysteresis branch: card and far2 mesh share the far2 instance
+  rows, which are already kept uploaded from `FAR2_SWITCH − margin` out to the
+  cap.
+- **Species and atlas queue.** Rows that feed cards: 27 CONIFER_FAR2 ← baked
+  from 1 CONIFER, 28 DECIDUOUS_FAR2 ← 3 DECIDUOUS, and the single-tier trees
+  5 ACACIA, 6 PALM, 8 DEAD_TREE ← baked from themselves. `azgaarPropsInit`
+  queues one bake/warm load per active variant (28 atlases at the default
+  pool: 4 + 4 + 4 + 8 + 8); each is 330,480 B → 9,253,440 B = 8.82 MiB of the
+  64 MiB budget. Warm boot loads each in ~1 ms; cold boot of all 28 takes
+  ~8 s of worker encodes queued one per render frame.
+- **Cull extension.** When all active variants of a row have atlases,
+  `propsCullDist` raises its cap from 800 m to 1600 m (checked by
+  `g_impostorReady` atomics; used by the compaction cap, the tile streaming
+  gate and the whole-map global gate). The readiness flip marks every tile for
+  one re-compact so the extended ring is uploaded. The 5 × 5 × 2048 m heightmap
+  window keeps the instances resident. Until ready the far2 tier keeps its old
+  visibility, so there is no frame where extended instances exist without a
+  card tier.
+- **Range-level gate.** Mesh ranges (role 3 / 6) whose AABB is wholly beyond
+  `s3 + fade` are skipped on the CPU instead of dispatching vertices that would
+  collapse in the vertex shader; card ranges wholly inside `s3 − fade` are
+  skipped too. Steady-state `ENGINE_PROPS_STATS=1` window (parked flying-camera
+  view): colour tris 3.3 M → 1.4 M, ranges 494 → 633, instances 1660 → 1903,
+  cards ≈ 1000 instances/frame (987 / 1030), GPU frame time 5.72 ms → 5.28 ms
+  (both vsync-capped at 60 fps).
+- **Shadow / prepass.** Shadow card casters use the complementary `[0,t3)`
+  interval; far2 fallback keeps `[0,t2)` when there is no atlas. The
+  depth/velocity pre-pass draws card rows through a velocity-only pipeline
+  that mirrors the colour geometry/coverage, masks depth and view-normal
+  writes, and gates the single-tier card rows past the switch.
+- **Atlas / bake changes (layout version 3).** Normal channel is octahedral
+  (`OctEncode(N)·0.5+0.5`, `OctDecode` at draw time): the XY-only encoding lost
+  the Z sign. Foliage leaf-card normals are stored unflipped (sky-facing, as
+  authored by `ProcThreeTreeCard`); flipping them on the back face made the
+  baked normal mosaic camera-facing and relit the card like a dark flat
+  billboard (card/far2 brightness ratio at the switch went from ~0.58× to
+  ~0.85× on the same pixels). `ImpostorAtlasInfo` now carries the baked variant
+  AABB for card framing. Layout version 1 → 3 invalidates old cache files
+  (cold rebake ~8 s for 28 atlases).
+- **Related shading fix.** Far2 species 27/28 now take the canopy sun/ambient
+  compensation (`isCanopy` in `azgaar_props.frag`) like the far tier, so the
+  far2 → card switch does not jump brightness.
+- **Verification.** `ENGINE_AZGAAR_IMPOSTORS=1 ./scripts/run.sh play hidden
+  screenshot /tmp2/impostor_final.jpg` (warm boot) vs the same view with
+  impostors off: the diff is a clean band of tree silhouettes across the
+  mid-distance valley (the 800–1600 m ring the mesh cap dropped). Boot log has
+  no new warnings/errors; meshes, variant rows and generation untouched. The
+  fade band was checked through the complementary dither intervals (exactly one
+  tier survives per pixel, 288–312 m); a moving-camera pop test was not run
+  because the parked player/camera must not be moved.
+- **Known Phase 3/4 follow-ups.** 3 × 3 @ 96 nearest-view looks coarse at
+  300–800 m (blobby crowns, no tile blend, no parallax) — the hemispherical
+  `5 × 5 @ 192` blend, parallax steps, strip outline and card shadows are
+  Phase 3. Lazy bake scheduling, LRU eviction, perf validation and flipping
+  `ENGINE_AZGAAR_IMPOSTORS` to default 1 are Phase 4. Cards tint the whole
+  atlas (bark included) instead of using the mesh path's per-part tintable
+  mask.
+
+**Phase 3 done (2026-12-27).**
+
+- **Frame blend + card mapping.** New shared include
+  `c-engine/data/pak_0_engine/shaders/includes/impostor_card.shader` holds the
+  card geometry, tile selection and wind sway for the colour and shadow card
+  vertex shaders. The card faces the camera (`camRight`/`camUp` from the eye
+  direction); each sampled tile's content is projected through that tile's own
+  capture basis (`dot(point, tileRight/tileUp)`), so the captured silhouette is
+  foreshortened correctly instead of stretched when the tile view differs from
+  the eye. Card extents cover the preimage of every sampled tile's projected
+  AABB (one tile for nearest, four for the bilinear blend).
+- **Hemispherical 5 × 5 bilinear blend.** With `impostorFlags` bit 0 the
+  fragment samples the four surrounding tiles (azimuth wraps, elevation clamps)
+  and blends coverage-weighted: albedo RGB/coverage, octahedral normals and
+  depth/roughness all weight by `w_i * alpha`, so transparent background texels
+  do not darken edges. Nearest view is preserved for grid < 4
+  (`ENGINE_AZGAAR_IMPOSTOR_BLEND=0/1` overrides).
+- **Parallax.** 3 iterative steps by default (`ENGINE_AZGAAR_IMPOSTOR_PARALLAX`,
+  0 disables): the eye ray is traced through the nearest tile's baked depth
+  field (`zE = 1 − 2·depth`, offset / radius), converging or falling back to the
+  base card point; all tile taps project the same 3D hit point. The
+  depth/velocity pre-pass draws card rows with the velocity-only pipeline
+  described above (depth/view-normal writes masked off).
+- **Alpha cutout + dither.** Card coverage uses a 4 × 4 ordered Bayer threshold
+  (screen-anchored, TAA-stable) around `cutoff` with `dither` width; new env
+  knobs `ENGINE_AZGAAR_IMPOSTOR_CUTOFF` (default 0.35) and
+  `ENGINE_AZGAAR_IMPOSTOR_DITHER` (default 0.25) are packed in the push
+  constants (`impostorCutoffMilli` / `impostorDitherMilli`). The old hard 0.5
+  cutout + mip-averaged coverage dropped thin branches into solid blobs; 0.35
+  keeps trunks/branches. `outMaterial` still writes `alphaMask = 1` for the FSR
+  reactive mask.
+- **Card shadows.** New pipe `azgaar_props_impostor_shadow` (shaders
+  `azgaar_props_impostor_shadow.{vert,frag}`): the shadow pass now draws the
+  card tier over `[0,t3)` with the shared geometry/sway and the active cascade
+  VP, alpha-tests the blended baked coverage, and keeps the dithered LOD fade.
+  Mesh shadow roles hand over cleanly: far2 rows cast over `[t3,t2)` (role 3),
+  single-tier rows over `[t3,1)` (role 6), rows without atlases keep the old
+  `[0,t2)` / always intervals. CPU mesh/card range gates mirror the colour
+  pass. Card shadow instances show in `ENGINE_PROPS_STATS=1` (28–33 per
+  cascade, colour cards ~199/frame in the parked view).
+- **Push constants** grew 96 → 100 B: `impostorFlags`, `impostorParallaxSteps`,
+  `cascadeIndex`, `impostorCutoffMilli`, `impostorDitherMilli` (new fields only;
+  mesh path sets them inert). Blend/parallax/cutoff/dither are draw-time mode
+  settings stored in `ImpostorAtlasInfo`; the baked pixels are unchanged, so
+  the cache key and layout version stay at 3 (old 3 × 3 files still load).
+- **Defaults.** `ENGINE_AZGAAR_IMPOSTOR_PRESET` default is now `5x5@128`
+  (640² atlas, 6 tile-local mips, 1,638,000 B per atlas); 28 atlases =
+  45,864,000 B = 43.74 MiB of the 64 MiB budget. Cold boot encodes ~1.2–1.6 s
+  per atlas (albedo ~0.32–0.42 s, normal ~0.45–0.57 s, depth ~0.41–0.55 s);
+  warm boot cache hits load in ~1.3–3.9 ms. Blend defaults on for grid ≥ 4;
+  parallax default 3.
+- **Verification.** Warm boot `ENGINE_AZGAAR_IMPOSTORS=1 ./scripts/run.sh play
+  hidden screenshot /tmp2/phase3_c35.jpg` vs the same view with impostors off:
+  the extended 800–1600 m tree line is filled, no silhouette gaps (the cutoff
+  sweep compared 0.20 / 0.35 against 0.50; 0.35 removed the blobs while keeping
+  trunks and branches), no boot warnings/errors, shadow pass has no acne in the
+  parked view. `ENGINE_PROPS_STATS=1` shows card shadow draws; GPU frame time
+  6.50 ms with cards vs 6.43 ms without at the parked view (both vsync-capped at
+  60 fps). `3x3@96` (nearest) and `ENGINE_AZGAAR_IMPOSTOR_PARALLAX=0` paths still
+  render.
+- **Deliberate omissions / follow-ups.** 8-strip outline fit is deferred (see
+  open question 6); card depth is the flat card depth (no `gl_FragDepth`
+  reconstruction, which would disable early-Z for the whole shared mesh
+  fragment shader). Cards baked from the near tree rows are denser than the
+  far2 mesh (far2 detail factor 0.001); the fade band dissolves this, and the
+  near bake is kept for full crowns (superseded by layout 4, which bakes from
+  the lowest LOD row). Lazy bake scheduling, LRU eviction, preset
+  selection rule, perf validation and flipping `ENGINE_AZGAAR_IMPOSTORS` to
+  default 1 remain Phase 4.
+
+**Phase 4 done (2026-12-27).**
+
+- **Lazy requests.** `azgaarPropsInit` no longer queues the 28-variant pool; it
+  builds the per-`(atlas species, variant)` definition table
+  (`g_impostorVariants`, seed from the group) and
+  `g_impostorVariantLookup[row species][variant]`. `azgaarPropsUpdate` rescans
+  tiles every 10 frames or after 32 m of camera travel: it reads each tile's
+  scatter ranges within the impostor cull range, rebuilds
+  `g_impostorSeenMask[species]`, touches loaded atlases for LRU recency and
+  queues one deduplicated request per missing variant with
+  `priority = nearest tile XZ distance`. Only the variants that actually occur
+  near the camera are baked (parked view: 8 deciduous atlases = 13.1 MB instead
+  of 28 = 45.9 MB).
+- **Readiness gating.** A row extends its cull cap to 1600 m only when every
+  variant it uses near the camera (`g_impostorSeenMask`) has an atlas with the
+  active world's seed, `kTreeGeneratorVersion` and preset; a stale record from
+  another seed is treated as missing and replaced. Missing/evicted variants keep
+  the far2 mesh fallback (`PROPS_LOD_ROLE_FAR2_FALLBACK`), so trees never vanish.
+- **Frame-budget scheduler.** The impostor pass now keeps one GPU bake job plus a
+  list of encode jobs. Per frame it polls the GPU fence (copying the three raw
+  attachments into job-owned vectors on the render thread, ~1 ms), starts up to
+  `ENGINE_AZGAAR_IMPOSTOR_ENCODE_WORKERS` (default 2) workers, joins finished
+  workers and uploads completed atlases, all under
+  `ENGINE_AZGAAR_IMPOSTOR_FRAME_BUDGET_MS` (default 2.0 ms; at least one unit per
+  frame so progress is guaranteed). Tile-local mip build moved onto the worker
+  thread (mips 2 ms at 3 × 3 @ 64; 5 × 5 @ 128 encode 1.2–1.6 s per atlas).
+  Requests are deduplicated in the queue and dropped while the same cache
+  identity is already in flight, so the lazy scan cannot start a second bake.
+- **Budget and LRU eviction.** Each bake reserves its estimated atlas bytes
+  (`impostorEstimateAtlasBytes`, exact: 3 B/px BC / 8 B/px RGBA8 incl. mips)
+  before it starts; cache-hit uploads are admitted against the same accounting.
+  Admission evicts strictly less desirable records (farther from the camera
+  first, then oldest use tick) until the new atlas fits; if only more-desirable
+  records could make room the request is dropped without evicting or baking.
+  Eviction detaches the three channel textures from the new
+  `textureManagerDetach` / `textureManagerFreeDetached`, points the bindless pool
+  slot at the engine dummy (`vulkanRetireSampledPoolEntry`), drains the device
+  and frees the images. The tick is stamped on the request at queue time and
+  advances at end of frame so queued same-scan requests do not evict atlases
+  loaded moments earlier (no thrash).
+- **Defaults flipped.** `ENGINE_AZGAAR_IMPOSTORS` now defaults to 1; `0`
+  disables the bake/cache and card tier. New env knobs:
+  `ENGINE_AZGAAR_IMPOSTOR_FRAME_BUDGET_MS` (2.0) and
+  `ENGINE_AZGAAR_IMPOSTOR_ENCODE_WORKERS` (2).
+- **Verified (Radeon, debug, parked view).** Warm boot: only s3 v0–v7 loaded
+  (13,104,000 / 67,108,864 B), cache hits 1.0–4.6 ms, tier live 8/8, no
+  warnings. Cold bake `3x3@64`: all 8 variants baked exactly once, each ready in
+  119–617 ms (2 workers overlapping), writes land in the cache. Budget cap test
+  `ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB=3`: one 1,638,000 B atlas kept under
+  3,145,728 B, one distance-based eviction, no repeated loads. Screenshots with
+  impostors on (default) vs off differ by a clean mid-distance tree band
+  (mean 1.59 /255, 138 k px > 8); logs show no boot warnings/errors.
+- **Design correction (2026-12-27).** Phase 2/3 put the card switch at 300 m,
+  which replaced the far2 mesh tier; impostors were meant to be extra trees
+  past the mesh cap. `PROPS_IMPOSTOR_SWITCH` is now 800 m (the old tree
+  `kCullDist` cap): mesh tiers below 800 m are untouched (near < 100, far
+  250, far2 250..800), far2 collapses over the 788..812 m fade and the card tier
+  draws the extended 800..1600 m ring. The lazy scan now probes tree scatter
+  instances and only requests variants with an instance in the card band
+  (`[switch − fade, cull cap + margin]`, same XZ distance as `propsLodRange`).
+- **Perf (additive tier).** 16 s runs with `ENGINE_PROPS_STATS=1` /
+  `ENGINE_FRAME_TIMES_LOG` (vsync-capped 60 fps, parked view): the extra ring
+  adds 493 card instances/frame (986 tris, 543 more trees visible) and +122 k
+  tris overall (3.77 M vs 3.65 M; species 28 instances 1863 vs 1320); GPU mean
+  5.88 ms vs 5.82 ms, CPU mean 3.54 ms vs 3.32 ms (+1.1% GPU for 493 extra
+  trees). Card shadows are 0 in this view (cascades do not reach past 800 m).
+  Budget never exceeded.
+- **Screenshots.** Default-on vs off: the diff is the extra tree band on the far
+  ridge (mean 1.25 /255, 84 k px > 8); the mesh tiers below 800 m look the
+  same.
+- **Low-LOD bake source (layout version 4).** The bake renders the group's
+  lowest LOD mesh row instead of the near mesh: conifer/deciduous atlases come
+  from species 27/28 (far2) while the atlas key and seed stay on the near
+  species 1/3; single-LOD trees (acacia 5, palm 6, dead tree 8) bake from their
+  own row. `ImpostorBakeParams.meshSpecies` carries the row, resolved at world
+  init from `kSpeciesGroups` (fallback to the atlas species when missing).
+  Bake cost drops from 19,760 to 2,296–2,536 tris/view; the card silhouette
+  matches the far2 mesh visible up to the 800 m switch.
+  `kImpostorAtlasLayoutVersion` 3 → 4 invalidates the near-baked cache files: a
+  cold rebake of the 8 visible deciduous atlases at 5 × 5 @ 128 takes ~5.3 s
+  wall with 2 encode workers (~1.2–1.5 s encode per atlas, mips 23 ms on the
+  worker); warm boot loads the same 8 atlases in 1–5 ms and the tier is live.
+- **Docs.** New `docs/tree-impostors.md` (presets, channels, cache, draw path,
+  lazy scheduler/LRU, env table, measurements, limits) and an AGENTS.md pointer
+  under Vegetation / world population.

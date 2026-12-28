@@ -27,7 +27,7 @@ layout(push_constant) uniform PropPush {
     vec4  boundsMin;
     vec4  boundsMax;
     float swayFactor;
-    float lodRole; // 0 near, 1 far, 2 always, 3 far2, 4 far-only
+    float lodRole; // PROPS_LOD_ROLE_* (globalset.shader)
     float playerPush; // 0..1, reaction to the player brushing past (0 = trees)
 } pc;
 

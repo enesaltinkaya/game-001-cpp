@@ -52,7 +52,7 @@ struct Camera {
     float jitterY;
     float prevJitterX;
     float prevJitterY;
-    float _pad1[4];
+    vec4 prevPosition;  /* previous frame's camera position (card motion vectors) */
     float _pad2[4];
 };
 
@@ -189,7 +189,8 @@ struct WaterData {
 //   wind:    xy = wind direction (unit), z = speed (rad/s), w = strength (m)
 //   density: xyz = global multipliers (grass / tree / rock), w = enabled (0/1)
 //   lod:     x = near/far switch distance (m), y = far/far2 switch distance
-//            (m), z = dithered cross-fade half-width (m).  The vertex shader
+//            (m), z = dithered cross-fade half-width (m), w = far2/impostor
+//            switch distance (m, 0 = no impostor tier).  The vertex shader
 //            hands each tier a visibility interval in noise space; the
 //            fragment shaders discard outside it, so the switch dissolves
 //            over the fade band instead of popping, and an empty interval
@@ -397,23 +398,45 @@ MaterialBufferRef materialBuffer = MaterialBufferRef(addressBuffer.materialBuffe
 LightGridBuffer  lightGridBuffer  = LightGridBuffer(addressBuffer.lightGridAddress);
 LightIndexBuffer lightIndexBuffer = LightIndexBuffer(addressBuffer.lightIndexAddress);
 
+// Props LOD roles (PropVariantRange.lodRole in VulkanAzgaarPropsPass.h).
+// Matching values are pushed as float push constants; keep in sync with the
+// PROPS_LOD_ROLE_* defines in VulkanAzgaarPropsPass.cpp.
+#define PROPS_LOD_ROLE_NEAR             0.0  // near mesh
+#define PROPS_LOD_ROLE_FAR              1.0  // far mesh
+#define PROPS_LOD_ROLE_ALWAYS           2.0  // no LOD gate (always visible)
+#define PROPS_LOD_ROLE_FAR2             3.0  // far2 mesh, collapses at the card switch
+#define PROPS_LOD_ROLE_FAR_ONLY         4.0  // single far mesh (shrubs)
+#define PROPS_LOD_ROLE_IMPOSTOR         5.0  // impostor card (extra tier past the mesh cap)
+#define PROPS_LOD_ROLE_MESH_TO_IMPOSTOR 6.0  // single mesh tier, dies at the card switch
+#define PROPS_LOD_ROLE_FAR2_FALLBACK    7.0  // far2 mesh without an impostor atlas
+
 // Dithered props LOD visibility interval [lo, hi) in noise space for one tier.
 // A fragment survives when lo <= noise < hi (lodDitherDiscard in utils.shader).
-// The intervals partition [0,1) across near / far / far2, so exactly one tier
-// draws each pixel and the switch dissolves instead of popping.  lo >= hi
-// means the tier is fully hidden (the vertex shader collapses it to a point).
-// Fade half-width comes from props.lod.z; 0 falls back to a hard switch.
+// The intervals partition [0,1) across near / far / far2 / impostor, so exactly
+// one tier draws each pixel and the switch dissolves instead of popping.
+// lo >= hi means the tier is fully hidden (the vertex shader collapses it to a
+// point).  Fade half-width comes from props.lod.z; 0 falls back to a hard
+// switch.  props.lod.w carries the mesh/impostor threshold (the old tree mesh
+// cull cap, 800 m): below it the mesh tiers behave exactly as before, above it
+// far2 collapses and the card tier draws the extended 800..1600 m ring.  0
+// (impostors off) leaves t3 at 0 so far2 keeps its old [0,t2) interval and the
+// card tier is empty.
 vec2 propsLodRange(float dist, float lodRole) {
     float s1 = sceneBuffer.props.lod.x;
     float s2 = sceneBuffer.props.lod.y;
+    float s3 = sceneBuffer.props.lod.w;
     float f  = max(sceneBuffer.props.lod.z, 1e-3);
     float t1 = clamp((dist - (s1 - f)) / (2.0 * f), 0.0, 1.0);  // 0 inner, 1 outer
     float t2 = clamp((dist - (s2 - f)) / (2.0 * f), 0.0, 1.0);
+    float t3 = (s3 > 0.0) ? clamp((dist - (s3 - f)) / (2.0 * f), 0.0, 1.0) : 0.0;
     if (lodRole < 0.5)      return vec2(t1, 1.0);  // near
     else if (lodRole < 1.5) return vec2(t2, t1);   // far
     else if (lodRole < 2.5) return vec2(0.0, 1.0); // no LOD
-    else if (lodRole < 3.5) return vec2(0.0, t2);  // far2
-    else                    return vec2(0.0, t1);  // far-only
+    else if (lodRole < 3.5) return vec2(t3, t2);   // far2
+    else if (lodRole < 4.5) return vec2(0.0, t1);  // far-only
+    else if (lodRole < 5.5) return vec2(0.0, t3);  // impostor card
+    else if (lodRole < 6.5) return vec2(t3, 1.0);  // mesh tier dies at the card switch
+    else                    return vec2(0.0, t2);  // far2 fallback (no atlas)
 }
 
 float cameraOccluderAlpha(uint entity) {

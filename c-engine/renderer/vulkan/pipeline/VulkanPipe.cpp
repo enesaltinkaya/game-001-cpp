@@ -265,8 +265,11 @@ if (info.clearColor1Enabled) {
 
     VkPipelineColorBlendAttachmentState attachementStates[4] = {};
     for (i32 i = 0, si = colorAttachementCount; i < si; i++) {
-        attachementStates[i].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                              VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        attachementStates[i].colorWriteMask =
+            (i == 1) ? static_cast<VkColorComponentFlags>(info.colorWriteMask2)
+                     : static_cast<VkColorComponentFlags>(
+                           VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT);
         // Only blend attachment 0 (sceneColor). G-buffer attachments (normals,
         // material) have vec2 outputs with undefined alpha — SRC_ALPHA blend
         // would zero them out.

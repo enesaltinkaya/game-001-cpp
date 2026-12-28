@@ -10,7 +10,19 @@ namespace engine {
 
 // Versions that participate in the cache key.  Bump when the channel layout
 // or the compressor settings change, so stale cache files are ignored.
-constexpr u32 kImpostorAtlasLayoutVersion     = 1u;
+// Layout 2: the normal channel stores an octahedral encoding (full-sphere
+// normals: the XY-only encoding lost the sign of Z, which mislit the foliage
+// cards on the side of the crown facing away from the bake view).
+// Layout 3: foliage leaf-card normals are stored unflipped (sky-facing), so a
+// card relights as a crown instead of a camera-facing billboard.
+// Layout 4: the bake renders the variant's lowest LOD mesh row (far2 for the
+// multi-LOD trees) instead of the near mesh, so the card silhouette matches the
+// far tier and the bake costs far2 triangles per view.
+// The near-only card mode (ENGINE_AZGAAR_IMPOSTOR_NEAR_ONLY_M) bakes the near
+// row instead: the bake source enters the cache key as the `;near` meta tag
+// and the `-near` filename suffix, not as a layout-version bump, so the
+// lowest-LOD-baked files of the standard tier stay valid.
+constexpr u32 kImpostorAtlasLayoutVersion     = 4u;
 constexpr u32 kImpostorAtlasCompressorVersion = 1u;
 
 // Per-tile border padding (px) replicated from the content edge at the base
@@ -33,7 +45,7 @@ struct ImpostorMipChain {
 };
 
 // The three CPU channel chains built from the GPU bake attachments (all
-// RGBA8): albedo RGB + coverage A, normal XY (encoded *0.5+0.5), depth R +
+// RGBA8): albedo RGB + coverage A, normal oct-encoded XY, depth R +
 // roughness G.
 struct ImpostorAtlasCpu {
     ImpostorMipChain albedo;
@@ -49,6 +61,11 @@ struct ImpostorAtlasCpu {
 u32 impostorTilePad(u32 tile);
 u32 impostorContentTile(u32 tile);
 u32 impostorLevelCount(u32 tile);
+
+// Expected uploaded channel bytes (sum of the three channels, including the
+// tile-local mips) for one preset.  Used by the budget admission check before
+// a bake starts, so a bake that cannot fit is never scheduled.
+u64 impostorEstimateAtlasBytes(u32 grid, u32 tile, bool compress);
 
 void impostorBuildAtlasCpu(const u8* albedoRgba,
                            const u8* normalRgba,
@@ -85,12 +102,15 @@ struct ImpostorCachePaths {
 };
 
 // Cache directory is `cache/trees/impostors/` next to the executable; filenames
-// are `<species>-<variant>-<grid>x<grid>@<tile>[-rgba]-<channel>.ktx2`.
+// are `<species>-<variant>-<grid>x<grid>@<tile>[-near][-rgba]-<channel>.ktx2`.
+// `nearBake` tags the atlas baked from the near LOD row (near-only mode) so it
+// never collides with the lowest-LOD-baked file of the same variant.
 void impostorCachePaths(u32 species,
                         u32 variant,
                         u32 grid,
                         u32 tile,
                         bool rgba,
+                        bool nearBake,
                         ImpostorCachePaths* out);
 
 void impostorMetaString(u32 generatorVersion,
@@ -98,6 +118,7 @@ void impostorMetaString(u32 generatorVersion,
                         u32 grid,
                         u32 tile,
                         bool rgba,
+                        bool nearBake,
                         char* out,
                         size_t outSize);
 

@@ -8,7 +8,7 @@
 // Writes the surface channels of one baked impostor atlas tile instead of a
 // lit colour (the draw-time relight happens later):
 //   attachment 0  albedo RGB + coverage A   (RGBA8_SRGB)
-//   attachment 1  object-space normal XY    (RGBA8_UNORM, xy*0.5+0.5, Z rebuilt at draw time)
+//   attachment 1  object-space normal XY    (RGBA8_UNORM, OctEncode(N) * 0.5 + 0.5)
 //   attachment 2  linear depth + roughness  (RGBA8_UNORM, R = depth, G = roughness)
 
 layout(location = 0) in vec3 inNormal;
@@ -31,6 +31,7 @@ layout(location = 0) out vec4 outAlbedoCoverage;  // albedo rgb, coverage a
 layout(location = 1) out vec4 outNormalXY;        // normal xy encoded (ba unused)
 layout(location = 2) out vec4 outDepthRoughness;  // depth r, roughness g (ba unused)
 
+#include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
 
 void main() {
@@ -49,12 +50,22 @@ void main() {
         albedo = inVertColor;
     }
 
+    // Foliage leaf cards are thin, two-sided surfaces whose authored normals
+    // point at the sky (ProcThreeTreeCard growCards).  Flipping them on the
+    // back face (which the mesh tier does for solid props) turns half a
+    // crown's normals downward and leaves the baked normal mosaic
+    // camera-facing, so the card would relight like a flat billboard and go
+    // dark when the camera faces away from the sun.  Keep the authored leaf
+    // normal on both sides; solids (bark / trunk: non-tintable vertex colour)
+    // keep the outward flip.
+    const float tintable =
+        step(0.99, min(inVertColor.r, min(inVertColor.g, inVertColor.b)));
     vec3 N = normalize(inNormal);
-    // The bake pipe is double-sided (like azgaar_props): store the outward
-    // normal of the visible surface on back faces.
-    if (!gl_FrontFacing) N = -N;
+    if (tintable < 0.5 && !gl_FrontFacing) N = -N;
 
-    vec2 enc = clamp(N.xy, vec2(-1.0), vec2(1.0)) * 0.5 + 0.5;
+    // Octahedral encoding keeps the full sphere (including the sign of Z) in
+    // two channels; the card fragment rebuilds the unit vector with OctDecode.
+    vec2 enc = clamp(OctEncode(N) * 0.5 + 0.5, vec2(0.0), vec2(1.0));
 
     outAlbedoCoverage = vec4(albedo, 1.0);
     outNormalXY       = vec4(enc, 0.0, 0.0);

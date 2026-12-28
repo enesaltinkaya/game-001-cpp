@@ -37,6 +37,18 @@ u32 impostorLevelCount(u32 tile) {
     return levels;
 }
 
+u64 impostorEstimateAtlasBytes(u32 grid, u32 tile, bool compress) {
+    const u32 levels = impostorLevelCount(tile);
+    u64 pixels       = 0;
+    for (u32 level = 0; level < levels; level++) {
+        const u64 w = static_cast<u64>(grid) * (tile >> level);
+        pixels += w * w;
+    }
+    // BC: BC7 albedo (1 B/px) + BC5 normal (1 B/px) + BC5 depth/rough (1 B/px).
+    // RGBA8 debug/fallback: RGBA8 (4 B/px) + RG8 (2 B/px) + RG8 (2 B/px).
+    return pixels * (compress ? 3ull : 8ull);
+}
+
 // Maps a tile pixel coordinate into the content region, replicating the edge
 // pixels into the padding border.
 static inline u32 impostorPadSource(u32 coord, u32 pad, u32 content) {
@@ -314,12 +326,13 @@ void impostorMetaString(u32 generatorVersion,
                         u32 grid,
                         u32 tile,
                         bool rgba,
+                        bool nearBake,
                         char* out,
                         size_t outSize) {
     if (!out || outSize == 0) return;
     snprintf(out,
              outSize,
-             "g%u;s%u;p%ux%u@%u;l%u;c%u;%s",
+             "g%u;s%u;p%ux%u@%u;l%u;c%u;%s%s",
              generatorVersion,
              seed,
              grid,
@@ -327,7 +340,8 @@ void impostorMetaString(u32 generatorVersion,
              tile,
              kImpostorAtlasLayoutVersion,
              kImpostorAtlasCompressorVersion,
-             rgba ? "rgba" : "bc");
+             rgba ? "rgba" : "bc",
+             nearBake ? ";near" : "");
 }
 
 void impostorCachePaths(u32 species,
@@ -335,6 +349,7 @@ void impostorCachePaths(u32 species,
                         u32 grid,
                         u32 tile,
                         bool rgba,
+                        bool nearBake,
                         ImpostorCachePaths* out) {
     if (!out) return;
     *out = ImpostorCachePaths{};
@@ -342,8 +357,15 @@ void impostorCachePaths(u32 species,
     snprintf(out->dir, sizeof(out->dir), "%strees%simpostors%s",
              utils::platform.cacheDirectory, sep, sep);
     char base[1024];
-    snprintf(base, sizeof(base), "%s%u-%u-%ux%u@%u%s",
-             out->dir, species, variant, grid, grid, tile, rgba ? "-rgba" : "");
+    snprintf(base, sizeof(base), "%s%u-%u-%ux%u@%u%s%s",
+             out->dir,
+             species,
+             variant,
+             grid,
+             grid,
+             tile,
+             nearBake ? "-near" : "",
+             rgba ? "-rgba" : "");
     snprintf(out->albedo, sizeof(out->albedo), "%s-albedo.ktx2", base);
     snprintf(out->normal, sizeof(out->normal), "%s-normal.ktx2", base);
     snprintf(out->depthRough, sizeof(out->depthRough), "%s-depth.ktx2", base);

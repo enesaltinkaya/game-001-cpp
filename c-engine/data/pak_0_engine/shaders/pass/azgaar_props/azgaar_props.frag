@@ -22,6 +22,12 @@ layout(location = 4) flat in uint inSpecies;
 layout(location = 5) flat in uint inTexId;   // texture-array index (0xFFFFFFFF = none)
 layout(location = 6) in vec3 inVertColor;    // per-part colour (white = tintable)
 layout(location = 7) flat in vec2 inLodRange; // dithered LOD survival interval
+layout(location = 8) flat in float inImpostorYaw; // impostor cards: instance yaw
+layout(location = 9)  flat in vec3  inImpostorViewDir; // unit camera dir, variant space
+layout(location = 10) in vec2       inImpostorQ;       // card-plane coord / radius
+layout(location = 11) flat in vec2  inImpostorTile;    // nearest baked tile (col, row)
+layout(location = 12) flat in vec2  inImpostorBlend;   // continuous (col, row) grid units
+layout(location = 13) flat in vec3  inImpostorTileDir; // nearest tile view dir (toward camera)
 
 layout(location = 0) out vec4 outColor;
 layout(location = 1) out vec2 outNormal;   // oct-encoded world normal (R16G16)
@@ -34,19 +40,10 @@ layout(location = 3) out vec4 outAlbedo;   // base albedo (R16G16B16A16)
 #include "../../includes/shadow.shader"
 #include "../../includes/forwardplus.shader"
 
-// Must match PropPushConstants in VulkanAzgaarPropsPass.cpp (std430).
-layout(push_constant) uniform PropPush {
-    vec4  boundsMin;      // xyz = local AABB min (metres)
-    vec4  boundsMax;      // xyz = local AABB max (metres)
-    float swayFactor;     // 0..1, how much this species sways
-    float lodRole;        // 0 near, 1 far, 2 always, 3 far2, 4 far-only
-    float playerPush;     // 0..1, reaction to the player brushing past
-    float mineralClarity; // crystal clarity (mineral material)
-    float mineralMetal;   // metalness factor
-    float mineralRough;   // roughness factor
-    uint  flags;          // PROPS_VARIANT_FLAG_* bits
-    uint  pad;            // std430 block alignment
-} pc;
+// PropPushConstants + impostor atlas helpers (shared with the card vertex
+// geometry and the card depth/velocity pre-pass, so tile UVs, tile bases and
+// the Bayer cutout rank stay identical across colour and velocity paths).
+#include "../../includes/impostor_atlas.shader"
 
 // ---------------------------------------------------------------------------
 // IBL sampling (envRotation rotates sample directions so the IBL stays in
@@ -111,6 +108,12 @@ void main() {
     // discard the same pixels).
     if (lodDitherDiscard(gl_FragCoord.xy, inLodRange)) discard;
 
+    // Impostor card tier (plans/proctree-impostors.md Phase 2): the card vertex
+    // shader (azgaar_props_impostor.vert) selects a baked view tile and the
+    // fragment samples the albedo / normal / depth+roughness atlases here
+    // instead of the mesh texture path below.
+    const bool isImpostor = pc.lodRole == PROPS_LOD_ROLE_IMPOSTOR;
+
     /* Jitter compensation for alpha-cutout: undo the UV shift caused by
      * the jittered projection so the discard boundary is pinned to the
      * same WORLD point every frame, regardless of jitter phase.  Without
@@ -118,7 +121,7 @@ void main() {
      * TAA would see the edge flicker.  Must match azgaar_props_depth.frag.
      * (Same technique as scene.frag / scene_depth.frag.) */
     vec2 cutUV = inUV;
-    if (inTexId != 0xFFFFFFFFu) {
+    if (!isImpostor && inTexId != 0xFFFFFFFFu) {
         vec2 jitterPx = -vec2(sceneBuffer.cameras[0].jitterX, sceneBuffer.cameras[0].jitterY)
                         * sceneBuffer.cameras[0].viewport;
         cutUV += dFdx(inUV) * jitterPx.x + dFdy(inUV) * jitterPx.y;
@@ -127,7 +130,7 @@ void main() {
     // Procedural flower alpha test (species 12): keep only a small central
     // disc of the unit-UV quad. Textured GLB flowers already carry their own
     // atlas cutouts, so they must use the texture alpha path below instead.
-    if (inSpecies == 12u && inTexId == 0xFFFFFFFFu) {
+    if (!isImpostor && inSpecies == 12u && inTexId == 0xFFFFFFFFu) {
         float d = length(cutUV - 0.5);
         if (d > 0.30) discard;
     }
@@ -146,42 +149,203 @@ void main() {
     // trunk keeps its own base-color texture (brown bark) as-is; for
     // untextured (procedural) parts the vertex color is the actual part
     // colour.
-    float tintable = step(0.99, min(inVertColor.r, min(inVertColor.g, inVertColor.b)));
     vec3 albedo;
-    if (inTexId != 0xFFFFFFFFu) {
-        /* Sample with the jitter-compensated UV so the colour and the
-         * alpha discard below agree on the world point. */
-        vec4 tex = texture(sampler2D(textures[nonuniformEXT(inTexId)],
-                                    samplers[SAMPLER_LINEAR]), cutUV);
-        // Tint only the tintable (white) parts; non-tintable parts (trunk)
-        // keep their own base-color texture (brown bark) unchanged.
-        vec3 tint = mix(vec3(1.0), inColor, tintable);
-        albedo = tint * tex.rgb;
-        // Alpha-masked textures (leaf / flower) discard transparent pixels.
-        // HARD test (frameIndex 0) + the UV jitter compensation above:
-        // the cutout boundary is pinned to the world point, so in a static
-        // scene it is frozen and TAA accumulates fully (a per-frame
-        // stochastic dither would instead make every boundary pixel flip
-        // between leaf and background, which the TAA's color rejection
-        // reads as a disocclusion and resets — full-canopy shimmer).
-        // Under motion the velocity buffer (which captures the wind sway)
-        // reprojects the edge to where it actually was, so the TAA only
-        // reacts at the genuinely moving edge.
-        if (stochasticAlphaDiscard(tex.a, 0.5, gl_FragCoord.xy, 0u))
-            discard;
+    vec3 N;
+    float impostorRoughness = 0.9;
+    // 1 for tintable foliage (white vertex colour), 0 for non-tintable parts.
+    // The mask also selects the unflipped relight normal for tree leaf cards,
+    // matching the impostor bake (azgaar_impostor_bake.frag keeps authored
+    // sky-facing foliage normals on both faces).
+    float tintable = 0.0;
+    if (isImpostor) {
+        // Screen-space mip gradients from the interpolated nearest-tile UV
+        // (tile origins are flat, so every tile UV has the same local
+        // derivative) and the inverse TAA-jitter shift that keeps the cutout
+        // boundary pinned to the same world point every frame.
+        vec2 gradX    = dFdx(inUV);
+        vec2 gradY    = dFdy(inUV);
+        vec2 jitterPx = -vec2(sceneBuffer.cameras[0].jitterX, sceneBuffer.cameras[0].jitterY)
+                        * sceneBuffer.cameras[0].viewport;
+        vec2 uvShift  = gradX * jitterPx.x + gradY * jitterPx.y;
+
+        vec3 camDir   = inImpostorViewDir;
+        vec3 camRight = abs(camDir.y) > 0.99999
+                            ? vec3(1.0, 0.0, 0.0)
+                            : normalize(cross(vec3(0.0, 1.0, 0.0), camDir));
+        vec3 camUp    = cross(camDir, camRight);
+        vec3 pointCam = camRight * inImpostorQ.x + camUp * inImpostorQ.y;
+
+        // Parallax: follow the eye ray through the nearest tile's baked depth
+        // field (depth is linear across the capture sphere; zE = 1 - 2*depth
+        // is the signed offset along the tile view direction, / radius).
+        float tShift    = 0.0;
+        float zFinal    = 0.0;
+        bool  haveDepth = false;
+        vec3  q3        = vec3(0.0);
+        float denom     = 1.0;
+        uint  steps     = min(pc.impostorParallaxSteps, 6u);
+        if (steps > 0u) {
+            vec3  tileDir = inImpostorTileDir;
+            vec3  bRight  = normalize(cross(vec3(0.0, 1.0, 0.0), tileDir));
+            vec3  bUp     = cross(tileDir, bRight);
+            vec3  v       = vec3(dot(camDir, bRight), dot(camDir, bUp),
+                                 dot(camDir, tileDir));
+            denom         = max(0.35, v.z);
+            q3            = vec3(dot(pointCam, bRight), dot(pointCam, bUp),
+                                 dot(pointCam, tileDir));
+            vec2  probe   = q3.xy;
+            for (uint s = 0u; s < steps; s++) {
+                vec2 pf = clamp(vec2(0.5 + 0.5 * probe.x, 0.5 - 0.5 * probe.y),
+                                vec2(0.0), vec2(1.0));
+                vec2 uv = impostorTileUV(inImpostorTile, pf) + uvShift;
+                float cov = textureGrad(
+                    sampler2D(textures[nonuniformEXT(pc.impostorAlbedo)], samplers[SAMPLER_LINEAR]),
+                    uv, gradX, gradY).a;
+                if (cov <= 0.05) break;
+                float dep = textureGrad(
+                    sampler2D(textures[nonuniformEXT(pc.impostorDepth)], samplers[SAMPLER_LINEAR]),
+                    uv, gradX, gradY).r;
+                float zE = 1.0 - 2.0 * dep;
+                zFinal    = zE;
+                haveDepth = true;
+                float t   = (zE - q3.z) / denom;
+                vec2 next = q3.xy + v.xy * t;
+                if (s > 0u) {
+                    if (length(next - probe) * 0.5 * float(pc.impostorTile) < 0.5) {
+                        probe = next;
+                        break;
+                    }
+                    next = mix(probe, next, 0.65);
+                }
+                probe = next;
+            }
+        }
+        if (haveDepth) tShift = clamp((zFinal - q3.z) / denom, -1.0, 1.0);
+
+        // Surface hit point along the eye ray (variant-local, / radius).  All
+        // tile taps project this same 3D point onto their capture basis.
+        vec3 hit   = pointCam + camDir * tShift;
+        vec3 albPremul = vec3(0.0);
+        vec3 nSum  = vec3(0.0);
+        float cov  = 0.0;
+        float roughSum = 0.0;
+
+        if ((pc.impostorFlags & 1u) != 0u) {
+            // Bilinear frame blend across the four surrounding tiles, weighted
+            // by coverage so transparent background texels do not darken the
+            // albedo, normals or depth.
+            float grid   = float(pc.impostorGrid);
+            vec2  bc     = inImpostorBlend;
+            float c0     = floor(bc.x);
+            float fx     = bc.x - c0;
+            float c0m    = mod(c0, grid);
+            float c1m    = mod(c0m + 1.0, grid);
+            float r0     = clamp(floor(bc.y), 0.0, grid - 1.0);
+            float fy     = clamp(bc.y - r0, 0.0, 1.0);
+            float r1     = min(r0 + 1.0, grid - 1.0);
+            if (r1 == r0) fy = 0.0;
+            float w[4]  = {(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy),
+                           (1.0 - fx) * fy, fx * fy};
+            vec2  tc[4] = {vec2(c0m, r0), vec2(c1m, r0), vec2(c0m, r1), vec2(c1m, r1)};
+            for (int i = 0; i < 4; i++) {
+                if (w[i] <= 0.0001) continue;
+                vec2 frac = clamp(impostorTileFrac(tc[i], hit), vec2(0.0), vec2(1.0));
+                vec2 uv   = impostorTileUV(tc[i], frac) + uvShift;
+                vec4 a = textureGrad(
+                    sampler2D(textures[nonuniformEXT(pc.impostorAlbedo)], samplers[SAMPLER_LINEAR]),
+                    uv, gradX, gradY);
+                if (a.a <= 0.0) continue;
+                vec3 n = OctDecode(textureGrad(
+                    sampler2D(textures[nonuniformEXT(pc.impostorNormal)], samplers[SAMPLER_LINEAR]),
+                    uv, gradX, gradY).xy * 2.0 - 1.0);
+                vec2 dr = textureGrad(
+                    sampler2D(textures[nonuniformEXT(pc.impostorDepth)], samplers[SAMPLER_LINEAR]),
+                    uv, gradX, gradY).rg;
+                float weight = w[i] * a.a;
+                albPremul += a.rgb * weight;
+                nSum      += n * weight;
+                roughSum  += dr.y * weight;
+                cov       += weight;
+            }
+        } else {
+            vec2 frac = clamp(impostorTileFrac(inImpostorTile, hit), vec2(0.0), vec2(1.0));
+            vec2 uv   = impostorTileUV(inImpostorTile, frac) + uvShift;
+            vec4 a = textureGrad(
+                sampler2D(textures[nonuniformEXT(pc.impostorAlbedo)], samplers[SAMPLER_LINEAR]),
+                uv, gradX, gradY);
+            if (a.a > 0.0) {
+                vec3 n = OctDecode(textureGrad(
+                    sampler2D(textures[nonuniformEXT(pc.impostorNormal)], samplers[SAMPLER_LINEAR]),
+                    uv, gradX, gradY).xy * 2.0 - 1.0);
+                vec2 dr = textureGrad(
+                    sampler2D(textures[nonuniformEXT(pc.impostorDepth)], samplers[SAMPLER_LINEAR]),
+                    uv, gradX, gradY).rg;
+                float weight = a.a;
+                albPremul = a.rgb * weight;
+                nSum      = n * weight;
+                roughSum  = dr.y * weight;
+                cov       = weight;
+            }
+        }
+        if (cov <= 0.0) discard;
+
+        // Card alpha dither: a 4x4 ordered/Bayer threshold spreads the
+        // coverage cutout over a narrow band so the blended silhouette
+        // resolves smoothly instead of switching hard per texel (screen-
+        // anchored, so it is stable under TAA).
+        vec2  px   = floor(gl_FragCoord.xy);
+        float rank = 4.0 * impostorBayer2(px) + impostorBayer2(floor(px * 0.5));
+        float cutoff = float(pc.impostorCutoffMilli) / 1000.0;
+        float dither = float(pc.impostorDitherMilli) / 1000.0;
+        float threshold = clamp(cutoff + dither * ((rank + 0.5) / 16.0 - 0.5),
+                                0.005, 0.995);
+        if (cov < threshold) discard;
+
+        albedo = clamp(albPremul / cov, vec3(0.0), vec3(1.0)) * inColor;
+        vec3 nLocal = normalize(nSum + vec3(0.0, 1e-6, 0.0));
+        float cy = cos(inImpostorYaw);
+        float sy = sin(inImpostorYaw);
+        N = normalize(vec3(cy * nLocal.x + sy * nLocal.z,
+                           nLocal.y,
+                           -sy * nLocal.x + cy * nLocal.z));
+        impostorRoughness = roughSum / cov;
     } else {
-        // Procedural (no texture): tintable parts get the biome tint,
-        // non-tintable parts keep their baked vertex color.
-        albedo = mix(inVertColor, inColor, tintable);
+        tintable = step(0.99, min(inVertColor.r, min(inVertColor.g, inVertColor.b)));
+        if (inTexId != 0xFFFFFFFFu) {
+            /* Sample with the jitter-compensated UV so the colour and the
+             * alpha discard below agree on the world point. */
+            vec4 tex = texture(sampler2D(textures[nonuniformEXT(inTexId)],
+                                        samplers[SAMPLER_LINEAR]), cutUV);
+            // Tint only the tintable (white) parts; non-tintable parts (trunk)
+            // keep their own base-color texture (brown bark) unchanged.
+            vec3 tint = mix(vec3(1.0), inColor, tintable);
+            albedo = tint * tex.rgb;
+            // Alpha-masked textures (leaf / flower) discard transparent pixels.
+            // HARD test (frameIndex 0) + the UV jitter compensation above:
+            // the cutout boundary is pinned to the world point, so in a static
+            // scene it is frozen and TAA accumulates fully (a per-frame
+            // stochastic dither would instead make every boundary pixel flip
+            // between leaf and background, which the TAA's color rejection
+            // reads as a disocclusion and resets — full-canopy shimmer).
+            // Under motion the velocity buffer (which captures the wind sway)
+            // reprojects the edge to where it actually was, so the TAA only
+            // reacts at the genuinely moving edge.
+            if (stochasticAlphaDiscard(tex.a, 0.5, gl_FragCoord.xy, 0u))
+                discard;
+        } else {
+            // Procedural (no texture): tintable parts get the biome tint,
+            // non-tintable parts keep their baked vertex color.
+            albedo = mix(inVertColor, inColor, tintable);
+        }
+
+        N = normalize(inNormal);
+        // The props pipe renders double-sided (noCull), so back faces must
+        // store the OUTWARD normal of the visible surface (matches the scene
+        // pass).  Without this the G-buffer keeps the front-face normal on
+        // back faces, which breaks normal-based consumers (decal GROUND_ONLY
+        // check, SSR, ...).
+        if (!gl_FrontFacing) N = -N;
     }
-
-
-    vec3 N = normalize(inNormal);
-    // The props pipe renders double-sided (noCull), so back faces must store
-    // the OUTWARD normal of the visible surface (matches the scene pass).
-    // Without this the G-buffer keeps the front-face normal on back faces,
-    // which breaks normal-based consumers (decal GROUND_ONLY check, SSR, ...).
-    if (!gl_FrontFacing) N = -N;
     // Thin double-sided vegetation (grass cards, reed blades, palm fronds,
     // flower heads — species 0/6/9/12, see AzgaarPropSpecies in
     // c-game/game/azgaar/AzgaarProps.h): both faces of a blade face the sky,
@@ -189,11 +353,25 @@ void main() {
     // a down-facing normal (NdotL == 0) and render half of every tuft
     // near-black; light those species with the stored (unflipped) normal on
     // both sides.  Closed solids keep the flipped normal so slab undersides
-    // (roof undersides, canopy bottoms) stay unsunlit.
+    // (roof undersides, canopy bottoms) stay unsunlit.  An impostor card's
+    // baked normal is the relight normal for the captured view, so it is used
+    // as-is on both faces of the card.
+    // Tintable tree leaf cards take the same unflipped authored normal: the
+    // impostor bake stores it sky-facing on both faces (layout v4), so the
+    // mesh tier must relight with it too or the near mesh reads darker than
+    // the card at the impostor switch.  Non-tintable parts (trunk / bark)
+    // keep the outward flip.
+    const bool treeLeafCard =
+        tintable > 0.5 &&
+        (inSpecies == 1u || inSpecies == 2u || inSpecies == 3u || inSpecies == 4u ||
+         inSpecies == 5u || inSpecies == 8u || inSpecies == 27u || inSpecies == 28u);
     vec3 Nlight =
-        (inSpecies == 0u || inSpecies == 6u || inSpecies == 9u || inSpecies == 12u)
-            ? normalize(inNormal)
-            : N;
+        isImpostor
+            ? N
+            : (treeLeafCard || inSpecies == 0u || inSpecies == 6u || inSpecies == 9u ||
+               inSpecies == 12u)
+                  ? normalize(inNormal)
+                  : N;
     vec3 V = normalize(sceneBuffer.cameras[0].position.xyz - inWorldPos);
 
     vec3 sunDir   = normalize(-sceneBuffer.directionalLight.direction.xyz);
@@ -221,11 +399,19 @@ void main() {
     // exactly.  Dead tree (8) is bare bark, so it is excluded too.
     // Tuned against the reference screenshot; see plans/eztree-port.md §9.
     bool   isCanopy       = (inSpecies >= 1u && inSpecies <= 6u) || inSpecies == 10u ||
-                            inSpecies == 29u;  // shrub far LOD
-    const float kCanopySunGain   = 2.1;  // restores the sun the norm-division costs
+                            inSpecies == 29u ||  // shrub far LOD
+                            inSpecies == 27u || inSpecies == 28u;  // far2 LOD tiers
+    // Restores the sun the norm-division costs, then scaled down from 2.1 to
+    // 1.4 because tintable leaf cards now relight with the unflipped sky-facing
+    // normal on both faces (same as the impostor bake), which recovers the
+    // back-face sun the old flip removed.
+    const float kCanopySunGain   = 1.4;
     const vec3  kCanopySunTint   = vec3(1.0, 0.90, 0.70);  // the reference's warm sun
     const float kCanopyShadowLift = 0.6;  // stop the crown self-shadowing to black
-    const vec3  kCanopyAmbientTint = vec3(1.0, 0.95, 0.62);  // warm the fill
+    // Warmed from (1.0, 0.95, 0.62): with the unflipped leaf normals both faces
+    // sample sky ambient, so the fill is bluer than before; pull the blue back
+    // to keep the tuned canopy warmth (reference R-B ~ +48).
+    const vec3  kCanopyAmbientTint = vec3(1.0, 0.95, 0.35);  // warm the fill
     if (isCanopy) sunColor *= kCanopySunTint * kCanopySunGain;
 
     float NdotL = max(dot(Nlight, sunDir), 0.0);
@@ -361,7 +547,8 @@ void main() {
     // Vegetation is matte: high roughness, no metal.  Minerals carry their
     // look's roughness/metalness so SSR and the composite see them.  alphaMask
     // = 1 because leaf/flower textures are alpha-masked (FSR reactive mask).
-    outMaterial = vec4(isMineral ? mineralRoughness : 0.9,
+    outMaterial = vec4(isMineral ? mineralRoughness
+                                 : (isImpostor ? clamp(impostorRoughness, 0.04, 1.0) : 0.9),
                        isMineral ? mineralMetallic : 0.0,
                        1.0, 0.0);  // .a = ground flag: props (grass/trees) are not ground, so GROUND_ONLY decals don't paint onto canopies
     outAlbedo   = vec4(albedo, 0.0);

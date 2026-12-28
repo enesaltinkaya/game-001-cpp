@@ -322,7 +322,16 @@ namespace engine {
     }
 
     void sdlWindowSystemUpdateDimensions(void) {
-        SDL_GetWindowSize(window.sdlWindowHandle, &window.width, &window.height);
+        int width  = 0;
+        int height = 0;
+        if (!SDL_GetWindowSizeInPixels(window.sdlWindowHandle, &width, &height)) {
+            SDL_GetWindowSize(window.sdlWindowHandle, &width, &height);
+        }
+        window.width  = width;
+        window.height = height;
+        if (width > 0 && height > 0) {
+            window.ratio = static_cast<float>(width) / static_cast<float>(height);
+        }
     }
 
     void sdlWindowSystemWarpCenter(void) {
@@ -643,9 +652,13 @@ namespace engine {
                 input.gamepadButtonReleased[event.gbutton.button] = 1;
             }
 
-            if (event.type == SDL_EVENT_WINDOW_RESIZED) {
-                SDL_GetWindowSize(window.sdlWindowHandle, &window.width, &window.height);
-                window.ratio = static_cast<float>(window.width) / static_cast<float>(window.height);
+            // Fullscreen transitions can report only a pixel-size change.
+            if (event.type == SDL_EVENT_WINDOW_RESIZED ||
+                event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                event.type == SDL_EVENT_WINDOW_RESTORED ||
+                event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN ||
+                event.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN) {
+                sdlWindowSystemUpdateDimensions();
                 utils::signalEmit("windowResized", nullptr);
             }
 
@@ -666,6 +679,26 @@ namespace engine {
 
         if (input.alt && input.pressed == KEY_E) {
             engineStop();
+        }
+
+        if (getenv("ENGINE_FULLSCREEN_TEST")) {
+            static double started = utils::millies();
+            static int step = 0;
+            double elapsed = utils::millies() - started;
+            if (step == 0 && elapsed > 6000) {
+                step = 1;
+                utils::info("FULLSCREEN_TEST: enter");
+                sdlWindowSystemToggleFullscreen(1);
+            } else if (step == 1 && elapsed > 12000) {
+                step = 2;
+                utils::info("FULLSCREEN_TEST: exit window=%dx%d render=%dx%d",
+                            window.width, window.height, window.renderWidth, window.renderHeight);
+                sdlWindowSystemToggleFullscreen(0);
+            } else if (step == 2 && elapsed > 18000) {
+                step = 3;
+                utils::info("FULLSCREEN_TEST: settled window=%dx%d render=%dx%d",
+                            window.width, window.height, window.renderWidth, window.renderHeight);
+            }
         }
     }
 

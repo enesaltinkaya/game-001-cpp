@@ -31,7 +31,7 @@ typedef struct CameraUbo {
     float prevJitterX;
     float prevJitterY;
     float _pad0[2];
-    float _pad1[4];
+    vec4 prevRenderLocation;  /* previous frame's renderLocation (card motion vectors) */
     float _pad2[4];
 } CameraUbo;
 

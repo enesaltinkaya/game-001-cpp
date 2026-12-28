@@ -33,10 +33,29 @@ static VulkanBuffer lightGridBuffer;
 static VulkanBuffer lightIndexBuffer;
 static char         buffersReady;
 static u32          allocatedTileCount;
+static u32          gridTileCountX;
+static u32          gridTileCountY;
+
+static void publishGridLayout(u32 tileCountX, u32 tileCountY) {
+    vulkanResourceSetLightBuffers(lightGridBuffer.address,
+                                  lightIndexBuffer.address,
+                                  tileCountX,
+                                  tileCountY);
+    gridTileCountX = tileCountX;
+    gridTileCountY = tileCountY;
+}
 
 static void createBuffers(u32 tileCountX, u32 tileCountY) {
     u32 tileCount = tileCountX * tileCountY;
-    if (buffersReady && allocatedTileCount >= tileCount) return;
+    if (buffersReady && allocatedTileCount >= tileCount) {
+        /* The allocation can be larger than the current viewport. Keep using
+         * that capacity, but publish the current row stride as well: the
+         * compute pass and fragment shaders must index the same grid layout. */
+        if (gridTileCountX != tileCountX || gridTileCountY != tileCountY) {
+            publishGridLayout(tileCountX, tileCountY);
+        }
+        return;
+    }
 
     if (buffersReady) {
         vulkanDestroyBuffer(&lightGridBuffer,  NULL);
@@ -62,10 +81,7 @@ static void createBuffers(u32 tileCountX, u32 tileCountY) {
     /* Upload addresses so all shaders can reach them via AddressBuffer. The
      * grid layout travels with them: the forward+ traversal indexes the grid
      * with these numbers, never with one re-derived from the live viewport. */
-    vulkanResourceSetLightBuffers(lightGridBuffer.address,
-                                  lightIndexBuffer.address,
-                                  tileCountX,
-                                  tileCountY);
+    publishGridLayout(tileCountX, tileCountY);
     buffersReady       = 1;
     allocatedTileCount = tileCount;
 
@@ -163,6 +179,8 @@ void VulkanLightCullingPass::removed() {
         lightIndexBuffer   = VulkanBuffer{};
         buffersReady       = 0;
         allocatedTileCount = 0;
+        gridTileCountX     = 0;
+        gridTileCountY     = 0;
     }
 }
 }  // namespace engine

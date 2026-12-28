@@ -32,13 +32,22 @@ layout(push_constant) uniform PropPush {
     vec4  boundsMin;  // xyz = local AABB min (metres)
     vec4  boundsMax;  // xyz = local AABB max (metres)
     float swayFactor; // 0..1, how much this species sways
-    float  lodRole;    // 0 near, 1 far, 2 always, 3 far2, 4 far-only
+    float  lodRole;    // PROPS_LOD_ROLE_* (globalset.shader)
     float playerPush; // 0..1, reaction to the player brushing past (0 = trees)
     float mineralClarity; // crystal clarity (fragment mineral material)
     float mineralMetal;   // metalness factor
     float mineralRough;   // roughness factor
     uint  flags;          // PROPS_VARIANT_FLAG_* bits
-    uint  pad;            // std430 block alignment
+    uint  impostorAlbedo; // impostor atlas texture ids (0xFFFFFFFF = no atlas)
+    uint  impostorNormal;
+    uint  impostorDepth;
+    uint  impostorGrid;   // views per axis
+    uint  impostorTile;   // tile size in pixels
+    uint  impostorFlags;  // bit0 = bilinear frame blend
+    uint  impostorParallaxSteps; // 0 = off
+    uint  cascadeIndex;   // shadow card pass only (unused here)
+    uint  impostorCutoffMilli;
+    uint  impostorDitherMilli;
 } pc;
 
 layout(location = 0) out vec3 outWorldPos;
@@ -49,6 +58,12 @@ layout(location = 4) flat out uint outSpecies;
 layout(location = 5) flat out uint outTexId;
 layout(location = 6) out vec3 outVertColor;
 layout(location = 7) flat out vec2 outLodRange;  // dithered LOD survival interval
+layout(location = 8) flat out float outImpostorYaw; // impostor cards: instance yaw (0 on the mesh path)
+layout(location = 9)  flat out vec3  outImpostorViewDir;
+layout(location = 10) out vec2       outImpostorQ;
+layout(location = 11) flat out vec2  outImpostorTile;
+layout(location = 12) flat out vec2  outImpostorBlend;
+layout(location = 13) flat out vec3  outImpostorTileDir;
 
 void main() {
     // Dithered distance LOD cross-fade: propsLodRange returns the noise
@@ -116,4 +131,12 @@ void main() {
     outTexId    = inTexId;
     outVertColor = inVertColor;
     outLodRange = lodRange;
+    outImpostorYaw = 0.0;
+    // Impostor card interface (shared fragment shader): the mesh path never
+    // takes the card branch, so these are inert.
+    outImpostorViewDir   = vec3(0.0, 1.0, 0.0);
+    outImpostorQ         = vec2(0.0);
+    outImpostorTile      = vec2(0.0);
+    outImpostorBlend     = vec2(0.0);
+    outImpostorTileDir   = vec3(0.0, 1.0, 0.0);
 }

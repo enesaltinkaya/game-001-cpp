@@ -129,11 +129,13 @@ item->acquired,
                                              nullptr,
                                              &swapchainImageIndex);
 
-    /* VK_SUBOPTIMAL_KHR keeps working: the compositor stretches the old-extent
-     * image, which is what a window being dragged should look like until the
-     * size settles. Anything else means there is no image for this frame, so
-     * abort it here — the command buffer has not been begun yet, and
-     * vulkanCheckQueueError() has already raised the rebuild request. */
+    /* A suboptimal image is still valid for this frame, but the old extent must
+     * not remain cached after a fullscreen transition. Queue the rebuild for
+     * the next safe point; anything else means there is no image for this frame,
+     * so abort it here before the command buffer is begun. */
+    if (result == VK_SUBOPTIMAL_KHR) {
+        vulkanSwapchainRecreate();
+    }
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
         (void)vulkanCheckQueueError(result, "vkAcquireNextImageKHR");
         vulkan.skipFrame = true;

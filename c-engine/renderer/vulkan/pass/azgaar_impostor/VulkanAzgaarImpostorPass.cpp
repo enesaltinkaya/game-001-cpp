@@ -17,6 +17,7 @@
 #include "thread/Thread.h"
 #include "Utils.h"
 
+#include <algorithm>
 #include <atomic>
 #include <math.h>
 #include <stdio.h>
@@ -64,6 +65,14 @@ static u32 atlasGrid              = 0;
 static u32 atlasTile              = 0;
 static u32 debugImageSize         = 0;
 
+// Phase 4 lazy scheduling: synchronous render-thread work (cache decode +
+// upload, bake submit, readback copy, worker join) runs only while the frame's
+// budget is not spent, so a cold or warm boot never stalls a frame.  Env:
+//   ENGINE_AZGAAR_IMPOSTOR_FRAME_BUDGET_MS (default 2.0, 0 = one unit/frame)
+//   ENGINE_AZGAAR_IMPOSTOR_ENCODE_WORKERS (default 2, 1..8)
+static double impostorFrameBudgetMs    = 2.0;
+static u32    impostorMaxEncodeWorkers = 2;
+
 struct ImpostorRequest {
     u32  species          = 0;
     u32  variant          = 0;
@@ -73,10 +82,20 @@ struct ImpostorRequest {
     u32  generatorVersion = 0;
     u32  budgetMb         = 64;
     bool debugUncompressed = false;
+    bool blend            = false;
+    u32  parallaxSteps    = 0;
+    u32  cutoffMilli      = 350;
+    u32  ditherMilli      = 250;
+    u32  meshSpecies      = 0;     // mesh row rendered by the bake (0 = species)
+    bool bakeNearMesh     = false; // bake renders the near LOD row (cache key bit)
+    float priority        = 0.0f;  // metres to the camera, smaller = baked sooner
+    u64  seq              = 0;     // FIFO tie-break
+    u64  reqTick          = 0;     // LRU tick at request time (admission tie-break)
     char dumpPrefix[128]  = {};
 };
 
 static std::vector<ImpostorRequest> bakeRequests = {};
+static u64 requestSeqCounter = 0;
 static utils::Thread bakeRequestLock = {.mutex = PTHREAD_MUTEX_INITIALIZER};
 
 struct AtlasChannelUpload {
@@ -87,13 +106,19 @@ struct AtlasChannelUpload {
 
 // Resolved atlases + memory accounting (render thread only).
 static std::vector<ImpostorAtlasInfo> atlasRecords = {};
-static u64 atlasTotalBytes  = 0;
-static u64 atlasBudgetBytes = 64ull * 1024ull * 1024ull;
-static bool bcFallbackLogged = false;
+static u64 atlasTotalBytes    = 0;
+static u64 atlasReservedBytes = 0;  // expected bytes of in-flight bake jobs
+static u64 atlasBudgetBytes   = 64ull * 1024ull * 1024ull;
+static std::atomic<u64> atlasUseTick = {0};
+static bool bcFallbackLogged  = false;
+// Keys already warned as larger than the whole budget (the lazy scan re-requests
+// them while they are missing, so warn once per variant instead of every scan).
+static std::vector<u64> oversizedWarned = {};
 
 enum class ImpostorJobStage : u8 {
-    GpuBake = 0,
-    Encode  = 1,
+    GpuBake = 0,       // GPU bake submitted, waiting on its fence
+    EncodeQueued = 1,  // raw base copied, waiting for an encode worker slot
+    EncodeRunning = 2, // worker thread building CPU mips + encoding
 };
 
 struct ImpostorJob {
@@ -103,8 +128,12 @@ struct ImpostorJob {
     u32  pad                    = 0;
     u32  content                = 0;
     bool compress               = true;
+    bool cacheEnabled           = true;
     char meta[128]              = {};
     ImpostorCachePaths paths    = {};
+    float boundsMin[3]          = {};
+    float boundsMax[3]          = {};
+    u64  reservedBytes          = 0;
     double jobStartMs           = 0.0;
     ImpostorJobStage stage      = ImpostorJobStage::GpuBake;
 
@@ -116,19 +145,27 @@ struct ImpostorJob {
     u64  meshIndexCount         = 0;
     double submitMs             = 0.0;
 
-    // CPU encode phase
+    // CPU phase (worker thread): raw base copies from the bake attachments,
+    // tile-local mips, KTX2 encode and cache write.
+    std::vector<u8> srcAlbedo   = {};
+    std::vector<u8> srcNormal   = {};
+    std::vector<u8> srcDepthRough = {};
     ImpostorAtlasCpu cpu        = {};
     ImpostorChannelEncode channels[3] = {};
     utils::Thread* worker       = nullptr;
     std::atomic<bool> workerDone = {false};
     bool ok                     = false;
+    double buildMs              = 0.0;
     double encodeMs             = 0.0;
     double channelMs[3]         = {};
     u64 encodedBytes            = 0;
     bool cacheWriteFailed       = false;
 };
 
-static ImpostorJob* activeJob = nullptr;
+// At most one GPU bake at a time (all bakes share the atlas attachments).
+static ImpostorJob* gpuJob = nullptr;
+// GPU-done jobs waiting for / running a CPU encode worker.
+static std::vector<ImpostorJob*> encodeJobs = {};
 
 // ── Request queue (game thread -> render thread) ──────────────────────────
 
@@ -145,11 +182,44 @@ void vulkanAzgaarImpostorRequestBake(ImpostorBakeParams params) {
     req.generatorVersion = params.generatorVersion;
     req.budgetMb = params.budgetMb == 0u ? 64u : params.budgetMb;
     req.debugUncompressed = params.debugUncompressed;
+    req.blend = params.blend;
+    req.parallaxSteps = params.parallaxSteps > 6u ? 6u : params.parallaxSteps;
+    req.cutoffMilli = params.cutoffMilli;
+    req.ditherMilli = params.ditherMilli;
+    req.meshSpecies = params.meshSpecies;
+    req.bakeNearMesh = params.bakeNearMesh;
+    req.priority    = params.priority;
+    req.reqTick     = atlasUseTick.load(std::memory_order_relaxed);
     if (params.dumpPrefix && *params.dumpPrefix) {
         snprintf(req.dumpPrefix, sizeof(req.dumpPrefix), "%s", params.dumpPrefix);
     }
     utils::threadLock(&bakeRequestLock);
-    bakeRequests.push_back(req);
+    // One queued request per (species, variant, preset): keep the nearest
+    // distance and the first sequence number, refresh the cache identity.
+    bool merged = false;
+    for (ImpostorRequest& queued : bakeRequests) {
+        if (queued.species == req.species && queued.variant == req.variant &&
+            queued.grid == req.grid && queued.tile == req.tile) {
+            if (req.priority < queued.priority) queued.priority = req.priority;
+            queued.reqTick           = req.reqTick;
+            queued.seed              = req.seed;
+            queued.generatorVersion  = req.generatorVersion;
+            queued.budgetMb          = req.budgetMb;
+            queued.debugUncompressed = req.debugUncompressed;
+            queued.blend             = req.blend;
+            queued.parallaxSteps     = req.parallaxSteps;
+            queued.cutoffMilli       = req.cutoffMilli;
+            queued.ditherMilli       = req.ditherMilli;
+            queued.meshSpecies       = req.meshSpecies;
+            queued.bakeNearMesh      = req.bakeNearMesh;
+            merged                   = true;
+            break;
+        }
+    }
+    if (!merged) {
+        req.seq = ++requestSeqCounter;
+        bakeRequests.push_back(req);
+    }
     utils::threadUnlock(&bakeRequestLock);
 }
 
@@ -367,10 +437,124 @@ static void bakeViewProjection(vec3 center,
 
 // ── Atlas registry + memory accounting ────────────────────────────────────
 
+static i32 findAtlasRecord(u32 species, u32 variant) {
+    for (u32 i = 0; i < atlasRecords.size(); i++) {
+        if (atlasRecords[i].species == species && atlasRecords[i].variant == variant) {
+            return static_cast<i32>(i);
+        }
+    }
+    return -1;
+}
+
+// Detaches and frees a record's three channel textures.  The bindless pool
+// entries are re-pointed at the engine dummy and the device is drained first,
+// so no in-flight frame can sample the images after they are freed.  Rare path
+// (only under budget pressure or on a world/seed change).
+static void destroyRecordTextures(ImpostorAtlasInfo& rec) {
+    const u32 ids[3] = {rec.albedoTextureId, rec.normalTextureId, rec.depthRoughTextureId};
+    Texture* textures[3] = {nullptr, nullptr, nullptr};
+    bool any = false;
+    for (u32 c = 0; c < 3; c++) {
+        if (ids[c] == 0xFFFFFFFFu) continue;
+        textures[c] = textureManagerDetach(ids[c]);
+        if (textures[c]) any = true;
+    }
+    rec.albedoTextureId = rec.normalTextureId = rec.depthRoughTextureId = 0xFFFFFFFFu;
+    if (!any) return;
+    vulkanWaitIdle("impostor atlas evict");
+    for (u32 c = 0; c < 3; c++) {
+        Texture* tex = textures[c];
+        if (!tex) continue;
+        VulkanImage* img = static_cast<VulkanImage*>(tex->backendImg);
+        if (img && img->inPool) {
+            vulkanRetireSampledPoolEntry(img->sampledPoolIndex, &vulkanResources.dummyImage);
+            img->inPool = 0;
+        }
+        textureManagerFreeDetached(tex);
+    }
+}
+
+// Makes room for `bytes` of a new atlas.  Records that are strictly less
+// desirable than the request (farther from the camera, or the same distance
+// and older) are evicted farthest-first.  If only more desirable records could
+// make room, the request is refused and nothing is evicted.  Returns false when
+// the request cannot be admitted.
+static bool impostorMakeRoom(const ImpostorRequest& req, u64 bytes, u64 reqTick) {
+    if (bytes > atlasBudgetBytes) {
+        const u64 key = (static_cast<u64>(req.species) << 32) | req.variant;
+        bool warned   = false;
+        for (u64 k : oversizedWarned) {
+            if (k == key) {
+                warned = true;
+                break;
+            }
+        }
+        if (!warned) {
+            oversizedWarned.push_back(key);
+            utils::warn("impostor atlas: budget %llu B cannot hold s%u v%u (%llu B) - skipping",
+                        static_cast<unsigned long long>(atlasBudgetBytes),
+                        req.species, req.variant, static_cast<unsigned long long>(bytes));
+        }
+        return false;
+    }
+    const i32 existing = findAtlasRecord(req.species, req.variant);
+    const u64 oldBytes = existing >= 0 ? atlasRecords[static_cast<u32>(existing)].bytes : 0;
+    if (atlasTotalBytes - oldBytes + atlasReservedBytes + bytes <= atlasBudgetBytes) {
+        return true;
+    }
+
+    struct Candidate {
+        u32 species;
+        u32 variant;
+        float dist;
+        u64 tick;
+        u64 bytes;
+    };
+    std::vector<Candidate> cands;
+    u64 freeable = 0;
+    for (const ImpostorAtlasInfo& rec : atlasRecords) {
+        if (rec.species == req.species && rec.variant == req.variant) continue;
+        const bool worse = rec.lastDist > req.priority ||
+                           (rec.lastDist == req.priority && rec.lastUseTick < reqTick);
+        if (!worse) continue;
+        cands.push_back({rec.species, rec.variant, rec.lastDist, rec.lastUseTick, rec.bytes});
+        freeable += rec.bytes;
+    }
+    const u64 excess =
+        atlasTotalBytes - oldBytes + atlasReservedBytes + bytes - atlasBudgetBytes;
+    if (freeable < excess) return false;
+
+    std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.dist != b.dist) return a.dist > b.dist;  // farthest from the camera first
+        return a.tick < b.tick;                        // then least recently used
+    });
+    u64 freed = 0;
+    for (const Candidate& cand : cands) {
+        if (freed >= excess) break;
+        const i32 idx = findAtlasRecord(cand.species, cand.variant);
+        if (idx < 0) continue;
+        ImpostorAtlasInfo& victim = atlasRecords[static_cast<u32>(idx)];
+        utils::info("impostor atlas: evict s%u v%u (%.0f m, tick %llu, %llu B) "
+                    "for s%u v%u (%.0f m)",
+                    victim.species, victim.variant,
+                    static_cast<double>(victim.lastDist),
+                    static_cast<unsigned long long>(victim.lastUseTick),
+                    static_cast<unsigned long long>(victim.bytes),
+                    req.species, req.variant, static_cast<double>(req.priority));
+        destroyRecordTextures(victim);
+        atlasTotalBytes -= victim.bytes;
+        freed += victim.bytes;
+        atlasRecords.erase(atlasRecords.begin() + static_cast<u32>(idx));
+    }
+    return true;
+}
+
 static bool registerAtlas(const ImpostorRequest& req,
                           bool compressed,
                           u32 levels,
                           const AtlasChannelUpload channels[3],
+                          const float boundsMin[3],
+                          const float boundsMax[3],
                           ImpostorAtlasInfo* outInfo) {
     if (!outInfo) return false;
     *outInfo = ImpostorAtlasInfo{};
@@ -378,16 +562,7 @@ static bool registerAtlas(const ImpostorRequest& req,
     const u64 bytes = channels[0].dataBytes + channels[1].dataBytes +
                       channels[2].dataBytes;
 
-    i32 existing = -1;
-    for (u32 i = 0; i < atlasRecords.size(); i++) {
-        if (atlasRecords[i].species == req.species &&
-            atlasRecords[i].variant == req.variant &&
-            atlasRecords[i].grid == req.grid &&
-            atlasRecords[i].tile == req.tile) {
-            existing = static_cast<i32>(i);
-            break;
-        }
-    }
+    const i32 existing = findAtlasRecord(req.species, req.variant);
     const u64 oldBytes = existing >= 0 ? atlasRecords[static_cast<u32>(existing)].bytes : 0;
     if (atlasTotalBytes - oldBytes + bytes > atlasBudgetBytes) {
         utils::warn("impostor atlas: budget exceeded for s%u v%u %ux%u@%u "
@@ -399,16 +574,27 @@ static bool registerAtlas(const ImpostorRequest& req,
         return false;
     }
 
+    // Replace a stale record (different seed/generator version): drop its
+    // textures first so the same names can be uploaded fresh.
+    if (existing >= 0) {
+        ImpostorAtlasInfo& old = atlasRecords[static_cast<u32>(existing)];
+        destroyRecordTextures(old);
+        atlasTotalBytes -= oldBytes;
+        atlasRecords.erase(atlasRecords.begin() + static_cast<u32>(existing));
+    }
+
     char preset[32];
     snprintf(preset, sizeof(preset), "%ux%u@%u", req.grid, req.grid, req.tile);
     const char* mode = compressed ? "bc" : "rgba";
     const char* channelNames[3] = {"albedo", "normal", "depth"};
     Texture* textures[3] = {};
+    bool uploadOk = true;
     for (u32 c = 0; c < 3; c++) {
         if (!channels[c].bytes || channels[c].size == 0 || channels[c].dataBytes == 0) {
             utils::warn("impostor atlas: empty %s channel for s%u v%u %s",
                         channelNames[c], req.species, req.variant, preset);
-            return false;
+            uploadOk = false;
+            break;
         }
         char name[256];
         snprintf(name, sizeof(name), "impostor/%u/%u/%s/%s/%s",
@@ -417,8 +603,17 @@ static bool registerAtlas(const ImpostorRequest& req,
                                             channels[c].size, "ktx2", false, false);
         if (!textures[c] || textures[c]->id < 0) {
             utils::warn("impostor atlas: texture upload failed for %s", name);
-            return false;
+            uploadOk = false;
+            break;
         }
+    }
+    if (!uploadOk) {
+        for (u32 c = 0; c < 3; c++) {
+            if (!textures[c]) continue;
+            Texture* tex = textureManagerDetach(static_cast<u32>(textures[c]->id));
+            if (tex) textureManagerFreeDetached(tex);
+        }
+        return false;
     }
 
     ImpostorAtlasInfo info = {};
@@ -432,13 +627,20 @@ static bool registerAtlas(const ImpostorRequest& req,
     info.depthRoughTextureId = static_cast<u32>(textures[2]->id);
     info.bytes      = bytes;
     info.compressed = compressed;
-
-    if (existing >= 0) {
-        atlasTotalBytes -= oldBytes;
-        atlasRecords[static_cast<u32>(existing)] = info;
-    } else {
-        atlasRecords.push_back(info);
+    info.blend      = req.blend;
+    info.parallaxSteps = req.parallaxSteps;
+    info.cutoffMilli = req.cutoffMilli;
+    info.ditherMilli = req.ditherMilli;
+    for (u32 c = 0; c < 3; c++) {
+        info.boundsMin[c] = boundsMin[c];
+        info.boundsMax[c] = boundsMax[c];
     }
+    info.seed             = req.seed;
+    info.generatorVersion = req.generatorVersion;
+    info.lastDist         = req.priority;
+    info.lastUseTick      = atlasUseTick.load(std::memory_order_relaxed);
+
+    atlasRecords.push_back(info);
     atlasTotalBytes += bytes;
     *outInfo = info;
 
@@ -465,13 +667,18 @@ u64 vulkanAzgaarImpostorBudgetBytes(void) {
 
 bool vulkanAzgaarImpostorGetAtlas(u32 species, u32 variant, ImpostorAtlasInfo* out) {
     if (!out) return false;
-    for (const ImpostorAtlasInfo& info : atlasRecords) {
-        if (info.species == species && info.variant == variant) {
-            *out = info;
-            return true;
-        }
+    const i32 idx = findAtlasRecord(species, variant);
+    if (idx < 0) return false;
+    *out = atlasRecords[static_cast<u32>(idx)];
+    return true;
+}
+
+void vulkanAzgaarImpostorTouchAtlas(u32 species, u32 variant) {
+    const i32 idx = findAtlasRecord(species, variant);
+    if (idx >= 0) {
+        atlasRecords[static_cast<u32>(idx)].lastUseTick =
+            atlasUseTick.load(std::memory_order_relaxed);
     }
-    return false;
 }
 
 // ── Debug dumps (ENGINE_AZGAAR_IMPOSTOR_DEBUG) ────────────────────────────
@@ -615,6 +822,12 @@ static void impostorDumpUploaded(const ImpostorRequest& req,
 
 static void impostorDestroyJob(ImpostorJob* job) {
     if (!job) return;
+    if (job->reservedBytes) {
+        atlasReservedBytes = atlasReservedBytes >= job->reservedBytes
+                                 ? atlasReservedBytes - job->reservedBytes
+                                 : 0;
+        job->reservedBytes = 0;
+    }
     if (job->gpuCmd) {
         vulkanTransientFinish(job->gpuCmd);
         job->gpuCmd = nullptr;
@@ -632,14 +845,16 @@ static void impostorDestroyJob(ImpostorJob* job) {
 
 static bool impostorBeginGpuBake(ImpostorJob* job) {
     PropsVariantMesh mesh = {};
-    if (!vulkanAzgaarPropsGetVariantMesh(job->req.species, job->req.variant, &mesh)) {
-        utils::warn("impostor bake: variant species=%u variant=%u not found in the props mesh arena",
-                    job->req.species, job->req.variant);
+    const u32 meshSp      = job->req.meshSpecies ? job->req.meshSpecies : job->req.species;
+    if (!vulkanAzgaarPropsGetVariantMesh(meshSp, job->req.variant, &mesh)) {
+        utils::warn("impostor bake: variant species=%u (mesh row %u) variant=%u "
+                    "not found in the props mesh arena",
+                    job->req.species, meshSp, job->req.variant);
         return false;
     }
     if (!mesh.vbo || !mesh.ibo || mesh.indexCount == 0) {
-        utils::warn("impostor bake: variant species=%u variant=%u has an empty mesh row",
-                    job->req.species, job->req.variant);
+        utils::warn("impostor bake: variant species=%u (mesh row %u) variant=%u has an empty mesh row",
+                    job->req.species, meshSp, job->req.variant);
         return false;
     }
     if (!ensureAtlasImages(job->req.grid, job->req.tile)) return false;
@@ -663,12 +878,12 @@ static bool impostorBeginGpuBake(ImpostorJob* job) {
         return false;
     }
 
-    vec3 center = {(mesh.boundsMin[0] + mesh.boundsMax[0]) * 0.5f,
-                   (mesh.boundsMin[1] + mesh.boundsMax[1]) * 0.5f,
-                   (mesh.boundsMin[2] + mesh.boundsMax[2]) * 0.5f};
-    const float hx = (mesh.boundsMax[0] - mesh.boundsMin[0]) * 0.5f;
-    const float hy = (mesh.boundsMax[1] - mesh.boundsMin[1]) * 0.5f;
-    const float hz = (mesh.boundsMax[2] - mesh.boundsMin[2]) * 0.5f;
+    vec3 center = {(job->boundsMin[0] + job->boundsMax[0]) * 0.5f,
+                   (job->boundsMin[1] + job->boundsMax[1]) * 0.5f,
+                   (job->boundsMin[2] + job->boundsMax[2]) * 0.5f};
+    const float hx = (job->boundsMax[0] - job->boundsMin[0]) * 0.5f;
+    const float hy = (job->boundsMax[1] - job->boundsMin[1]) * 0.5f;
+    const float hz = (job->boundsMax[2] - job->boundsMin[2]) * 0.5f;
     float radius = sqrtf(hx * hx + hy * hy + hz * hz);
     if (radius < 1e-4f) radius = 1e-4f;
     radius *= 1.04f;  // keep the silhouettes off the tile border
@@ -744,7 +959,31 @@ static bool impostorBeginGpuBake(ImpostorJob* job) {
 
 static void* impostorEncodeThread(void* arg) {
     ImpostorJob* job = static_cast<ImpostorJob*>(arg);
-    const double t0  = utils::nanos();
+
+    // Tile-local mip build runs on the worker too (pure CPU, a few MB of
+    // pixels), so the render thread only pays the readback copy + upload.
+    const double buildStart = utils::nanos();
+    impostorBuildAtlasCpu(job->srcAlbedo.data(),
+                          job->srcNormal.data(),
+                          job->srcDepthRough.data(),
+                          job->req.grid,
+                          job->req.tile,
+                          &job->cpu);
+    job->buildMs = (utils::nanos() - buildStart) / MILLION;
+    std::vector<u8>().swap(job->srcAlbedo);
+    std::vector<u8>().swap(job->srcNormal);
+    std::vector<u8>().swap(job->srcDepthRough);
+
+    if (job->cpu.levels != job->levels || job->cpu.albedo.levels.empty()) {
+        utils::warn("impostor bake: CPU atlas build failed for s%u v%u",
+                    job->req.species, job->req.variant);
+        job->ok = false;
+        job->workerDone.store(true, std::memory_order_release);
+        return nullptr;
+    }
+    if (job->req.dumpPrefix[0]) impostorDumpRawAtlases(job);
+
+    const double t0 = utils::nanos();
     const ImpostorMipChain* chains[3] = {&job->cpu.albedo, &job->cpu.normal,
                                          &job->cpu.depthRough};
     const bool albedoFlags[3] = {true, false, false};
@@ -758,7 +997,8 @@ static void* impostorEncodeThread(void* arg) {
         job->channelMs[c] = ms;
         if (!ok) break;
         job->encodedBytes += job->channels[c].dataBytes;
-        if (!impostorCacheWriteChannel(paths[c], job->channels[c])) {
+        if (job->cacheEnabled &&
+            !impostorCacheWriteChannel(paths[c], job->channels[c])) {
             job->cacheWriteFailed = true;
         }
     }
@@ -768,14 +1008,31 @@ static void* impostorEncodeThread(void* arg) {
     return nullptr;
 }
 
-static bool impostorFinishGpuBake(ImpostorJob* job) {
+// Completes the GPU bake once its fence has signaled: copies the three raw
+// base attachments into job-owned vectors (bounded memcpy on the render
+// thread) and releases the readback buffers.  The CPU atlas + encode work then
+// runs on an encode worker.
+static bool impostorCopyGpuBake(ImpostorJob* job) {
     const double fenceMs = (utils::nanos() / MILLION) - job->jobStartMs;
 
     const u8* albedoPx = static_cast<const u8*>(job->rbAlbedo.vmaInfo.pMappedData);
     const u8* normalPx = static_cast<const u8*>(job->rbNormal.vmaInfo.pMappedData);
     const u8* depthPx  = static_cast<const u8*>(job->rbDepthRough.vmaInfo.pMappedData);
-    impostorBuildAtlasCpu(albedoPx, normalPx, depthPx,
-                          job->req.grid, job->req.tile, &job->cpu);
+    if (!albedoPx || !normalPx || !depthPx) {
+        utils::warn("impostor bake: readback mapping unavailable for s%u v%u",
+                    job->req.species, job->req.variant);
+        vulkanDestroyBuffer(&job->rbAlbedo, nullptr);
+        vulkanDestroyBuffer(&job->rbNormal, nullptr);
+        vulkanDestroyBuffer(&job->rbDepthRough, nullptr);
+        job->rbAlbedo     = VulkanBuffer{};
+        job->rbNormal     = VulkanBuffer{};
+        job->rbDepthRough = VulkanBuffer{};
+        return false;
+    }
+    const u64 rawBytes = static_cast<u64>(job->atlasSize) * job->atlasSize * 4ull;
+    job->srcAlbedo.assign(albedoPx, albedoPx + rawBytes);
+    job->srcNormal.assign(normalPx, normalPx + rawBytes);
+    job->srcDepthRough.assign(depthPx, depthPx + rawBytes);
 
     vulkanDestroyBuffer(&job->rbAlbedo, nullptr);
     vulkanDestroyBuffer(&job->rbNormal, nullptr);
@@ -784,12 +1041,6 @@ static bool impostorFinishGpuBake(ImpostorJob* job) {
     job->rbNormal     = VulkanBuffer{};
     job->rbDepthRough = VulkanBuffer{};
 
-    if (job->cpu.levels != job->levels || job->cpu.albedo.levels.empty()) {
-        utils::warn("impostor bake: CPU atlas build failed for s%u v%u",
-                    job->req.species, job->req.variant);
-        return false;
-    }
-
     utils::info("impostor bake: s%u v%u %ux%u @ %upx (%llu tris/view) submitted in %.2f ms, "
                 "fence + readback in %.2f ms, base %ux%u, %u mips",
                 job->req.species, job->req.variant,
@@ -797,41 +1048,45 @@ static bool impostorFinishGpuBake(ImpostorJob* job) {
                 static_cast<unsigned long long>(job->meshIndexCount / 3u),
                 job->submitMs, fenceMs,
                 job->atlasSize, job->atlasSize, job->levels);
-
-    if (job->req.dumpPrefix[0]) impostorDumpRawAtlases(job);
-
-    // Encode + cache write run on a worker thread so no frame stalls on CPU
-    // compression (UASTC encode of the three channel atlases).
-    job->workerDone.store(false, std::memory_order_release);
-    job->worker = utils::threadNew(impostorEncodeThread, job);
-    if (!job->worker) {
-        utils::warn("impostor encode: failed to start worker thread for s%u v%u",
-                    job->req.species, job->req.variant);
-        return false;
-    }
-    job->stage = ImpostorJobStage::Encode;
+    job->stage = ImpostorJobStage::EncodeQueued;
     return true;
 }
 
-static void impostorFinishEncode(ImpostorJob* job) {
+static void impostorResetWorker(ImpostorJob* job) {
+    if (!job->worker) return;
     utils::threadJoin(job->worker);
     utils::threadDestroy(job->worker);
     job->worker = nullptr;
+}
+
+static void impostorFinishEncodeJob(ImpostorJob* job) {
+    impostorResetWorker(job);
 
     if (!job->ok) {
         utils::warn("impostor encode: failed for s%u v%u", job->req.species, job->req.variant);
         return;
     }
 
-    if (job->cacheWriteFailed) {
-        utils::warn("impostor cache: one or more channel files could not be written under %s",
-                    job->paths.dir);
-    } else {
-        utils::info("impostor cache: wrote s%u v%u %ux%u@%u (%s, %llu B image data) under %s",
-                    job->req.species, job->req.variant,
-                    job->req.grid, job->req.grid, job->req.tile,
-                    job->compress ? "BC" : "RGBA8",
-                    static_cast<unsigned long long>(job->encodedBytes), job->paths.dir);
+    if (job->cacheEnabled) {
+        if (job->cacheWriteFailed) {
+            utils::warn("impostor cache: one or more channel files could not be written under %s",
+                        job->paths.dir);
+        } else {
+            utils::info("impostor cache: wrote s%u v%u %ux%u@%u (%s, %llu B image data) under %s",
+                        job->req.species, job->req.variant,
+                        job->req.grid, job->req.grid, job->req.tile,
+                        job->compress ? "BC" : "RGBA8",
+                        static_cast<unsigned long long>(job->encodedBytes), job->paths.dir);
+        }
+    }
+
+    // The admission check reserved this job's bytes at bake start; release the
+    // reservation before the upload registers the actual bytes.
+    if (job->reservedBytes) {
+        atlasReservedBytes = atlasReservedBytes >= job->reservedBytes
+                                 ? atlasReservedBytes - job->reservedBytes
+                                 : 0;
+        job->reservedBytes = 0;
     }
 
     AtlasChannelUpload uploads[3] = {
@@ -840,32 +1095,66 @@ static void impostorFinishEncode(ImpostorJob* job) {
         {job->channels[2].ktx2.data(), job->channels[2].ktx2.size(), job->channels[2].dataBytes},
     };
     ImpostorAtlasInfo info = {};
-    if (!registerAtlas(job->req, job->compress, job->levels, uploads, &info)) return;
+    if (!registerAtlas(job->req, job->compress, job->levels, uploads,
+                       job->boundsMin, job->boundsMax, &info)) return;
 
     const double totalMs = (utils::nanos() / MILLION) - job->jobStartMs;
     utils::info("impostor encode: s%u v%u %ux%u@%u %s albedo=%.2f ms normal=%.2f ms depth=%.2f ms, "
-                "worker %.2f ms, atlas %llu B",
+                "mips %.2f ms worker %.2f ms, atlas %llu B",
                 job->req.species, job->req.variant,
                 job->req.grid, job->req.grid, job->req.tile,
                 job->compress ? "BC7+BC5" : "RGBA8",
                 job->channelMs[0], job->channelMs[1], job->channelMs[2],
-                job->encodeMs,
+                job->buildMs, job->encodeMs,
                 static_cast<unsigned long long>(info.bytes));
-    utils::info("impostor cold boot: s%u v%u atlas ready in %.2f ms (bake %.2f ms, encode %.2f ms)",
+    utils::info("impostor cold boot: s%u v%u atlas ready in %.2f ms (bake %.2f ms, mips %.2f ms, encode %.2f ms)",
                 job->req.species, job->req.variant, totalMs,
-                job->submitMs, job->encodeMs);
+                job->submitMs, job->buildMs, job->encodeMs);
 
     impostorDumpUploaded(job->req, info, &job->cpu);
 }
 
-static void impostorStartJob(ImpostorRequest req) {
+// Handles one request: warm cache load + upload, or a new GPU bake.  Returns
+// false when the request must stay pending (a GPU bake is in flight and this
+// request misses the cache).
+static bool impostorStartRequest(const ImpostorRequest& req) {
     ImpostorJob* job = new ImpostorJob{};
     job->req         = req;
+    const char* cacheEnv = getenv("ENGINE_PROCTREE_CACHE");
+    // Match the game default: disk caching is opt-in.
+    job->cacheEnabled = cacheEnv &&
+                        (strcmp(cacheEnv, "1") == 0 ||
+                         strcmp(cacheEnv, "true") == 0 ||
+                         strcmp(cacheEnv, "on") == 0);
     job->jobStartMs  = utils::nanos() / MILLION;
     job->levels      = impostorLevelCount(req.tile);
     job->atlasSize   = req.grid * req.tile;
     job->pad         = impostorTilePad(req.tile);
     job->content     = req.tile - 2u * job->pad;
+
+    // The card framing uses the variant AABB the atlas is baked from; read it
+    // from the live props mesh arena (render thread) once, for both the warm
+    // cache path and the cold bake.  The bake renders the low LOD mesh row when
+    // one is given, falling back to the atlas species' own row.
+    PropsVariantMesh boundsMesh = {};
+    u32 meshSp                  = req.meshSpecies ? req.meshSpecies : req.species;
+    job->req.meshSpecies        = meshSp;
+    if (!vulkanAzgaarPropsGetVariantMesh(meshSp, req.variant, &boundsMesh)) {
+        if (meshSp != req.species) {
+            meshSp              = req.species;
+            job->req.meshSpecies = meshSp;
+        }
+        if (!vulkanAzgaarPropsGetVariantMesh(meshSp, req.variant, &boundsMesh)) {
+            utils::warn("impostor atlas: variant species=%u variant=%u has no mesh row - skipping",
+                        req.species, req.variant);
+            delete job;
+            return true;
+        }
+    }
+    for (u32 c = 0; c < 3; c++) {
+        job->boundsMin[c] = boundsMesh.boundsMin[c];
+        job->boundsMax[c] = boundsMesh.boundsMax[c];
+    }
 
     atlasBudgetBytes = static_cast<u64>(req.budgetMb) * 1024ull * 1024ull;
 
@@ -877,10 +1166,10 @@ static void impostorStartJob(ImpostorRequest req) {
     }
 
     impostorMetaString(req.generatorVersion, req.seed, req.grid, req.tile,
-                       !job->compress, job->meta, sizeof(job->meta));
+                       !job->compress, req.bakeNearMesh, job->meta, sizeof(job->meta));
     impostorCachePaths(req.species, req.variant, req.grid, req.tile,
-                       !job->compress, &job->paths);
-    utils::createDirectory(job->paths.dir);
+                       !job->compress, req.bakeNearMesh, &job->paths);
+    if (job->cacheEnabled) utils::createDirectory(job->paths.dir);
 
     ImpostorCacheExpect expect = {};
     expect.meta    = job->meta;
@@ -898,7 +1187,11 @@ static void impostorStartJob(ImpostorRequest req) {
     // Warm boot: valid cached KTX2 files skip both the bake and the encode.
     ImpostorCacheLoaded loaded = {};
     const double loadStart = utils::nanos();
-    if (impostorCacheLoad(job->paths, expect, &loaded)) {
+    if (job->cacheEnabled && impostorCacheLoad(job->paths, expect, &loaded)) {
+        if (!impostorMakeRoom(req, loaded.totalBytes, req.reqTick)) {
+            delete job;
+            return true;  // not admitted; the game re-requests it when nearer
+        }
         AtlasChannelUpload uploads[3] = {
             {loaded.albedo.bytes.data(), loaded.albedo.bytes.size(), loaded.albedo.dataBytes},
             {loaded.normal.bytes.data(), loaded.normal.bytes.size(), loaded.normal.dataBytes},
@@ -906,7 +1199,8 @@ static void impostorStartJob(ImpostorRequest req) {
              loaded.depthRough.dataBytes},
         };
         ImpostorAtlasInfo info = {};
-        if (registerAtlas(req, job->compress, job->levels, uploads, &info)) {
+        if (registerAtlas(req, job->compress, job->levels, uploads,
+                          job->boundsMin, job->boundsMax, &info)) {
             utils::info("impostor cache: hit s%u v%u %ux%u@%u (%s), %llu bytes loaded in %.2f ms "
                         "(warm boot: no bake, no encode)",
                         req.species, req.variant, req.grid, req.grid, req.tile,
@@ -916,23 +1210,72 @@ static void impostorStartJob(ImpostorRequest req) {
             impostorDumpUploaded(req, info, nullptr);
         }
         delete job;
-        return;
+        return true;
+    }
+
+    // Cold path: admit the estimated atlas bytes before baking so a request
+    // that cannot fit the budget never spends bake/encode work.
+    if (gpuJob) {
+        delete job;
+        return false;  // retry once the GPU bake slot frees
+    }
+    const u64 estimate = impostorEstimateAtlasBytes(req.grid, req.tile, job->compress);
+    if (!impostorMakeRoom(req, estimate, req.reqTick)) {
+        delete job;
+        return true;
     }
 
     utils::info("impostor atlas: cache miss s%u v%u %ux%u@%u (%s) - baking mesh",
                 req.species, req.variant, req.grid, req.grid, req.tile,
                 job->compress ? "BC" : "RGBA8");
 
+    job->reservedBytes = estimate;
+    atlasReservedBytes += estimate;
     if (!impostorBeginGpuBake(job)) {
         impostorDestroyJob(job);
-        return;
+        return true;
     }
-    activeJob = job;
+    gpuJob = job;
+    return true;
+}
+
+// True when a GPU bake or encode job is already running for this exact cache
+// identity (so a re-request from the lazy scan must not start a second job).
+static bool impostorJobInFlight(const ImpostorRequest& req) {
+    const auto matches = [&](const ImpostorJob* job) {
+        const ImpostorRequest& r = job->req;
+        return r.species == req.species && r.variant == req.variant &&
+               r.grid == req.grid && r.tile == req.tile && r.seed == req.seed &&
+               r.generatorVersion == req.generatorVersion &&
+               r.meshSpecies == req.meshSpecies && r.bakeNearMesh == req.bakeNearMesh;
+    };
+    if (gpuJob && matches(gpuJob)) return true;
+    for (const ImpostorJob* job : encodeJobs) {
+        if (matches(job)) return true;
+    }
+    return false;
 }
 
 // ── System callbacks ──────────────────────────────────────────────────────
 
 void VulkanAzgaarImpostorPass::added() {
+    // Phase 4 lazy scheduler limits (env read once at boot).
+    impostorFrameBudgetMs = 2.0;
+    if (const char* env = getenv("ENGINE_AZGAAR_IMPOSTOR_FRAME_BUDGET_MS")) {
+        if (*env) {
+            const double v       = atof(env);
+            impostorFrameBudgetMs = v < 0.0 ? 0.0 : v;
+        }
+    }
+    impostorMaxEncodeWorkers = 2;
+    if (const char* env = getenv("ENGINE_AZGAAR_IMPOSTOR_ENCODE_WORKERS")) {
+        if (*env) {
+            const long v = atol(env);
+            if (v > 0) impostorMaxEncodeWorkers = v > 8 ? 8u : static_cast<u32>(v);
+        }
+    }
+    utils::info("impostor: lazy scheduler %.2f ms/frame budget, %u encode worker(s)",
+                impostorFrameBudgetMs, impostorMaxEncodeWorkers);
     utils::signalSubscribe("swapchainCreated", swapchainCreated);
     recreatePipes();
 }
@@ -940,42 +1283,119 @@ void VulkanAzgaarImpostorPass::added() {
 void VulkanAzgaarImpostorPass::update() {
     if (vulkan.skipFrame) return;
 
-    // 1. Advance the active job (fence poll / worker poll).
-    if (activeJob) {
-        if (activeJob->gpuCmd) {
-            if (vkGetFenceStatus(vulkan.device, activeJob->gpuCmd->fence) != VK_SUCCESS) {
-                return;
+    const double frameStart = utils::nanos();
+    bool didWork            = false;
+    auto elapsedMs          = [&]() { return (utils::nanos() - frameStart) / MILLION; };
+    // Always do at least one unit per frame so progress is guaranteed even when
+    // a single cache load / upload exceeds the budget.
+    auto canSpend = [&]() { return !didWork || elapsedMs() < impostorFrameBudgetMs; };
+    // The tick advances at the end of the frame: a card touch from this frame's
+    // props pass and a request handled now share the same tick, so an atlas
+    // drawn this frame is never treated as older than an equally-distant request
+    // (no eviction thrash when the budget holds fewer atlases than are needed).
+
+    // 1. GPU bake fence poll (one bake at a time: all bakes share the atlas
+    //    attachments, so the next bake waits for this fence).
+    if (gpuJob && gpuJob->gpuCmd) {
+        if (vkGetFenceStatus(vulkan.device, gpuJob->gpuCmd->fence) == VK_SUCCESS) {
+            vulkanTransientFinish(gpuJob->gpuCmd);
+            gpuJob->gpuCmd = nullptr;
+            didWork        = true;
+            if (!impostorCopyGpuBake(gpuJob)) {
+                impostorDestroyJob(gpuJob);
+            } else {
+                encodeJobs.push_back(gpuJob);
             }
-            vulkanTransientFinish(activeJob->gpuCmd);
-            activeJob->gpuCmd = nullptr;
-            if (!impostorFinishGpuBake(activeJob)) {
-                impostorDestroyJob(activeJob);
-                activeJob = nullptr;
-            }
-            return;
+            gpuJob = nullptr;
         }
-        if (activeJob->worker &&
-            activeJob->workerDone.load(std::memory_order_acquire)) {
-            impostorFinishEncode(activeJob);
-            impostorDestroyJob(activeJob);
-            activeJob = nullptr;
-        }
-        return;
     }
 
-    // 2. Pop the next queued request.
-    ImpostorRequest req = {};
-    bool haveRequest    = false;
-    utils::threadLock(&bakeRequestLock);
-    if (!bakeRequests.empty()) {
-        req = bakeRequests.front();
-        bakeRequests.erase(bakeRequests.begin());
-        haveRequest = true;
+    // 2. Encode workers: start queued jobs up to the worker cap, poll finished
+    //    workers, and upload completed atlases within the frame budget.
+    u32 runningWorkers = 0;
+    for (ImpostorJob* job : encodeJobs) {
+        if (job->worker) runningWorkers++;
     }
-    utils::threadUnlock(&bakeRequestLock);
-    if (!haveRequest) return;
+    for (u32 i = 0; i < encodeJobs.size();) {
+        ImpostorJob* job = encodeJobs[i];
+        if (job->stage == ImpostorJobStage::EncodeQueued &&
+            runningWorkers < impostorMaxEncodeWorkers) {
+            job->workerDone.store(false, std::memory_order_release);
+            job->worker = utils::threadNew(impostorEncodeThread, job);
+            if (!job->worker) {
+                utils::warn("impostor encode: failed to start worker thread for s%u v%u",
+                            job->req.species, job->req.variant);
+                impostorDestroyJob(job);
+                encodeJobs.erase(encodeJobs.begin() + i);
+                continue;
+            }
+            job->stage = ImpostorJobStage::EncodeRunning;
+            runningWorkers++;
+        }
+        if (job->stage == ImpostorJobStage::EncodeRunning &&
+            job->workerDone.load(std::memory_order_acquire)) {
+            if (!canSpend()) break;
+            impostorFinishEncodeJob(job);
+            impostorDestroyJob(job);
+            encodeJobs.erase(encodeJobs.begin() + i);
+            didWork = true;
+            continue;
+        }
+        i++;
+    }
 
-    impostorStartJob(req);
+    // 3. Consume queued requests (cache loads / new GPU bakes) while the frame
+    //    budget allows; nearest camera distance first.
+    while (canSpend()) {
+        ImpostorRequest req = {};
+        utils::threadLock(&bakeRequestLock);
+        if (bakeRequests.empty()) {
+            utils::threadUnlock(&bakeRequestLock);
+            break;
+        }
+        u32 best = 0;
+        for (u32 i = 1; i < bakeRequests.size(); i++) {
+            const ImpostorRequest& a = bakeRequests[i];
+            const ImpostorRequest& b = bakeRequests[best];
+            if (a.priority < b.priority || (a.priority == b.priority && a.seq < b.seq)) {
+                best = i;
+            }
+        }
+        req = bakeRequests[best];
+        bakeRequests.erase(bakeRequests.begin() + best);
+        utils::threadUnlock(&bakeRequestLock);
+
+        // Already satisfied with the same cache identity?  Refresh its stamp.
+        const i32 existing = findAtlasRecord(req.species, req.variant);
+        if (existing >= 0) {
+            ImpostorAtlasInfo& rec = atlasRecords[static_cast<u32>(existing)];
+            if (rec.seed == req.seed && rec.generatorVersion == req.generatorVersion &&
+                rec.grid == req.grid && rec.tile == req.tile) {
+                rec.lastDist    = req.priority;
+                rec.lastUseTick = atlasUseTick.load(std::memory_order_relaxed);
+                didWork         = true;
+                continue;
+            }
+        }
+        // The lazy scan re-requests a variant until it is ready; drop the
+        // duplicate while its first bake/encode job is still in flight.
+        if (impostorJobInFlight(req)) {
+            didWork = true;
+            continue;
+        }
+
+        if (!impostorStartRequest(req)) {
+            // GPU bake slot busy: keep the request pending for a later frame.
+            utils::threadLock(&bakeRequestLock);
+            bakeRequests.push_back(req);
+            utils::threadUnlock(&bakeRequestLock);
+            break;
+        }
+        didWork = true;
+    }
+
+    atlasUseTick.store(atlasUseTick.load(std::memory_order_relaxed) + 1,
+                       std::memory_order_relaxed);
 }
 
 void VulkanAzgaarImpostorPass::removed() {
@@ -983,10 +1403,13 @@ void VulkanAzgaarImpostorPass::removed() {
     bakeRequests.clear();
     utils::threadUnlock(&bakeRequestLock);
 
-    if (activeJob) {
-        impostorDestroyJob(activeJob);
-        activeJob = nullptr;
+    if (gpuJob) {
+        impostorDestroyJob(gpuJob);
+        gpuJob = nullptr;
     }
+    for (ImpostorJob* job : encodeJobs) impostorDestroyJob(job);
+    encodeJobs.clear();
+
     destroyAtlasImages();
     if (bakePipe.pipe) {
         vulkanDestroyPipe(&bakePipe);
@@ -1001,7 +1424,10 @@ void VulkanAzgaarImpostorPass::removed() {
         debugPipeUnorm = VulkanPipe{};
     }
     atlasRecords.clear();
-    atlasTotalBytes = 0;
+    atlasTotalBytes    = 0;
+    atlasReservedBytes = 0;
+    oversizedWarned.clear();
+    atlasUseTick.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace engine

@@ -53,6 +53,10 @@ struct VulkanPipeInfo {
     VkFormat colorFormat2 = VK_FORMAT_UNDEFINED;
     VkFormat colorFormat3 = VK_FORMAT_UNDEFINED;
     VkFormat colorFormat4 = VK_FORMAT_UNDEFINED;
+    // Write mask for color attachment 2 (viewNormal in the depth prepass
+    // render pass).  Default is the normal RGBA mask; 0 lets a velocity-only
+    // prepass pipeline leave the background's view-normal untouched.
+    u32 colorWriteMask2 = 0xFu;
     VkFormat depthFormat = VK_FORMAT_UNDEFINED;
     vec4 clearColor1 = {};
     vec4 clearColor2 = {};

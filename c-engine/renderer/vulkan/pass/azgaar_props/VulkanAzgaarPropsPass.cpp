@@ -3,6 +3,7 @@
 #include "renderer/Renderer.h"
 #include "renderer/vulkan/Vulkan.h"
 #include "renderer/vulkan/command/VulkanCommand.h"
+#include "renderer/vulkan/pass/azgaar_impostor/VulkanAzgaarImpostorPass.h"
 #include "renderer/vulkan/pipeline/VulkanPipe.h"
 #include "renderer/vulkan/resources/VulkanFrameResources.h"
 #include "renderer/vulkan/resources/VulkanImage.h"
@@ -24,18 +25,41 @@ typedef struct PropPushConstants {
     float boundsMin[4]; // xyz = local AABB min (metres), w unused
     float boundsMax[4]; // xyz = local AABB max (metres), w unused
     float swayFactor;   // 0..1, how much this species sways in wind
-    float lodRole;      // 0 near, 1 far, 2 always, 3 far2, 4 far-only
+    float lodRole;      // PROPS_LOD_ROLE_* (globalset.shader)
     float playerPush;   // 0..1, reaction to the player brushing past (0 = trees)
     // Mineral / crystal material (see PROPS_VARIANT_FLAG_MINERAL).
     float mineralClarity; // 0..1 crystal clarity
     float mineralMetal;   // 0..1 metalness factor
     float mineralRough;   // 0..1 roughness factor
     u32   flags;          // PROPS_VARIANT_FLAG_* bits (fragment material branch)
-    u32   pad;            // std430 block rounds up to 16-byte alignment
+    // Impostor atlas (plans/proctree-impostors.md Phase 2): sampled only by the
+    // card draw path (lodRole == PROPS_LOD_ROLE_IMPOSTOR); the mesh path
+    // ignores them.  0xFFFFFFFF means "no atlas".
+    u32   impostorAlbedo;
+    u32   impostorNormal;
+    u32   impostorDepth;
+    u32   impostorGrid;   // views per axis
+    u32   impostorTile;   // tile size in pixels
+    u32   impostorFlags;  // bit0 = bilinear frame blend
+    u32   impostorParallaxSteps; // 0 = off
+    u32   cascadeIndex;   // shadow card pass only
+    u32   impostorCutoffMilli; // coverage cutout threshold, /1000
+    u32   impostorDitherMilli; // dither width around the cutoff, /1000
 } PropPushConstants;
-static_assert(sizeof(PropPushConstants) == 64, "PropPushConstants must be 64 bytes");
+static_assert(sizeof(PropPushConstants) == 100, "PropPushConstants must be 100 bytes");
 
-static PropPushConstants propsPushFromVariant(const PropVariantRange* v) {
+// PropVariantRange.lodRole values; keep in sync with PROPS_LOD_ROLE_* in
+// globalset.shader.
+#define PROPS_LOD_ROLE_NEAR             0.0f
+#define PROPS_LOD_ROLE_FAR              1.0f
+#define PROPS_LOD_ROLE_ALWAYS           2.0f
+#define PROPS_LOD_ROLE_FAR2             3.0f
+#define PROPS_LOD_ROLE_FAR_ONLY         4.0f
+#define PROPS_LOD_ROLE_IMPOSTOR         5.0f
+#define PROPS_LOD_ROLE_MESH_TO_IMPOSTOR 6.0f
+#define PROPS_LOD_ROLE_FAR2_FALLBACK    7.0f
+
+static PropPushConstants propsPushFromVariant(const PropVariantRange* v, float lodRole) {
     PropPushConstants pc = {};
     pc.boundsMin[0]       = v->boundsMin[0];
     pc.boundsMin[1]       = v->boundsMin[1];
@@ -46,12 +70,47 @@ static PropPushConstants propsPushFromVariant(const PropVariantRange* v) {
     pc.boundsMax[2]       = v->boundsMax[2];
     pc.boundsMax[3]       = 0.0f;
     pc.swayFactor         = v->swayFactor;
-    pc.lodRole            = (float)v->lodRole;
+    pc.lodRole            = lodRole;
     pc.playerPush         = v->playerPush;
     pc.mineralClarity     = v->mineralClarity;
     pc.mineralMetal       = v->mineralMetal;
     pc.mineralRough       = v->mineralRough;
     pc.flags              = v->flags;
+    pc.impostorAlbedo     = 0xFFFFFFFFu;
+    pc.impostorNormal     = 0xFFFFFFFFu;
+    pc.impostorDepth      = 0xFFFFFFFFu;
+    pc.impostorGrid       = 0;
+    pc.impostorTile       = 0;
+    pc.impostorFlags      = 0;
+    pc.impostorParallaxSteps = 0;
+    pc.cascadeIndex       = 0;
+    pc.impostorCutoffMilli = 500;
+    pc.impostorDitherMilli = 0;
+    return pc;
+}
+
+static PropPushConstants propsPushFromVariant(const PropVariantRange* v) {
+    return propsPushFromVariant(v, (float)v->lodRole);
+}
+
+// Impostor card push constants: the atlas bounds (the variant AABB the tile was
+// baked from) frame the card, so tile UVs map 1:1 onto the quad.
+static PropPushConstants propsCardPushFromVariant(const PropVariantRange* v,
+                                                  const ImpostorAtlasInfo& atlas) {
+    PropPushConstants pc = propsPushFromVariant(v, PROPS_LOD_ROLE_IMPOSTOR);
+    for (u32 c = 0; c < 3; c++) {
+        pc.boundsMin[c] = atlas.boundsMin[c];
+        pc.boundsMax[c] = atlas.boundsMax[c];
+    }
+    pc.impostorAlbedo = atlas.albedoTextureId;
+    pc.impostorNormal = atlas.normalTextureId;
+    pc.impostorDepth  = atlas.depthRoughTextureId;
+    pc.impostorGrid   = atlas.grid;
+    pc.impostorTile   = atlas.tile;
+    pc.impostorFlags  = atlas.blend ? 1u : 0u;
+    pc.impostorParallaxSteps = atlas.parallaxSteps;
+    pc.impostorCutoffMilli = atlas.cutoffMilli;
+    pc.impostorDitherMilli = atlas.ditherMilli;
     return pc;
 }
 
@@ -71,6 +130,9 @@ typedef struct PropShadowPushConstants {
 static VulkanPipe pipe;
 static VulkanPipe prepassPipe;
 static VulkanPipe shadowPipe;
+static VulkanPipe impostorPipe;
+static VulkanPipe impostorShadowPipe;
+static VulkanPipe impostorPrepassPipe;
 static bool pipeRecreated = false;
 
 // Merged species-mesh buffer (all species + variants concatenated; per-variant
@@ -122,6 +184,44 @@ static void retireMeshFlush(void) {
 // Per-(species, variant) metadata table (owned copy).
 static std::vector<PropVariantRange> variants;
 
+// ── Impostor card tiers (plans/proctree-impostors.md Phase 2) ───────────────
+// Tree rows whose per-tile instances feed a baked impostor atlas:
+//   27 CONIFER_FAR2   -> atlas baked from 1 CONIFER (near LOD)
+//   28 DECIDUOUS_FAR2 -> atlas baked from 3 DECIDUOUS
+//    5 ACACIA, 6 PALM, 8 DEAD_TREE -> atlas baked from themselves
+// (keep in sync with impostorAtlasSpecies() in game/azgaar/AzgaarProps.cpp).
+static u32 impostorAtlasSpecies(u32 species) {
+    switch (species) {
+        case 27: return 1;  // CONIFER_FAR2   -> CONIFER
+        case 28: return 3;  // DECIDUOUS_FAR2 -> DECIDUOUS
+        case 5:
+        case 6:
+        case 8:
+            return species;
+        default:
+            return 0xFFFFFFFFu;
+    }
+}
+
+// Per-row atlas resolution, refreshed once per frame in preUpdate() (parallel
+// to `variants`).
+static std::vector<ImpostorAtlasInfo> rowAtlas = {};
+static std::vector<u8> rowHasAtlas = {};
+
+static void refreshRowAtlases(void) {
+    rowAtlas.assign(variants.size(), ImpostorAtlasInfo{});
+    rowHasAtlas.assign(variants.size(), 0);
+    for (u32 i = 0; i < variants.size(); i++) {
+        const u32 src = impostorAtlasSpecies(variants[i].species);
+        if (src == 0xFFFFFFFFu) continue;
+        ImpostorAtlasInfo info = {};
+        if (vulkanAzgaarImpostorGetAtlas(src, variants[i].variant, &info)) {
+            rowAtlas[i]    = info;
+            rowHasAtlas[i] = 1;
+        }
+    }
+}
+
 // Direct (species, variant) -> variants[] row lookup, rebuilt whenever the
 // table is replaced.  The render loop resolves one row per range; the linear
 // scan this replaces cost ~86 comparisons per range per pass on a props scene
@@ -138,6 +238,53 @@ static void rebuildVariantLookup(void) {
             variantLookup[v.species * kPropLookupVariants + v.variant] = (i32)i;
         }
     }
+}
+
+// Card-tier row that covers a near mesh row's variant: the far2 twin of the
+// two-LOD trees (conifer 1 -> 27, deciduous 3 -> 28).  -1 for rows no card
+// covers (shrubs, single-tier trees).
+static i32 cardRowForNearRow(const PropVariantRange* v) {
+    u32 cardSp = 0u;
+    if (v->species == 1u) cardSp = 27u;
+    else if (v->species == 3u) cardSp = 28u;
+    else return -1;
+    if (cardSp >= kPropLookupSpecies || v->variant >= kPropLookupVariants ||
+        variantLookup.size() != kPropLookupSpecies * kPropLookupVariants) {
+        return -1;
+    }
+    return variantLookup[cardSp * kPropLookupVariants + v->variant];
+}
+
+// Mesh-tier lodRole for a variant row, adjusted for the impostor switch:
+//  - far2 rows (role 3, [t3,t2)) hand their far ring over to the card tier;
+//    without a ready atlas they keep the old far2 interval [0,t2) (role 7) so
+//    a variant never vanishes past the switch.
+//  - single-tier rows (role 2, always visible) that get a card die at the
+//    impostor switch instead (role 6, [t3,1)).
+//  - near-only mode (card switch inside the far2 tier, see
+//    ENGINE_AZGAAR_IMPOSTOR_NEAR_ONLY_M): the far and far2 mesh rows never draw
+//    (the far2 instances still feed the cards), a near tree row dies at the
+//    card switch once its card atlas is loaded, and stays an always-visible
+//    mesh (fallback) until then.
+static float meshLodRoleForRow(const PropVariantRange* v, bool hasAtlas, bool nearOnly) {
+    if (nearOnly) {
+        if (v->lodRole == 0u) {
+            const i32 crow = cardRowForNearRow(v);
+            if (crow < 0) return (float)v->lodRole;  // shrubs keep their tiers
+            const bool covered = static_cast<u32>(crow) < rowHasAtlas.size() &&
+                                 rowHasAtlas[static_cast<u32>(crow)] != 0;
+            return covered ? PROPS_LOD_ROLE_MESH_TO_IMPOSTOR : PROPS_LOD_ROLE_ALWAYS;
+        }
+        if (v->lodRole == 1u || v->lodRole == 3u) {
+            // The card switch sits below the far2 switch, so [t3,t2) is empty
+            // everywhere: the mesh collapses in the vertex shader.
+            return PROPS_LOD_ROLE_FAR2;
+        }
+        return (float)v->lodRole;
+    }
+    if (v->lodRole == 3u) return hasAtlas ? PROPS_LOD_ROLE_FAR2 : PROPS_LOD_ROLE_FAR2_FALLBACK;
+    if (v->lodRole == 2u && hasAtlas) return PROPS_LOD_ROLE_MESH_TO_IMPOSTOR;
+    return (float)v->lodRole;
 }
 
 // Per-tile GPU instance buffers (one entry per resident props tile).
@@ -235,6 +382,7 @@ static bool enabled = true; // master switch (vulkanAzgaarPropsSetEnabled)
 // every 600 frames per pass, to see how many ranges / draws the props cost.
 struct PropsDrawStats {
     u64 ranges = 0, drawn = 0, instances = 0, triangles = 0, tiles = 0, tileTotal = 0;
+    u64 cardInstances = 0, cardTriangles = 0; // impostor card draws (colour pass)
     u64 spTri[32] = {};
     u64 spInst[32] = {};
 };
@@ -257,6 +405,8 @@ static void propsStatsLogSlot(u32 slot, const char* label, const PropsDrawStats&
     drawStats[slot].triangles += frame.triangles;
     drawStats[slot].tiles += frame.tiles;
     drawStats[slot].tileTotal += frame.tileTotal;
+    drawStats[slot].cardInstances += frame.cardInstances;
+    drawStats[slot].cardTriangles += frame.cardTriangles;
     for (u32 s = 0; s < 32; s++) {
         statSpTri[slot][s] += frame.spTri[s];
         statSpInst[slot][s] += frame.spInst[s];
@@ -264,14 +414,15 @@ static void propsStatsLogSlot(u32 slot, const char* label, const PropsDrawStats&
     frames[slot]++;
     if (frames[slot] == 600) {
         const PropsDrawStats& s = drawStats[slot];
-        utils::info("props-stats %-8s gpuTiles=%llu drawnTiles=%llu ranges=%llu drawn=%llu instances=%llu tris=%llu",
+        utils::info("props-stats %-8s gpuTiles=%llu drawnTiles=%llu ranges=%llu drawn=%llu instances=%llu tris=%llu cards=%llu",
                     label,
                     (unsigned long long)(s.tileTotal / 600u),
                     (unsigned long long)(s.tiles / 600u),
                     (unsigned long long)(s.ranges / 600u),
                     (unsigned long long)(s.drawn / 600u),
                     (unsigned long long)(s.instances / 600u),
-                    (unsigned long long)(s.triangles / 600u));
+                    (unsigned long long)(s.triangles / 600u),
+                    (unsigned long long)(s.cardInstances / 600u));
         if (slot == 0) {
             for (u32 sp = 0; sp < 32; sp++) {
                 if (statSpTri[slot][sp] == 0) continue;
@@ -341,11 +492,41 @@ static VkVertexInputAttributeDescription shadowAttrs[] = { // only what azgaar_p
     {.location = 4, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 16},
     {.location = 6, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 32},
 };
+// Impostor card vertex input: instance attributes only.  The quad corners come
+// from gl_VertexIndex (non-indexed draw), so no mesh attribute is read; binding
+// 0 stays declared so the pass' mesh vertex buffer bind stays valid.
+static VkVertexInputAttributeDescription impostorAttrs[] = {
+    {.location = 2, .binding = 1, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
+    {.location = 3, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 12},
+    {.location = 4, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 16},
+    {.location = 5, .binding = 1, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 20},
+    {.location = 6, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 32},
+    {.location = 7, .binding = 1, .format = VK_FORMAT_R32_UINT, .offset = 36},
+};
+
+static VkVertexInputAttributeDescription impostorShadowAttrs[] = {
+    {.location = 2, .binding = 1, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
+    {.location = 3, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 12},
+    {.location = 4, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 16},
+    {.location = 6, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 32},
+};
+// Impostor card depth/velocity prepass: instance attributes only (corners from
+// gl_VertexIndex), no mesh texture colour needed.
+static VkVertexInputAttributeDescription impostorDepthAttrs[] = {
+    {.location = 2, .binding = 1, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
+    {.location = 3, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 12},
+    {.location = 4, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 16},
+    {.location = 6, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 32},
+    {.location = 7, .binding = 1, .format = VK_FORMAT_R32_UINT, .offset = 36},
+};
 
 static void recreatePipelines(void) {
     if (pipe.pipe) vulkanDestroyPipe(&pipe);
     if (prepassPipe.pipe) vulkanDestroyPipe(&prepassPipe);
     if (shadowPipe.pipe) vulkanDestroyPipe(&shadowPipe);
+    if (impostorPipe.pipe) vulkanDestroyPipe(&impostorPipe);
+    if (impostorShadowPipe.pipe) vulkanDestroyPipe(&impostorShadowPipe);
+    if (impostorPrepassPipe.pipe) vulkanDestroyPipe(&impostorPrepassPipe);
 
     // Opaque, depth-write on (like the terrain pass) so props occlude against
     // and are occluded by the heightmap terrain.  Scene colour + depth +
@@ -426,6 +607,80 @@ static void recreatePipelines(void) {
         .vertexAttributeCount    = 7,
         .vertexBindings          = vertexBindings,
         .vertexBindingCount      = 2);
+
+    // Impostor card pipe (plans/proctree-impostors.md Phase 2): one instanced
+    // quad per impostor range, drawn over the same per-tile instance buffer as
+    // the far2 mesh tier.  Shares azgaar_props.frag, whose lodRole ==
+    // PROPS_LOD_ROLE_IMPOSTOR branch samples the baked atlases and relights
+    // them with the shared props lighting, so only the vertex shader and the
+    // vertex input differ (instance attributes only, corners from
+    // gl_VertexIndex).  Same colour/depth state as the mesh pipe.
+    impostorPipe = vulkanCreatePipe(
+        .name                 = "azgaar_props_impostor",
+        .vs                   = "shaders/pass/azgaar_props/spv/azgaar_props_impostor.vert.spv",
+        .fs                   = "shaders/pass/azgaar_props/spv/azgaar_props.frag.spv",
+        .colorFormat1         = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .colorFormat2         = VK_FORMAT_R16G16_SFLOAT,
+        .colorFormat3         = VK_FORMAT_R8G8B8A8_UNORM,
+        .colorFormat4         = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .depthFormat          = VK_FORMAT_D32_SFLOAT,
+        .noCull               = 1, // billboard card: keep it double-sided
+        .blend                = 0, // opaque: cutout is an alpha discard, not blending
+        .clearColor1          = {0, 0, 0, 0}, .clearColor1Enabled = 0,
+        .clearColor2          = {0, 0, 0, 0}, .clearColor2Enabled = 0,
+        .clearColor3          = {0, 0, 0, 0}, .clearColor3Enabled = 0,
+        .clearColor4          = {0, 0, 0, 0}, .clearColor4Enabled = 0,
+        .clearDepth           = {0, 0}, .clearDepthEnabled = 0,
+        .vertexAttributes     = impostorAttrs,
+        .vertexAttributeCount = 6,
+        .vertexBindings       = vertexBindings,
+        .vertexBindingCount   = 2);
+
+    // Impostor card shadow pipe (plans/proctree-impostors.md Phase 3): casts
+    // the card tier into the CSM cascades over the same instance buffer the
+    // colour card uses.  Mirrors the shadow pipe's reverse-Z setup; the
+    // fragment alpha-tests the baked atlas coverage and the dithered LOD
+    // interval, so the card shadow dissolves where the far2 mesh shadow takes
+    // over.  Instance attributes only (corners from gl_VertexIndex).
+    impostorShadowPipe = vulkanCreatePipe(
+        .name                    = "azgaar_props_impostor_shadow",
+        .vs                      = "shaders/pass/azgaar_props/spv/azgaar_props_impostor_shadow.vert.spv",
+        .fs                      = "shaders/pass/azgaar_props/spv/azgaar_props_impostor_shadow.frag.spv",
+        .depthFormat             = VK_FORMAT_D32_SFLOAT,
+        .clearDepth              = {1.0f, 0},
+        .clearDepthEnabled       = 1,
+        .depthClamp              = 1,
+        .noCull                  = 1,
+        .depthCompareOp          = VK_COMPARE_OP_LESS_OR_EQUAL,
+        .depthBiasEnable         = 1,
+        .depthBiasConstantFactor = 0.0f,
+        .depthBiasSlopeFactor    = 0.8f,
+        .depthBiasClamp          = 0.0f,
+        .vertexAttributes        = impostorShadowAttrs,
+        .vertexAttributeCount    = 4,
+        .vertexBindings          = vertexBindings,
+        .vertexBindingCount      = 2);
+
+    // Impostor card depth/velocity pre-pass pipe: writes the card's own motion
+    // vector into the shared velocity attachment (TAA / FSR / DittoSR).  The
+    // view-normal attachment write is masked off (colorWriteMask2 = 0) and the
+    // depth test does not write depth, so contact shadow / HiZ / AO keep seeing
+    // the background surface behind the card, exactly as before.
+    impostorPrepassPipe = vulkanCreatePipe(
+        .name                 = "azgaar_props_impostor_depth_prepass",
+        .vs                   = "shaders/pass/azgaar_props/spv/azgaar_props_impostor_depth.vert.spv",
+        .fs                   = "shaders/pass/azgaar_props/spv/azgaar_props_impostor_depth.frag.spv",
+        .colorFormat1         = VK_FORMAT_R16G16_SFLOAT,
+        .colorFormat2         = VK_FORMAT_R16G16_SNORM,
+        .colorWriteMask2      = 0,
+        .depthFormat          = VK_FORMAT_D32_SFLOAT,
+        .noCull               = 1,
+        .depthTestOnly        = 1,
+        .depthCompareOp       = VK_COMPARE_OP_GREATER_OR_EQUAL,
+        .vertexAttributes     = impostorDepthAttrs,
+        .vertexAttributeCount = 5,
+        .vertexBindings       = vertexBindings,
+        .vertexBindingCount   = 2);
     pipeRecreated = true;
 }
 
@@ -906,6 +1161,54 @@ static bool rangeOutsideFrustum(const PropTileRange* range, const vec4* planes) 
     return aabbOutsideFrustum(rmin, rmax, (vec4*)planes);
 }
 
+// Nearest / farthest squared XZ distance from the camera to a range AABB,
+// matching the shader's per-instance `length(inPos.xz - camera.position.xz)`
+// LOD test.  Returns false when the range AABB is unavailable (all zero), in
+// which case the caller must not gate the draw on distance.
+static bool rangeXzDistSq(const PropTileRange* range,
+                          const float camPos[3],
+                          float* outNearSq,
+                          float* outFarSq) {
+    const float a0 = range->aabb[0], a1 = range->aabb[1], a2 = range->aabb[2];
+    const float a3 = range->aabb[3], a4 = range->aabb[4], a5 = range->aabb[5];
+    if (a0 == 0.0f && a1 == 0.0f && a2 == 0.0f && a3 == 0.0f && a4 == 0.0f && a5 == 0.0f)
+        return false;
+    const float dnx = camPos[0] < a0 ? a0 - camPos[0] : (camPos[0] > a3 ? camPos[0] - a3 : 0.0f);
+    const float dnz = camPos[2] < a2 ? a2 - camPos[2] : (camPos[2] > a5 ? camPos[2] - a5 : 0.0f);
+    *outNearSq = dnx * dnx + dnz * dnz;
+    const float fx0 = fabsf(camPos[0] - a0), fx1 = fabsf(camPos[0] - a3);
+    const float fz0 = fabsf(camPos[2] - a2), fz1 = fabsf(camPos[2] - a5);
+    const float fdx = fx0 > fx1 ? fx0 : fx1;
+    const float fdz = fz0 > fz1 ? fz0 : fz1;
+    *outFarSq = fdx * fdx + fdz * fdz;
+    return true;
+}
+
+// Impostor switch distance band helpers: the far2 mesh tier is only visible
+// inside [0, s3 + fade) and the card tier only outside [s3 - fade, inf), so a
+// range that lies wholly on the other side can be skipped on the CPU instead
+// of dispatching its vertices to collapse in the vertex shader.
+struct ImpostorBand {
+    bool  active   = false;
+    // Card switch inside the far2 tier (ENGINE_AZGAAR_IMPOSTOR_NEAR_ONLY_M):
+    // near mesh + cards only, the far / far2 mesh tiers never draw.
+    bool  nearOnly = false;
+    float nearSq   = 0.0f;  // (s3 - fade)^2
+    float farSq    = 0.0f;  // (s3 + fade)^2
+};
+static ImpostorBand impostorBandFromPropsData(const VulkanAzgaarPropsData& data) {
+    ImpostorBand band = {};
+    const float s3    = data.lod[3];
+    if (s3 <= 0.0f) return band;
+    const float fade = fmaxf(data.lod[2], 0.0f);
+    band.active      = true;
+    band.nearOnly    = s3 < data.lod[1];
+    const float nearD = fmaxf(s3 - fade, 0.0f);
+    band.nearSq       = nearD * nearD;
+    band.farSq        = (s3 + fade) * (s3 + fade);
+    return band;
+}
+
 // ── System callbacks ──────────────────────────────────────────────────────
 
 void VulkanAzgaarPropsPass::added() {
@@ -924,6 +1227,18 @@ void VulkanAzgaarPropsPass::preUpdate() {
     applyPendingTiles();
     drainGlobalQueue(&pendingGlobals, &gpuGlobal, "azgaar_props_inst_global");
     drainGlobalQueue(&pendingLandmarks, &gpuLandmarks, "azgaar_props_inst_landmarks");
+    // Resolve which variant rows have a ready impostor atlas (render thread,
+    // atlas records are owned by VulkanAzgaarImpostorPass).
+    refreshRowAtlases();
+}
+
+// Index of a variant row inside the `variants` table (for the parallel
+// per-row atlas arrays), or 0xFFFFFFFF when the pointer is not a table row.
+static u32 variantRowIndex(const PropVariantRange* v) {
+    if (!v || variants.empty()) return 0xFFFFFFFFu;
+    const PropVariantRange* base = variants.data();
+    if (v < base || v >= base + variants.size()) return 0xFFFFFFFFu;
+    return static_cast<u32>(v - base);
 }
 
 // Find the PropVariantRange row for a (species, variant) pair.  The table is
@@ -1135,6 +1450,12 @@ void VulkanAzgaarPropsPass::update() {
     VulkanCommand* cmd = vulkan.currentCmd;
     if (!cmd) return;
 
+    const ImpostorBand impostorBand =
+        impostorBandFromPropsData(vulkanResourceGetAzgaarPropsData());
+    const float camPos[3] = {cam->cameraUbo.renderLocation[0],
+                             cam->cameraUbo.renderLocation[1],
+                             cam->cameraUbo.renderLocation[2]};
+
     vulkanBeginRender(.cmd     = cmd,
                       .pipe    = &pipe,
                       .color1  = sceneColor,
@@ -1182,9 +1503,22 @@ void VulkanAzgaarPropsPass::update() {
             if (rangeOutsideFrustum(range, planes)) continue;
             const PropVariantRange* v = findVariant(range->species, range->variant);
             if (!v || v->indexCount == 0) continue;
+            u32 row = variantRowIndex(v);
+            bool hasAtlas = row < rowHasAtlas.size() && rowHasAtlas[row] != 0;
+            const float role = meshLodRoleForRow(v, hasAtlas, impostorBand.nearOnly);
+            // Range-level impostor gate: a far2 / single-tier mesh wholly past
+            // the impostor switch would only collapse in the vertex shader.
+            if (impostorBand.active &&
+                (role == PROPS_LOD_ROLE_FAR2 || role == PROPS_LOD_ROLE_MESH_TO_IMPOSTOR)) {
+                float nearSq = 0.0f, farSq = 0.0f;
+                if (rangeXzDistSq(range, camPos, &nearSq, &farSq) &&
+                    nearSq > impostorBand.farSq) {
+                    continue;
+                }
+            }
 
             if (v != lastVariant) {
-                PropPushConstants pc = propsPushFromVariant(v);
+                PropPushConstants pc = propsPushFromVariant(v, role);
                 vulkanPush(cmd, &pipe, sizeof(pc), &pc);
                 lastVariant = v;
             }
@@ -1212,6 +1546,74 @@ void VulkanAzgaarPropsPass::update() {
                   &pipe, false, 0, &frameStats);
     drawGlobalSet(cmd, &gpuLandmarks, planes, &landmarksLogged, "landmarks",
                   &pipe, false, 0, &frameStats);
+
+    // ── Impostor card tier (plans/proctree-impostors.md Phase 2) ─────────────
+    // Drawn over the same per-tile instance buffers as the far2 mesh tier: a
+    // single instanced quad per impostor range, oriented to the nearest baked
+    // view tile.  The card's dithered LOD interval is complementary to the mesh
+    // tier's ([0,t3) vs [t3,t2)), so exactly one tier covers each pixel.
+    bool cardBound       = false;
+    const PropVariantRange* lastCardVariant = nullptr;
+    for (u32 t = 0u; t < tileCount; t++) {
+        PropGpuTile* e = &gpuTiles[t];
+        if (!e->inUse || e->instanceCount == 0) continue;
+
+        float half = 64.0f;
+        vec3 bmin = {e->tileX * 2048.0f - half, tileYMin, e->tileZ * 2048.0f - half};
+        vec3 bmax = {bmin[0] + 2048.0f + 2.0f * half, tileYMax, bmin[2] + 2048.0f + 2.0f * half};
+        if (aabbOutsideFrustum(bmin, bmax, (vec4*)planes)) continue;
+
+        bool tileBound = false;
+        for (u32 r = 0u; r < e->rangeCount; r++) {
+            PropTileRange* range = &e->ranges[r];
+            if (range->count == 0) continue;
+            if (rangeOutsideFrustum(range, planes)) continue;
+            const PropVariantRange* v = findVariant(range->species, range->variant);
+            if (!v || v->indexCount == 0) continue;
+            u32 row = variantRowIndex(v);
+            if (row >= rowHasAtlas.size() || rowHasAtlas[row] == 0) continue;
+            // Range-level impostor gate: the card interval is empty inside
+            // the fade band's inner edge.
+            if (impostorBand.active) {
+                float nearSq = 0.0f, farSq = 0.0f;
+                if (rangeXzDistSq(range, camPos, &nearSq, &farSq) &&
+                    farSq < impostorBand.nearSq) {
+                    continue;
+                }
+            }
+
+            if (!cardBound) {
+                vulkanBindPipe(cmd, &impostorPipe);
+                cardBound = true;
+            }
+            if (!tileBound) {
+                vulkanBindVertex(cmd, &meshVbo, 0, &e->ibo, 0, NULL, 0);
+                tileBound = true;
+            }
+            if (v != lastCardVariant) {
+                PropPushConstants pc = propsCardPushFromVariant(v, rowAtlas[row]);
+                vulkanPush(cmd, &impostorPipe, sizeof(pc), &pc);
+                // LRU recency: a drawn card keeps its atlas warm.
+                vulkanAzgaarImpostorTouchAtlas(rowAtlas[row].species,
+                                               rowAtlas[row].variant);
+                lastCardVariant = v;
+            }
+
+            vkCmdDraw(cmd->cmd, 6, (u32)range->count, 0, range->start);
+            renderer.drawCalls++;
+            renderer.instanceCount += range->count;
+            renderer.triangleCount += 2u * range->count;
+            frameStats.cardInstances += range->count;
+            frameStats.cardTriangles += 2u * range->count;
+            frameStats.drawn++;
+            frameStats.instances += range->count;
+            frameStats.triangles += 2u * range->count;
+            if (range->species < 32) {
+                frameStats.spInst[range->species] += range->count;
+                frameStats.spTri[range->species] += 2u * range->count;
+            }
+        }
+    }
 
     propsStatsLogSlot(0, "colour", frameStats);
     vulkanEndRender(cmd);
@@ -1245,6 +1647,11 @@ void vulkanAzgaarPropsDrawShadow(VulkanCommand* cmd, u32 cascadeIndex, const vec
     vulkanBindPipe(cmd, &shadowPipe);
     vulkanBindVertex(cmd, &meshVbo, 0, NULL, 0, NULL, 0);
     vulkanBindIndex(cmd, &meshIbo, 0, VK_INDEX_TYPE_UINT32);
+    const ImpostorBand impostorBand =
+        impostorBandFromPropsData(vulkanResourceGetAzgaarPropsData());
+    const float camPos[3] = {cam->cameraUbo.renderLocation[0],
+                             cam->cameraUbo.renderLocation[1],
+                             cam->cameraUbo.renderLocation[2]};
     const PropVariantRange* lastVariant = nullptr;
     PropsDrawStats frameStats = {};
     frameStats.tileTotal = tileCount;
@@ -1284,14 +1691,37 @@ void vulkanAzgaarPropsDrawShadow(VulkanCommand* cmd, u32 cascadeIndex, const vec
             if (shadowCasterSkipped(v->species)) continue;
             const PropVariantRange* gv = shadowGeometryVariant(v);
 
+            // Visibility (lodRole) comes from the visible tier, mesh bounds
+            // and sway come from the geometry actually drawn.  Rows with an
+            // impostor atlas hand their far ring ([0,t3)) to the card shadow
+            // tier below and keep only the mesh interval; rows without an
+            // atlas keep the old interval ([0,t2) for far2, always for
+            // single-tier) so a variant never stops casting.
+            u32 row = variantRowIndex(v);
+            bool hasAtlas = row < rowHasAtlas.size() && rowHasAtlas[row] != 0;
+            float shadowRole;
+            if (hasAtlas || impostorBand.nearOnly) {
+                shadowRole = meshLodRoleForRow(v, hasAtlas, impostorBand.nearOnly);
+            } else {
+                shadowRole = (v->lodRole == 3u) ? PROPS_LOD_ROLE_FAR2_FALLBACK
+                                                : (float)v->lodRole;
+            }
+            if (impostorBand.active &&
+                (shadowRole == PROPS_LOD_ROLE_FAR2 ||
+                 shadowRole == PROPS_LOD_ROLE_MESH_TO_IMPOSTOR)) {
+                float nearSq = 0.0f, farSq = 0.0f;
+                if (rangeXzDistSq(range, camPos, &nearSq, &farSq) &&
+                    nearSq > impostorBand.farSq) {
+                    continue;
+                }
+            }
+
             if (v != lastVariant) {
-                // Visibility (lodRole) comes from the visible tier, mesh bounds
-                // and sway come from the geometry actually drawn.
                 PropShadowPushConstants pc = {
                     .boundsMin    = {gv->boundsMin[0], gv->boundsMin[1], gv->boundsMin[2], 0.0f},
                     .boundsMax    = {gv->boundsMax[0], gv->boundsMax[1], gv->boundsMax[2], 0.0f},
                     .swayFactor   = gv->swayFactor,
-                    .lodRole      = (float)v->lodRole,
+                    .lodRole      = shadowRole,
                     .cascadeIndex = cascadeIndex,
                     .playerPush   = gv->playerPush,
                 };
@@ -1316,6 +1746,72 @@ void vulkanAzgaarPropsDrawShadow(VulkanCommand* cmd, u32 cascadeIndex, const vec
                   "shadow: global settlement buildings", &shadowPipe, true, cascadeIndex, &frameStats);
     drawGlobalSet(cmd, &gpuLandmarks, cascadePlanes, &shadowLandmarksLogged, "shadow: landmarks",
                   &shadowPipe, true, cascadeIndex, &frameStats);
+
+    // ── Impostor card casters (plans/proctree-impostors.md Phase 3) ──────────
+    // Drawn after the mesh tiers so the shadow pipe stays bound for the global
+    // sets above; the card's dithered interval [0,t3) is complementary to the
+    // mesh's [t3,t2) / [t3,1), so exactly one caster survives each shadow
+    // texel across the switch band.
+    bool cardBound                      = false;
+    const PropVariantRange* lastCardVar = nullptr;
+    for (u32 t = 0u; t < tileCount; t++) {
+        PropGpuTile* e = &gpuTiles[t];
+        if (!e->inUse || e->instanceCount == 0) continue;
+
+        float half = 64.0f;
+        vec3 bmin = {e->tileX * 2048.0f - half, tileYMin, e->tileZ * 2048.0f - half};
+        vec3 bmax = {bmin[0] + 2048.0f + 2.0f * half, tileYMax, bmin[2] + 2048.0f + 2.0f * half};
+        if (aabbOutsideFrustum(bmin, bmax, (vec4*)planes)) continue;
+        if (aabbOutsideFrustum(bmin, bmax, (vec4*)cascadePlanes)) continue;
+
+        bool tileBound = false;
+        for (u32 r = 0u; r < e->rangeCount; r++) {
+            PropTileRange* range = &e->ranges[r];
+            if (range->count == 0) continue;
+            float a0 = range->aabb[0], a1 = range->aabb[1], a2 = range->aabb[2];
+            float a3 = range->aabb[3], a4 = range->aabb[4], a5 = range->aabb[5];
+            if (a0 != 0.0f || a1 != 0.0f || a2 != 0.0f || a3 != 0.0f || a4 != 0.0f || a5 != 0.0f) {
+                vec3 rmin = {a0, a1, a2};
+                vec3 rmax = {a3, a4, a5};
+                if (aabbOutsideFrustum(rmin, rmax, (vec4*)cascadePlanes)) continue;
+            }
+            const PropVariantRange* v = findVariant(range->species, range->variant);
+            if (!v || v->indexCount == 0) continue;
+            if (shadowCasterSkipped(v->species)) continue;
+            u32 row = variantRowIndex(v);
+            if (row >= rowHasAtlas.size() || rowHasAtlas[row] == 0) continue;
+            if (impostorBand.active) {
+                float nearSq = 0.0f, farSq = 0.0f;
+                if (rangeXzDistSq(range, camPos, &nearSq, &farSq) &&
+                    farSq < impostorBand.nearSq) {
+                    continue;
+                }
+            }
+            if (!cardBound) {
+                vulkanBindPipe(cmd, &impostorShadowPipe);
+                cardBound = true;
+            }
+            if (!tileBound) {
+                vulkanBindVertex(cmd, &meshVbo, 0, &e->ibo, 0, NULL, 0);
+                tileBound = true;
+            }
+            if (v != lastCardVar) {
+                PropPushConstants pc = propsCardPushFromVariant(v, rowAtlas[row]);
+                pc.cascadeIndex = cascadeIndex;
+                vulkanPush(cmd, &impostorShadowPipe, sizeof(pc), &pc);
+                lastCardVar = v;
+            }
+            vkCmdDraw(cmd->cmd, 6, (u32)range->count, 0, range->start);
+            renderer.drawCalls++;
+            renderer.instanceCount += range->count;
+            renderer.triangleCount += 2u * range->count;
+            frameStats.cardInstances += range->count;
+            frameStats.cardTriangles += 2u * range->count;
+            frameStats.drawn++;
+            frameStats.instances += range->count;
+            frameStats.triangles += 2u * range->count;
+        }
+    }
     propsStatsLogSlot(1, "shadow", frameStats);
 }
 
@@ -1359,6 +1855,12 @@ void vulkanAzgaarPropsDrawPrepass(void) {
 
     const vec4* planes = cameraIsCurrent() ? (const vec4*)cam->cameraUbo.frustumPlanes : nullptr;
 
+    const ImpostorBand impostorBand =
+        impostorBandFromPropsData(vulkanResourceGetAzgaarPropsData());
+    const float camPos[3] = {cam->cameraUbo.renderLocation[0],
+                             cam->cameraUbo.renderLocation[1],
+                             cam->cameraUbo.renderLocation[2]};
+
     vulkanBindPipe(cmd, &prepassPipe);
     vulkanBindVertex(cmd, &meshVbo, 0, NULL, 0, NULL, 0);
     vulkanBindIndex(cmd, &meshIbo, 0, VK_INDEX_TYPE_UINT32);
@@ -1391,11 +1893,26 @@ void vulkanAzgaarPropsDrawPrepass(void) {
             // writes that), wind sway is sub-pixel, and screen-space AO /
             // contact-shadow / SSR see it as sub-pixel geometry.  Skipping them
             // here removes half of the pre-pass triangles (the far2 tier is the
-            // most numerous instance set) with no visible difference.
+            // most numerous instance set) with no visible difference.  The
+            // impostor card tier is skipped the same way: it lives past the
+            // far2 switch and shares the far2 rows' instances.
             if (v->species == 27u || v->species == 28u) continue;
 
+            u32 row = variantRowIndex(v);
+            bool hasAtlas = row < rowHasAtlas.size() && rowHasAtlas[row] != 0;
+            const float role = meshLodRoleForRow(v, hasAtlas, impostorBand.nearOnly);
+            // Single-tier rows that hand over to the card tier are skipped past
+            // the impostor switch, like the far2 tiers above.
+            if (impostorBand.active && role == PROPS_LOD_ROLE_MESH_TO_IMPOSTOR) {
+                float nearSq = 0.0f, farSq = 0.0f;
+                if (rangeXzDistSq(range, camPos, &nearSq, &farSq) &&
+                    nearSq > impostorBand.farSq) {
+                    continue;
+                }
+            }
+
             if (v != lastVariant) {
-                PropPushConstants pc = propsPushFromVariant(v);
+                PropPushConstants pc = propsPushFromVariant(v, role);
                 vulkanPush(cmd, &prepassPipe, sizeof(pc), &pc);
                 lastVariant = v;
             }
@@ -1417,6 +1934,69 @@ void vulkanAzgaarPropsDrawPrepass(void) {
                   &prepassPipe, false, 0, &frameStats);
     drawGlobalSet(cmd, &gpuLandmarks, planes, &prepassLandmarksLogged, "prepass landmarks",
                   &prepassPipe, false, 0, &frameStats);
+
+    // Impostor card motion vectors (TAA / FSR / DittoSR).  The mesh loop above
+    // skips the card rows (far2 / single-tier rows with an atlas), so draw the
+    // card quads here with the same geometry and coverage cutout as the colour
+    // card pass.  The pipeline masks view-normal writes off and depth-tests
+    // without writing depth, so the background depth / view-normal stay as
+    // before while card pixels carry their own velocity instead of the
+    // terrain / sky velocity behind them.
+    if (impostorBand.active && impostorPrepassPipe.pipe) {
+        vulkanBindPipe(cmd, &impostorPrepassPipe);
+        const PropVariantRange* lastCardVariant = nullptr;
+        for (u32 t = 0u; t < tileCount; t++) {
+            PropGpuTile* e = &gpuTiles[t];
+            if (!e->inUse || e->instanceCount == 0) continue;
+
+            float half = 64.0f;
+            vec3 bmin = {e->tileX * 2048.0f - half, tileYMin, e->tileZ * 2048.0f - half};
+            vec3 bmax = {bmin[0] + 2048.0f + 2.0f * half, tileYMax,
+                         bmin[2] + 2048.0f + 2.0f * half};
+            if (aabbOutsideFrustum(bmin, bmax, (vec4*)planes)) continue;
+
+            bool cardTileBound = false;
+            for (u32 r = 0u; r < e->rangeCount; r++) {
+                PropTileRange* range = &e->ranges[r];
+                if (range->count == 0) continue;
+                if (rangeOutsideFrustum(range, planes)) continue;
+                const PropVariantRange* v = findVariant(range->species, range->variant);
+                if (!v || v->indexCount == 0) continue;
+                u32 row = variantRowIndex(v);
+                if (row >= rowHasAtlas.size() || rowHasAtlas[row] == 0) continue;
+                if (impostorBand.active) {
+                    float nearSq = 0.0f, farSq = 0.0f;
+                    if (rangeXzDistSq(range, camPos, &nearSq, &farSq) &&
+                        farSq < impostorBand.nearSq) {
+                        continue;
+                    }
+                }
+                if (!cardTileBound) {
+                    vulkanBindVertex(cmd, &meshVbo, 0, &e->ibo, 0, NULL, 0);
+                    cardTileBound = true;
+                }
+                if (v != lastCardVariant) {
+                    PropPushConstants pc = propsCardPushFromVariant(v, rowAtlas[row]);
+                    vulkanPush(cmd, &impostorPrepassPipe, sizeof(pc), &pc);
+                    lastCardVariant = v;
+                }
+
+                vkCmdDraw(cmd->cmd, 6, (u32)range->count, 0, range->start);
+                renderer.drawCalls++;
+                renderer.instanceCount += range->count;
+                renderer.triangleCount += 2u * range->count;
+                frameStats.drawn++;
+                frameStats.instances += range->count;
+                frameStats.triangles += 2u * range->count;
+                frameStats.cardInstances += range->count;
+                frameStats.cardTriangles += 2u * range->count;
+                if (range->species < 32) {
+                    frameStats.spInst[range->species] += range->count;
+                    frameStats.spTri[range->species] += 2u * range->count;
+                }
+            }
+        }
+    }
     propsStatsLogSlot(2, "prepass", frameStats);
 }
 
@@ -1466,6 +2046,8 @@ void VulkanAzgaarPropsPass::removed() {
     }
     variants.clear();
     rebuildVariantLookup();
+    rowAtlas.clear();
+    rowHasAtlas.clear();
     utils::threadUnlock(&uploadLock);
     // Reap the garbage registered above (finished transient commands, their
     // staging buffers, retired IBOs): the engine's teardown cleanup may not
@@ -1474,4 +2056,7 @@ void VulkanAzgaarPropsPass::removed() {
     vulkanDestroyPipe(&pipe);
     vulkanDestroyPipe(&prepassPipe);
     vulkanDestroyPipe(&shadowPipe);
+    vulkanDestroyPipe(&impostorPipe);
+    vulkanDestroyPipe(&impostorShadowPipe);
+    vulkanDestroyPipe(&impostorPrepassPipe);
 }}  // namespace engine

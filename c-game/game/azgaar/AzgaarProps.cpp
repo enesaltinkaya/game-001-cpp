@@ -37,11 +37,21 @@ namespace game {
     static bool g_runtimeTextured[AZGAAR_PROP_COUNT];
     static bool g_propsDebug;
     static bool g_impostorsEnabled;
-    static u32  g_impostorGrid = 3;
-    static u32  g_impostorTile = 96;
+    static u32  g_impostorGrid = 5;
+    static u32  g_impostorTile = 128;
     static bool g_impostorDebugUncompressed;
+    static bool g_impostorBlend = true;
+    static u32  g_impostorParallaxSteps = 3;
+    static u32  g_impostorCutoffMilli = 350;
+    static u32  g_impostorDitherMilli = 250;
     static u32  g_impostorBudgetMb = 64;
     static char g_impostorDumpPrefix[128];
+    // Near-mesh + card experiment (ENGINE_AZGAAR_IMPOSTOR_NEAR_ONLY_M, metres):
+    // > 0 moves the card switch inside the mesh tiers, so only the near mesh
+    // draws below the switch and the card tier fills switch..kImpostorTreeCullDist.
+    // 0 keeps the additive tier (mesh tiers below PROPS_IMPOSTOR_SWITCH, cards
+    // past it).
+    static float g_impostorNearOnlyM = 0.0f;
 
     // ── Grass card textures ─────────────────────────────────────────────────────
     // Grass is rendered as crossed alpha-tested cards ("planes with a transparent
@@ -287,6 +297,25 @@ namespace game {
         if (species == AZGAAR_PROP_SHRUB_FAR) return 4;
         if (species == AZGAAR_PROP_CONIFER_FAR2 || species == AZGAAR_PROP_DECIDUOUS_FAR2) return 3;
         return 2;
+    }
+
+    // ── Impostor atlas mapping (plans/proctree-impostors.md Phase 2) ──────────
+    // Mesh rows whose per-tile instances feed a baked impostor atlas: the far2
+    // row of the two-LOD trees, and the single-tier trees (acacia, palm, dead
+    // tree) that have no far mesh of their own.  The atlas is baked from the
+    // near-LOD species of the group (the same seed/variant), so the row maps to
+    // its near species.  Keep in sync with impostorAtlasSpecies() in
+    // VulkanAzgaarPropsPass.cpp.
+    static const u32 NO_IMPOSTOR_SPECIES = 0xFFFFFFFFu;
+    static u32 propsImpostorAtlasSpecies(u32 species) {
+        switch (species) {
+            case AZGAAR_PROP_CONIFER_FAR2:   return AZGAAR_PROP_CONIFER;
+            case AZGAAR_PROP_DECIDUOUS_FAR2: return AZGAAR_PROP_DECIDUOUS;
+            case AZGAAR_PROP_ACACIA:         return AZGAAR_PROP_ACACIA;
+            case AZGAAR_PROP_PALM:           return AZGAAR_PROP_PALM;
+            case AZGAAR_PROP_DEAD_TREE:      return AZGAAR_PROP_DEAD_TREE;
+            default:                         return NO_IMPOSTOR_SPECIES;
+        }
     }
 
 
@@ -1291,9 +1320,10 @@ namespace game {
     // write).  Pure: no GPU or shared state, so workers can run in parallel.
     static void generateOnePropVariant(const PropVariantTask& t,
                                        PropGeneratedVariant& slot,
-                                       PropVariantOutcome& outcome) {
+                                       PropVariantOutcome& outcome,
+                                       bool useCache) {
         outcome = {};
-        if (treeCacheLoad(t.path, t.seed, slot.data)) {
+        if (useCache && treeCacheLoad(t.path, t.seed, slot.data)) {
             recomputeVariantStats(slot.data);
             outcome.valid  = true;
             outcome.cached = true;
@@ -1317,7 +1347,7 @@ namespace game {
             slot.data = engine::proctree::Variant{};
             return;
         }
-        treeCacheSave(t.path, t.seed, slot.data);
+        if (useCache) treeCacheSave(t.path, t.seed, slot.data);
         outcome.valid = true;
     }
 
@@ -1329,13 +1359,22 @@ namespace game {
         out.clear();
         out.resize(kSpeciesGroupCount * kTreeVariants);
 
+        const char* cacheEnv = getenv("ENGINE_PROCTREE_CACHE");
+        // Disk caching is opt-in; regenerate by default.
+        const bool useCache = cacheEnv &&
+                              (strcmp(cacheEnv, "1") == 0 ||
+                               strcmp(cacheEnv, "true") == 0 ||
+                               strcmp(cacheEnv, "on") == 0);
+        if (!useCache)
+            utils::info("azgaarProps: ProcThreeTree disk cache disabled; regenerating variants");
+
         char treesDir[1024] = {};
         snprintf(treesDir,
                  sizeof(treesDir),
                  "%strees%s",
                  utils::platform.cacheDirectory,
                  utils::platform.seperator);
-        utils::createDirectory(treesDir);
+        if (useCache) utils::createDirectory(treesDir);
 
         std::vector<PropVariantTask> tasks;
         for (u32 groupIndex = 0; groupIndex < kSpeciesGroupCount; groupIndex++) {
@@ -1372,7 +1411,7 @@ namespace game {
                         if (index >= tasks.size()) break;
                         const PropVariantTask& t = tasks[index];
                         PropGeneratedVariant& slot = out[t.groupIndex * kTreeVariants + t.variant];
-                        generateOnePropVariant(t, slot, outcomes[index]);
+                        generateOnePropVariant(t, slot, outcomes[index], useCache);
                     }
                 };
                 std::vector<std::thread> threads;
@@ -1383,7 +1422,7 @@ namespace game {
                 for (size_t i = 0; i < tasks.size(); i++) {
                     const PropVariantTask& t = tasks[i];
                     PropGeneratedVariant& slot = out[t.groupIndex * kTreeVariants + t.variant];
-                    generateOnePropVariant(t, slot, outcomes[i]);
+                    generateOnePropVariant(t, slot, outcomes[i], useCache);
                 }
             }
         }
@@ -2501,6 +2540,55 @@ namespace game {
         [AZGAAR_PROP_MINERAL]        = 400.0f,
     };
 
+    // ── Impostor tier state (plans/proctree-impostors.md Phase 2) ─────────────
+    // A mesh row is "impostor ready" when every active variant has a baked
+    // atlas; only then does its cull cap extend past the old mesh cap, so the
+    // extended instance ring is never uploaded without a card to draw it.  The
+    // main thread writes the flags (azgaarPropsUpdate), cull workers read them
+    // (relaxed atomics: a stale value only costs one extra upload/cull).
+    static std::atomic<bool> g_impostorReady[AZGAAR_PROP_COUNT] = {};
+    // Tree cull distance (m) once the impostor card tier is live: extends the
+    // far ring past the old 800 m mesh cap.  The heightmap tile window is
+    // 5 x 5 x 2048 m around the camera, so the instances exist well past it.
+    static const float kImpostorTreeCullDist = 1600.0f;
+    // Set when a row's readiness flips so propsCullUpdate re-compacts every
+    // tile once (the uploaded survivor set was capped at the old distance).
+    static bool g_impostorCullDirty = false;
+    // Per atlas-species bitmask (bit v) of variants whose card atlas is loaded
+    // and matches the active world.  Written on the main thread in
+    // propsPollImpostorAtlases; cull workers read it relaxed to keep a near row
+    // uploaded out to its mesh cap while that variant has no card (fallback).
+    static std::atomic<u32> g_impostorAtlasMask[AZGAAR_PROP_COUNT] = {};
+
+    // Lazy atlas requests (Phase 4): one entry per (atlas species, variant)
+    // that a card tier can draw, built once at world init from the active
+    // variant counts.  The per-frame request scan maps tile scatter range
+    // species through g_impostorVariantLookup and queues only the variants
+    // that actually occur within the impostor cull range of the camera.
+    struct ImpostorVariantDef {
+        u32 atlasSp = 0;
+        u32 variant = 0;
+        u32 seed    = 0;
+        u32 bakeSp  = 0;  // mesh LOD row rendered by the bake (group's lowest LOD)
+    };
+    static std::vector<ImpostorVariantDef> g_impostorVariants = {};
+    static const u32 kImpostorVariantSlots = 32;  // kTreeVariants
+    static i32 g_impostorVariantLookup[AZGAAR_PROP_COUNT][kImpostorVariantSlots] = {};
+    // Variants of a row that currently occur in tiles within the impostor cull
+    // range (bitmask per variant, rebuilt on every lazy scan).  A row's cull cap
+    // extends to kImpostorTreeCullDist only when every variant it actually uses
+    // near the camera has a usable atlas, so a far-ring instance is always
+    // covered by a card (or its far2 fallback) instead of vanishing.
+    static u32 g_impostorSeenMask[AZGAAR_PROP_COUNT] = {};
+    static const float kImpostorRequestIntervalM = 32.0f;  // rescan after this travel
+
+    static float propsCullDist(u32 sp) {
+        if (sp < AZGAAR_PROP_COUNT && g_impostorReady[sp].load(std::memory_order_relaxed)) {
+            return kImpostorTreeCullDist;
+        }
+        return kCullDist[sp];
+    }
+
 #define PROPS_CULL_MARGIN 40.0f  // conservative margin on frustum + caps
 #define PROPS_CULL_MOVE 8.0f     // re-cull when the camera moves more than this
 // Whole-map global sets (settlements / landmarks) are expensive to compact
@@ -2540,6 +2628,16 @@ namespace game {
 // hysteresis ring below keeps both tiers alive across the fade band.
 #define PROPS_LOD_FAR2_SWITCH 250.0f
 
+// Impostor card switch (m): the impostor cards are an extra tier past the old
+// tree mesh cull cap (kCullDist trees = 800 m), not a replacement for the
+// far2 mesh tier.  Pushed as props.lod.w; 0 disables the card tier.  The mesh
+// tiers stay unchanged below this switch (near < 100, far 100..250, far2
+// 250..800); past it the far2 mesh collapses and the card tier draws the
+// extended 800..1600 m ring.  Hysteresis for this switch needs no cull change:
+// the card and the far2 mesh share the same instance rows, which already stay
+// uploaded from FAR2_SWITCH - PROPS_LOD_CULL_MARGIN out to the cull cap.
+#define PROPS_IMPOSTOR_SWITCH 800.0f
+
 // Half-width (m) of the dithered cross-fade band around each LOD switch.  The
 // vertex shader hands the fragment shaders a visibility interval in noise
 // space; fragments outside it are dithered out, so the tier dissolves over the
@@ -2567,6 +2665,33 @@ static_assert(PROPS_LOD_CULL_MARGIN >= PROPS_LOD_FADE + PROPS_CULL_MOVE,
               "PROPS_LOD_CULL_MARGIN must cover the fade band plus camera travel between re-culls");
 static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
               "PROPS_LOD_FADE bands must not overlap");
+static_assert(PROPS_IMPOSTOR_SWITCH - PROPS_LOD_FAR2_SWITCH > 2.0f * PROPS_LOD_FADE,
+              "PROPS_LOD_FADE bands must not overlap");
+static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
+              "PROPS_IMPOSTOR_SWITCH must stay outside PROPS_LOD_CULL_MARGIN");
+
+    // Active mesh/card switch distance (m): 0 when the card tier is off, the
+    // near-only experiment value when set, else PROPS_IMPOSTOR_SWITCH (the
+    // additive 800..1600 m ring past the mesh tiers).  Pushed as props.lod.w.
+    static float propsImpostorSwitchM(void) {
+        if (!g_impostorsEnabled) return 0.0f;
+        return g_impostorNearOnlyM > 0.0f ? g_impostorNearOnlyM : PROPS_IMPOSTOR_SWITCH;
+    }
+
+    // True when the card switch sits inside the mesh tiers: the far and far2
+    // mesh tiers are dropped, the near mesh is the only mesh tier, and the far2
+    // instances feed the card tier from the switch out to the cull cap.
+    static bool propsNearOnlyCards(void) {
+        return g_impostorsEnabled && g_impostorNearOnlyM > 0.0f;
+    }
+
+    // Atlas species whose card atlas covers a near-LOD tree mesh row.  The atlas
+    // is keyed on the near species (conifer / deciduous), so the near row reads
+    // the same atlas bitmask as its far2 twin's card row.
+    static u32 propsNearRowAtlasSpecies(u32 sp) {
+        if (sp == AZGAAR_PROP_CONIFER || sp == AZGAAR_PROP_DECIDUOUS) return sp;
+        return NO_IMPOSTOR_SPECIES;
+    }
 
     struct CullCam {
         float pos[3];
@@ -2706,8 +2831,9 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
             const engine::PropTileRange* rng = &ranges[r];
             u32 sp                           = rng->species;
             if (sp >= AZGAAR_PROP_COUNT) continue;
+            const u32 variant = rng->variant;
             u32 c0 = rng->start, c1 = rng->start + rng->count;
-            float cap = kCullDist[sp] + PROPS_CULL_MARGIN;
+            float cap = propsCullDist(sp) + PROPS_CULL_MARGIN;
             cap *= cap;
             // LOD gate (XZ distance, matching propsLodRange in globalset.shader):
             // the hidden LOD side collapses to a point on the GPU, so it needs no
@@ -2717,16 +2843,36 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
             // dithered fade band has both tiers.
             float lodMinSq = 0.0f, lodMaxSq = 0.0f;
             u32 role = propsLodRole(sp);
+            const bool nearOnly = propsNearOnlyCards();
             if (role == 0) {
-                float m  = PROPS_LOD_SWITCH + PROPS_LOD_CULL_MARGIN;
-                lodMaxSq = m * m;
+                const u32 cardSp = nearOnly ? propsNearRowAtlasSpecies(sp) : NO_IMPOSTOR_SPECIES;
+                if (cardSp != NO_IMPOSTOR_SPECIES) {
+                    // Near-only cards: the near mesh dies at the card switch once
+                    // the variant's card atlas is loaded; while the card is
+                    // missing the near mesh stays uploaded to its mesh cap as the
+                    // fallback (no max gate, the species cap applies).
+                    if (variant < kImpostorVariantSlots &&
+                        (g_impostorAtlasMask[cardSp].load(std::memory_order_relaxed) &
+                         (1u << variant)) != 0) {
+                        float m  = g_impostorNearOnlyM + PROPS_LOD_CULL_MARGIN;
+                        lodMaxSq = m * m;
+                    }
+                } else {
+                    float m  = PROPS_LOD_SWITCH + PROPS_LOD_CULL_MARGIN;
+                    lodMaxSq = m * m;
+                }
             } else if (role == 1) {
+                // Near-only cards drop the far mesh tier entirely.
+                if (nearOnly) continue;
                 float m  = PROPS_LOD_SWITCH - PROPS_LOD_CULL_MARGIN;
                 lodMinSq = m * m;
                 float m2 = PROPS_LOD_FAR2_SWITCH + PROPS_LOD_CULL_MARGIN;
                 lodMaxSq = m2 * m2;
             } else if (role == 3) {
-                float m  = PROPS_LOD_FAR2_SWITCH - PROPS_LOD_CULL_MARGIN;
+                // far2 rows feed the card tier; in near-only mode they are needed
+                // from the card switch out instead of from the far2 switch.
+                float sw = nearOnly ? g_impostorNearOnlyM : PROPS_LOD_FAR2_SWITCH;
+                float m  = sw - PROPS_LOD_CULL_MARGIN;
                 lodMinSq = m * m;
             } else if (role == 4) {
                 float m  = PROPS_LOD_SWITCH - PROPS_LOD_CULL_MARGIN;
@@ -3062,12 +3208,17 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
                                                                  : 64.0f;
 
         u32 enqueued = 0;
+        // An impostor atlas completing mid-run extends the tree cull distance;
+        // the tiles' uploaded survivor sets were compacted with the old cap, so
+        // force one re-compact of every tile.
+        const bool impostorDirty = g_impostorCullDirty;
+        g_impostorCullDirty      = false;
         utils::threadLock(&g_stateLock);
         for (u32 k = 0; k < g_tiles.size(); k++) {
             PropsTileState* tile = &g_tiles[k];
             if (!tile->inUse || tile->building || tile->instanceCount == 0 || tile->culling)
                 continue;
-            if (planesChanged) tile->needsCull = true;
+            if (planesChanged || impostorDirty) tile->needsCull = true;
             if (!dirty && !tile->needsCull) continue;
             bool resident = false;
             for (u32 v = 0; v < n; v++) {
@@ -3094,7 +3245,7 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
             //     inflated box is already beyond it) → upload an empty set.
             float maxCap = 0.0f;
             for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
-                if (tile->perSpecies[s] > 0 && kCullDist[s] > maxCap) maxCap = kCullDist[s];
+                if (tile->perSpecies[s] > 0 && propsCullDist(s) > maxCap) maxCap = propsCullDist(s);
             }
             maxCap += PROPS_CULL_MARGIN;
             if (propsAabbNearDistSq(camPos, bmin, bmax) > maxCap * maxCap) {
@@ -3196,7 +3347,7 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
             float maxCap = 0.0f;
             for (u32 r = 0; r < gs->rangeCount; r++) {
                 u32 sp = gs->ranges[r].species;
-                if (sp < AZGAAR_PROP_COUNT && kCullDist[sp] > maxCap) maxCap = kCullDist[sp];
+                if (sp < AZGAAR_PROP_COUNT && propsCullDist(sp) > maxCap) maxCap = propsCullDist(sp);
             }
             maxCap += PROPS_CULL_MARGIN;
             if (propsAabbNearDistSq(camPos, bmin, bmax) > maxCap * maxCap) {
@@ -4082,7 +4233,10 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         engine::VulkanAzgaarPropsData data = {
             .wind    = {cosf(rad), sinf(rad), speed, strength},
             .density = {1.0f, 1.0f, 1.0f, enabled},
-            .lod     = {PROPS_LOD_SWITCH, PROPS_LOD_FAR2_SWITCH, PROPS_LOD_FADE, 0.0f},
+            .lod     = {PROPS_LOD_SWITCH,
+                        PROPS_LOD_FAR2_SWITCH,
+                        PROPS_LOD_FADE,
+                        propsImpostorSwitchM()},
         };
 
         // Player reaction: push the ground position + horizontal speed into the
@@ -4120,20 +4274,32 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
     }
 
     // ── Impostor switches (plans/proctree-impostors.md) ────────────────────
-    // ENGINE_AZGAAR_IMPOSTORS=1 enables the runtime impostor bake/cache (draw
-    // path not wired yet); ENGINE_AZGAAR_IMPOSTOR_PRESET selects the view
-    // grid/tile size ("<grid>x<grid>@<tile>", default 3x3@96);
+    // ENGINE_AZGAAR_IMPOSTORS=0 disables the runtime impostor bake/cache and
+    // the card draw tier (default 1 since Phase 4; the tier is lazy: atlases
+    // are only requested/baked for variants present near the camera);
+    // ENGINE_AZGAAR_IMPOSTOR_PRESET selects the view grid/tile size
+    // ("<grid>x<grid>@<tile>", default 5x5@128: 28 atlases = 43.7 MiB, fits the
+    // 64 MiB budget); ENGINE_AZGAAR_IMPOSTOR_BLEND=0/1 overrides bilinear frame
+    // blending (default on for grid >= 4); ENGINE_AZGAAR_IMPOSTOR_PARALLAX
+    // sets the parallax ray steps (default 3, 0 disables);
+    // ENGINE_AZGAAR_IMPOSTOR_CUTOFF (0..1, default 0.35) and
+    // ENGINE_AZGAAR_IMPOSTOR_DITHER (0..1, default 0.25) set the card coverage
+    // cutout threshold and the 4x4 ordered-dither width around it;
     // ENGINE_AZGAAR_IMPOSTOR_DEBUG=1 keeps RGBA8 atlases (no BC) and dumps the
     // channel atlases to /tmp2; ENGINE_AZGAAR_IMPOSTOR_DUMP=1 only dumps (BC
     // path stays on, for compressed-vs-uncompressed diffs);
-    // ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB sets the atlas memory cap (default 64).
+    // ENGINE_AZGAAR_IMPOSTOR_BUDGET_MB sets the atlas memory cap (default 64);
+    // ENGINE_AZGAAR_IMPOSTOR_FRAME_BUDGET_MS (default 2.0) caps the render
+    // thread's lazy cache-load/upload time per frame;
+    // ENGINE_AZGAAR_IMPOSTOR_ENCODE_WORKERS (default 2) caps concurrent CPU
+    // encode workers (cold bake).
     static void propsReadImpostorConfig(void) {
-        g_impostorsEnabled = false;
+        g_impostorsEnabled = true;
         if (const char* env = getenv("ENGINE_AZGAAR_IMPOSTORS")) {
             g_impostorsEnabled = *env && atoi(env) != 0;
         }
-        g_impostorGrid = 3;
-        g_impostorTile = 96;
+        g_impostorGrid = 5;
+        g_impostorTile = 128;
         if (const char* preset = getenv("ENGINE_AZGAAR_IMPOSTOR_PRESET")) {
             unsigned g1 = 0, g2 = 0, t = 0;
             if (sscanf(preset, "%ux%u@%u", &g1, &g2, &t) == 3 && g1 == g2 && g1 >= 1 && t >= 4) {
@@ -4144,8 +4310,38 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
             }
         }
         g_impostorDebugUncompressed = false;
-        g_impostorBudgetMb          = 64;
-        g_impostorDumpPrefix[0]     = 0;
+        g_impostorBlend          = g_impostorGrid >= 4u;
+        g_impostorParallaxSteps  = 3;
+        g_impostorCutoffMilli    = 350;
+        g_impostorDitherMilli    = 250;
+        g_impostorBudgetMb       = 64;
+        g_impostorDumpPrefix[0]  = 0;
+        if (const char* blend = getenv("ENGINE_AZGAAR_IMPOSTOR_BLEND")) {
+            if (*blend) g_impostorBlend = atoi(blend) != 0;
+        }
+        if (const char* par = getenv("ENGINE_AZGAAR_IMPOSTOR_PARALLAX")) {
+            if (*par) {
+                const long steps = atol(par);
+                g_impostorParallaxSteps = steps < 0 ? 0u : (steps > 6 ? 6u
+                                                                   : static_cast<u32>(steps));
+            }
+        }
+        if (const char* cut = getenv("ENGINE_AZGAAR_IMPOSTOR_CUTOFF")) {
+            if (*cut) {
+                float v = static_cast<float>(atof(cut));
+                if (v < 0.005f) v = 0.005f;
+                if (v > 0.995f) v = 0.995f;
+                g_impostorCutoffMilli = static_cast<u32>(v * 1000.0f + 0.5f);
+            }
+        }
+        if (const char* dith = getenv("ENGINE_AZGAAR_IMPOSTOR_DITHER")) {
+            if (*dith) {
+                float v = static_cast<float>(atof(dith));
+                if (v < 0.0f) v = 0.0f;
+                if (v > 1.0f) v = 1.0f;
+                g_impostorDitherMilli = static_cast<u32>(v * 1000.0f + 0.5f);
+            }
+        }
         if (const char* dbg = getenv("ENGINE_AZGAAR_IMPOSTOR_DEBUG")) {
             if (*dbg && atoi(dbg) != 0) {
                 g_impostorDebugUncompressed = true;
@@ -4167,6 +4363,167 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
                                 budget);
                 }
             }
+        }
+        g_impostorNearOnlyM = 0.0f;
+        if (const char* nearOnly = getenv("ENGINE_AZGAAR_IMPOSTOR_NEAR_ONLY_M")) {
+            if (*nearOnly) {
+                const float v         = static_cast<float>(atof(nearOnly));
+                const float maxSwitch = PROPS_LOD_FAR2_SWITCH - 2.0f * PROPS_LOD_FADE;
+                if (v > 0.0f && v <= maxSwitch) {
+                    g_impostorNearOnlyM = v;
+                } else if (v > 0.0f) {
+                    utils::warn("azgaarProps: ignoring ENGINE_AZGAAR_IMPOSTOR_NEAR_ONLY_M '%s' "
+                                "(must be > 0 and <= %.0f m so the fade bands do not overlap)",
+                                nearOnly,
+                                static_cast<double>(maxSwitch));
+                }
+            }
+        }
+    }
+
+    // True when an atlas record matches the active world's variant seed,
+    // generator version and preset (a stale record is treated as missing).
+    static bool propsImpostorAtlasUsable(const engine::ImpostorAtlasInfo& info, u32 seed) {
+        return info.seed == seed && info.generatorVersion == kTreeGeneratorVersion &&
+               info.grid == g_impostorGrid && info.tile == g_impostorTile;
+    }
+
+    // Impostor atlas readiness poll (main thread, every azgaarPropsUpdate): a
+    // mesh row becomes ready once every variant it uses near the camera
+    // (g_impostorSeenMask) has a usable atlas, and only then does its cull cap
+    // extend to kImpostorTreeCullDist.  A flip marks the tiles for one
+    // re-compact so the extended ring is uploaded.
+    static void propsPollImpostorAtlases(void) {
+        if (!g_impostorsEnabled) return;
+        for (u32 sp = 0; sp < AZGAAR_PROP_COUNT; sp++) {
+            g_impostorAtlasMask[sp].store(0, std::memory_order_relaxed);
+        }
+        for (u32 sp = 0; sp < AZGAAR_PROP_COUNT; sp++) {
+            const u32 atlasSp = propsImpostorAtlasSpecies(sp);
+            if (atlasSp == NO_IMPOSTOR_SPECIES) continue;
+            u32 loadedMask = 0;
+            for (u32 v = 0; v < g_variantCount[sp] && v < kImpostorVariantSlots; v++) {
+                const i32 def = g_impostorVariantLookup[sp][v];
+                if (def < 0) continue;
+                engine::ImpostorAtlasInfo info = {};
+                if (engine::vulkanAzgaarImpostorGetAtlas(atlasSp, v, &info) &&
+                    propsImpostorAtlasUsable(info,
+                                             g_impostorVariants[static_cast<u32>(def)].seed)) {
+                    loadedMask |= 1u << v;
+                }
+            }
+            g_impostorAtlasMask[atlasSp].store(loadedMask, std::memory_order_relaxed);
+            const u32  seen  = g_impostorSeenMask[sp];
+            const bool ready = g_variantCount[sp] > 0 && seen != 0 && (seen & loadedMask) == seen;
+            const bool was   = g_impostorReady[sp].load(std::memory_order_relaxed);
+            if (ready != was) {
+                g_impostorReady[sp].store(ready, std::memory_order_relaxed);
+                g_impostorCullDirty = true;
+                if (ready) {
+                    u32 loaded = 0;
+                    for (u32 v = 0; v < kImpostorVariantSlots; v++) {
+                        if ((seen & loadedMask) & (1u << v)) loaded++;
+                    }
+                    utils::info("azgaarProps: impostor tier live for species %u (%u/%u atlases), "
+                                "cull distance %.0f m",
+                                sp,
+                                loaded,
+                                g_variantCount[sp],
+                                static_cast<double>(kImpostorTreeCullDist));
+                }
+            }
+        }
+    }
+
+    // Phase 4 lazy atlas requests: queue the atlases of variants that actually
+    // have an instance in the card distance band (past PROPS_IMPOSTOR_SWITCH -
+    // PROPS_LOD_FADE up to the extended cull cap), nearest instance first.  The
+    // impostor cards are an extra tier past the 800 m mesh cap, so a variant
+    // that only occurs inside the mesh tiers needs no atlas at all.  The probe
+    // uses the same XZ distance as propsLodRange in the shaders.  The impostor
+    // pass deduplicates the queue and schedules the work under its frame
+    // budget; atlases already loaded (and matching the active world) are only
+    // touched for LRU recency.
+    static void propsRequestImpostorAtlases(const float camPos[3]) {
+        if (!g_impostorsEnabled || g_impostorVariants.empty()) return;
+
+        const i32 defCount = static_cast<i32>(g_impostorVariants.size());
+        std::vector<float> needSq(static_cast<size_t>(defCount), FLT_MAX);
+        for (u32 sp = 0; sp < AZGAAR_PROP_COUNT; sp++) g_impostorSeenMask[sp] = 0;
+
+        const float bandMin   = propsImpostorSwitchM() - PROPS_LOD_FADE;
+        const float bandMax   = kImpostorTreeCullDist + PROPS_CULL_MARGIN;
+        const float bandMinSq = bandMin * bandMin;
+        const float bandMaxSq = bandMax * bandMax;
+        utils::threadLock(&g_stateLock);
+        for (u32 t = 0; t < g_tiles.size(); t++) {
+            const PropsTileState& tile = g_tiles[t];
+            if (!tile.inUse || tile.building || tile.instanceCount == 0 || tile.rangeCount == 0) {
+                continue;
+            }
+            // Tile gate: skip tiles wholly outside the card ring (2048 m tiles
+            // at tileX/tileZ * 2048).  A tile the camera sits in has distance 0
+            // and is scanned, since the ring can still cross it.
+            const float x0 = static_cast<float>(tile.tileX) * 2048.0f;
+            const float z0 = static_cast<float>(tile.tileZ) * 2048.0f;
+            float tdx = 0.0f, tdz = 0.0f;
+            if (camPos[0] < x0) tdx = x0 - camPos[0];
+            else if (camPos[0] > x0 + 2048.0f) tdx = camPos[0] - (x0 + 2048.0f);
+            if (camPos[2] < z0) tdz = z0 - camPos[2];
+            else if (camPos[2] > z0 + 2048.0f) tdz = camPos[2] - (z0 + 2048.0f);
+            if (tdx * tdx + tdz * tdz > bandMaxSq) continue;
+            for (u32 r = 0; r < tile.rangeCount; r++) {
+                const engine::PropTileRange& range = tile.ranges[r];
+                if (range.count == 0 || range.species >= AZGAAR_PROP_COUNT) continue;
+                if (range.variant >= kImpostorVariantSlots) continue;
+                if (propsImpostorAtlasSpecies(range.species) == NO_IMPOSTOR_SPECIES) continue;
+                const i32 def = g_impostorVariantLookup[range.species][range.variant];
+                if (def < 0) continue;
+                const engine::PropInstance* inst = &tile.instances[range.start];
+                float best = FLT_MAX;
+                for (u32 i = 0; i < range.count; i++) {
+                    const float dx = inst[i].pos[0] - camPos[0];
+                    const float dz = inst[i].pos[2] - camPos[2];
+                    const float d2 = dx * dx + dz * dz;
+                    if (d2 < bandMinSq || d2 > bandMaxSq) continue;
+                    if (d2 < best) best = d2;
+                }
+                if (best == FLT_MAX) continue;
+                g_impostorSeenMask[range.species] |= (1u << range.variant);
+                float& need = needSq[static_cast<u32>(def)];
+                if (best < need) need = best;
+            }
+        }
+        utils::threadUnlock(&g_stateLock);
+
+        for (i32 def = 0; def < defCount; def++) {
+            const float d2 = needSq[static_cast<u32>(def)];
+            if (d2 == FLT_MAX) continue;
+            const ImpostorVariantDef& vd = g_impostorVariants[static_cast<u32>(def)];
+            engine::ImpostorAtlasInfo info = {};
+            if (engine::vulkanAzgaarImpostorGetAtlas(vd.atlasSp, vd.variant, &info) &&
+                propsImpostorAtlasUsable(info, vd.seed)) {
+                engine::vulkanAzgaarImpostorTouchAtlas(vd.atlasSp, vd.variant);
+                continue;
+            }
+            engine::ImpostorBakeParams params = {};
+            params.species           = vd.atlasSp;
+            params.variant           = vd.variant;
+            params.grid              = g_impostorGrid;
+            params.tile              = g_impostorTile;
+            params.seed              = vd.seed;
+            params.generatorVersion  = kTreeGeneratorVersion;
+            params.meshSpecies       = vd.bakeSp;
+            params.bakeNearMesh      = propsNearOnlyCards();
+            params.budgetMb          = g_impostorBudgetMb;
+            params.debugUncompressed = g_impostorDebugUncompressed;
+            params.blend             = g_impostorBlend;
+            params.parallaxSteps     = g_impostorParallaxSteps;
+            params.cutoffMilli       = g_impostorCutoffMilli;
+            params.ditherMilli       = g_impostorDitherMilli;
+            params.priority          = sqrtf(d2);
+            params.dumpPrefix        = g_impostorDumpPrefix[0] ? g_impostorDumpPrefix : nullptr;
+            engine::vulkanAzgaarImpostorRequestBake(params);
         }
     }
 
@@ -4258,28 +4615,76 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         engine::vulkanAzgaarPropsSetMeshes(verts.data(), vCount, vCap, idx.data(), iCount, iCap);
         engine::vulkanAzgaarPropsSetVariants(g_variantTable.data(), variantCount);
 
-        // Phase 1 impostor atlas: queue one shipped conifer variant for a
-        // runtime bake (or warm cache load) once the variant table is live.
+        // Impostor atlases (plans/proctree-impostors.md Phase 4): build the
+        // per-variant table the lazy request scan maps tile ranges through.
+        // Nothing is baked here: atlases are requested for the variants that
+        // occur near the camera (nearest first, frame-budgeted by the impostor
+        // pass).  Until a row's atlases are ready the far2 mesh tier keeps its
+        // old visibility (no pop, no vanishing trees).
         propsReadImpostorConfig();
+        g_impostorVariants.clear();
+        for (u32 sp = 0; sp < AZGAAR_PROP_COUNT; sp++) {
+            g_impostorSeenMask[sp] = 0;
+            for (u32 v = 0; v < kImpostorVariantSlots; v++) g_impostorVariantLookup[sp][v] = -1;
+        }
         if (g_impostorsEnabled) {
             propsLogImpostorLodTris();
-            engine::ImpostorBakeParams params = {};
-            params.species          = AZGAAR_PROP_CONIFER;
-            params.variant          = 0;
-            params.grid             = g_impostorGrid;
-            params.tile             = g_impostorTile;
-            params.seed             = propVariantSeed(0, 0);  // conifer group index 0
-            params.generatorVersion = kTreeGeneratorVersion;
-            params.budgetMb         = g_impostorBudgetMb;
-            params.debugUncompressed = g_impostorDebugUncompressed;
-            params.dumpPrefix       = g_impostorDumpPrefix[0] ? g_impostorDumpPrefix : nullptr;
-            engine::vulkanAzgaarImpostorRequestBake(params);
-            utils::info("azgaarProps: impostor atlas queued (conifer variant 0, %ux%u @ %upx, %s%s)",
+            for (u32 sp = 0; sp < AZGAAR_PROP_COUNT; sp++) {
+                const u32 atlasSp = propsImpostorAtlasSpecies(sp);
+                if (atlasSp == NO_IMPOSTOR_SPECIES) continue;
+                u32 groupIndex = 0, lod = 0;
+                propSpeciesLod(atlasSp, &groupIndex, &lod);
+                const u32 count = g_variantCount[sp];
+                for (u32 v = 0; v < count && v < kImpostorVariantSlots; v++) {
+                    i32 def = -1;
+                    for (u32 d = 0; d < g_impostorVariants.size(); d++) {
+                        if (g_impostorVariants[d].atlasSp == atlasSp &&
+                            g_impostorVariants[d].variant == v) {
+                            def = static_cast<i32>(d);
+                            break;
+                        }
+                    }
+                    if (def < 0) {
+                        ImpostorVariantDef vd = {};
+                        vd.atlasSp = atlasSp;
+                        vd.variant = v;
+                        vd.seed    = propVariantSeed(groupIndex, v);
+                        // Bake source: the near-only experiment replaces the
+                        // near mesh at the card switch, so its atlas is baked
+                        // from the near LOD row.  Otherwise bake from the
+                        // group's lowest LOD row (far2 for the multi-LOD trees)
+                        // so the card matches the far tier visible up to the
+                        // 800 m switch.  Single-LOD groups bake from themselves.
+                        const PropSpeciesGroup& group = kSpeciesGroups[groupIndex];
+                        u32 bakeSp = propsNearOnlyCards() ? group.species[0]
+                                                          : group.species[group.lodCount - 1u];
+                        if (bakeSp >= AZGAAR_PROP_COUNT || v >= g_variantCount[bakeSp]) {
+                            bakeSp = atlasSp;
+                        }
+                        vd.bakeSp = bakeSp;
+                        g_impostorVariants.push_back(vd);
+                        def = static_cast<i32>(g_impostorVariants.size()) - 1;
+                    }
+                    g_impostorVariantLookup[sp][v] = def;
+                }
+            }
+            utils::info("azgaarProps: impostor atlases lazy (%u variants, %ux%u @ %upx, %s, %s, parallax %u%s)",
+                        static_cast<u32>(g_impostorVariants.size()),
                         g_impostorGrid,
                         g_impostorGrid,
                         g_impostorTile,
                         g_impostorDebugUncompressed ? "RGBA8 debug" : "BC",
+                        g_impostorBlend ? "blend" : "nearest",
+                        g_impostorParallaxSteps,
                         g_impostorDumpPrefix[0] ? ", dump to /tmp2" : "");
+            if (propsNearOnlyCards()) {
+                utils::info("azgaarProps: impostor near-only mode: near mesh < %.0f m, "
+                            "cards %.0f..%.0f m (far/far2 mesh tiers dropped, atlas baked "
+                            "from the near LOD row)",
+                            static_cast<double>(g_impostorNearOnlyM),
+                            static_cast<double>(g_impostorNearOnlyM),
+                            static_cast<double>(kImpostorTreeCullDist));
+            }
         }
 
         // Give the pass' per-tile frustum cull a Y range that covers this world's
@@ -4313,6 +4718,7 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         if (hitchOn < 0) hitchOn = getenv("ENGINE_HITCH_DEBUG") != nullptr;
         u32 enqNew = 0;
         propsPushWind(g_world);
+        propsPollImpostorAtlases();
 
         engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
         if (!ht || !ht->initialized) return;
@@ -4436,6 +4842,25 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
         if (!g_propsDisabled) {
             propsCullUpdate(ht, views.data(), n);
         }
+
+        // Lazy impostor atlas requests (Phase 4): rescan when the camera moved
+        // more than kImpostorRequestIntervalM or every 10 frames, so freshly
+        // scattered tiles trigger their variants too.
+        if (g_impostorsEnabled) {
+            static float lastCam[3]    = {1.0e30f, 1.0e30f, 1.0e30f};
+            static u32 framesSinceScan = 0;
+            framesSinceScan++;
+            const float mdx = camPos[0] - lastCam[0];
+            const float mdy = camPos[1] - lastCam[1];
+            const float mdz = camPos[2] - lastCam[2];
+            const float moveSq = mdx * mdx + mdy * mdy + mdz * mdz;
+            if (framesSinceScan >= 10 ||
+                moveSq > kImpostorRequestIntervalM * kImpostorRequestIntervalM) {
+                propsRequestImpostorAtlases(camPos);
+                memcpy(lastCam, camPos, sizeof(lastCam));
+                framesSinceScan = 0;
+            }
+        }
     }
 
     void azgaarPropsDestroy(void) {
@@ -4468,6 +4893,16 @@ static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
             .lod     = {PROPS_LOD_SWITCH, PROPS_LOD_FAR2_SWITCH, PROPS_LOD_FADE, 0.0f},
             .playerPos = {1.0e9f, 1.0e9f, 1.0e9f, 0.0f}};
         engine::vulkanResourceSetAzgaarPropsData(&off);
+        for (u32 sp = 0; sp < AZGAAR_PROP_COUNT; sp++) {
+            g_impostorReady[sp].store(false, std::memory_order_relaxed);
+            g_impostorAtlasMask[sp].store(0, std::memory_order_relaxed);
+        }
+        g_impostorCullDirty = false;
+        g_impostorVariants.clear();
+        for (u32 sp = 0; sp < AZGAAR_PROP_COUNT; sp++) {
+            g_impostorSeenMask[sp] = 0;
+            for (u32 v = 0; v < kImpostorVariantSlots; v++) g_impostorVariantLookup[sp][v] = -1;
+        }
 
         g_variantSphereC.clear();
         g_variantSphereR.clear();
