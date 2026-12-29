@@ -51,6 +51,7 @@ layout(push_constant) uniform RiverPushConstants {
     float projM11;
     float projM20;  // jittered-VP x translation term (TAA), 0 when jitter off
     float projM21;  // jittered-VP y translation term (TAA)
+    uint  materialIndex;
 } pc;
 
 // ── Scene depth sampling ───────────────────────────────────────────────
@@ -59,21 +60,6 @@ layout(push_constant) uniform RiverPushConstants {
 // channel bed below the water surface.  Same reconstruction as azgaar_water.
 float linearizeDepth(float d) {
     return (pc.nearZ * pc.farZ) / max(pc.nearZ + (pc.farZ - pc.nearZ) * d, 1e-7);
-}
-
-vec3 terrainPosAtPixel() {
-    float d = texelFetch(sampler2D(textures[nonuniformEXT(pc.depthIndex)],
-                                   samplers[SAMPLER_NEAREST]),
-                  ivec2(gl_FragCoord.xy), 0).r;
-    vec2 uv  = (vec2(gl_FragCoord.xy) + 0.5) / vec2(pc.width, pc.height);
-    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    float linZ  = linearizeDepth(d);
-    // Add back the TAA jitter translation so the recovered terrain height is
-    // stable frame-to-frame (same fix as azgaar_water.frag).
-    vec3 viewPos = vec3((ndc.x + pc.projM20) * linZ / pc.projM00,
-                        (ndc.y + pc.projM21) * linZ / pc.projM11,
-                        -linZ);
-    return (sceneBuffer.cameras[0].invView * vec4(viewPos, 1.0)).xyz;
 }
 
 // ── Ripple field ────────────────────────────────────────────────────────
@@ -144,22 +130,20 @@ void main() {
     float fragLinZ  = -fragView.z;
     float sceneLinZ = linearizeDepth(sceneD);
 
-    float waterY = inWorldPos.y;
     // Reverse-Z: 0 is the far/sky clear value and 1 is the near plane.
     bool hasScene = sceneD > 0.000001;
-    vec3 terrainPos = vec3(0.0);
-    float sceneDepth = 2.0;
+    float sceneGround = 0.0;
     if (hasScene) {
-        terrainPos = terrainPosAtPixel();
-        sceneDepth = waterY - terrainPos.y;
+        sceneGround = texelFetch(sampler2D(textures[nonuniformEXT(pc.materialIndex)],
+                                           samplers[SAMPLER_NEAREST]),
+                                 ivec2(gl_FragCoord.xy), 0).a;
     }
 
     // ── Smooth analytic channel depth ────────────────────────────────────
     // Mirrors azgaarRiverCarveDepth(): the carved channel is a rounded trough
-    // (flat-ish bed, sloped banks).  Far from the camera the rendered bed is
-    // the coarse 8 m lattice, so the scene-depth depth is faceted and the
-    // depth-tinted water bands along the lattice rows; blend to this smooth
-    // profile once the high-resolution river-bed corridor ends.
+    // (flat-ish bed, sloped banks).  Use this analytic profile for coverage
+    // and absorption so the waterline stays smooth even where the rendered
+    // bed is the coarse 8 m lattice.
     float bankNoise = sin(inWorldPos.x * 0.17 + inWorldPos.z * 0.11) * 0.60 +
                       sin(inWorldPos.x * 0.043 - inWorldPos.z * 0.071) * 0.40;
     float carveW = max(inCarveW, 0.5);
@@ -170,20 +154,13 @@ void main() {
     float carve = dep * (1.0 - smoothstep(inner, hw, abs(inCrossCoord)));
     float analyticDepth = carve - dep + inTargetDepth;
 
-    float distToCam = length(sceneBuffer.cameras[0].position.xyz - inWorldPos);
-    float farT = smoothstep(70.0, 110.0, distToCam);
-    float colorDepth = max(mix(max(sceneDepth, 0.0), analyticDepth, farT), 0.0);
+    float colorDepth = max(analyticDepth, 0.0);
 
     // ── Occlusion ────────────────────────────────────────────────────────
-    // The ribbon is in front of the carved bed; anything closer (grass blades,
-    // buildings, bridges, terrain on the far bank) occludes it.  Beyond the
-    // river-bed corridor the rendered bed is the coarse 8 m lattice, whose
-    // triangles can poke up to the bank freeboard (~0.35 m) above the water
-    // plane inside the channel; those are the terrain bed, not occluders, so
-    // skip the depth test for geometry sitting at or just above the water
-    // surface.  The analytic water extent below then keeps the far river
-    // continuous instead of breaking into sand bars along the lattice rows.
-    bool sceneIsBed = hasScene && terrainPos.y <= waterY + 0.6;
+    // The material G-buffer marks terrain as ground.  Skip the manual depth
+    // test for that bed so coarse or fine terrain triangles cannot cut the
+    // water into sand bars.  Player, props and grass still occlude normally.
+    bool sceneIsBed = hasScene && sceneGround > 0.5;
     if (hasScene && !sceneIsBed && fragLinZ > sceneLinZ + 0.02) discard;
 
     // Hard cull over dry land: the water surface is keyed to the undisturbed

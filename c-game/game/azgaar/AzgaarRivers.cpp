@@ -797,21 +797,20 @@ static void buildRiverBedRun(const AzgaarWorld* world, const AzgaarRiver* river,
             // The walkable surface is the coarse physics lattice; the corridor
             // samples the analytic heightAt (the carved channel incl. its
             // banks) and only ever digs BELOW the coarse surface, so it can
-            // never occlude the walkable surface or the player.  Do not gate
-            // the dig on the water depth: the shallow shoreline band is right
-            // where the waterline sits, and keeping it on the coarse surface
-            // left a ~0.5-0.8 m cliff between the coarse bank and the carved
-            // bed that the 0.25 m grid resolved as a sawtooth of triangular
-            // wedges along the waterline at grazing view angles.  The analytic
-            // bank is a gentle continuous slope, so following it gives a
-            // smooth shoreline.
+            // never occlude the walkable surface or the player.  Gate the dig
+            // and the corridor weight on the COARSE water depth.  Where the
+            // coarse bank is above the water, leave it in charge instead of
+            // switching between the coarse and analytic surfaces at the
+            // waterline; that switch is what produced triangular wedges at
+            // grazing angles.  Deeper water hides the fine bed detail.
             float coarseY = ht ? engine::heightmapTerrainSamplePhysics(ht, sx, sz) : 0.0f;
             float exactY  = groundAt ? groundAt(groundUserData, sx, sz)
                            : (ht ? engine::heightmapTerrainSample(ht, sx, sz)
                                  : riverBedFallbackHeight(world, sx, sz));
             if (!ht) coarseY = exactY;
 
-            float dig = blend;
+            float chan = ht ? riverBedSmoothstep(0.35f, 0.85f, waterY - coarseY) : 1.0f;
+            float dig = blend * chan;
             float y   = coarseY;
             if (exactY < coarseY) {
                 y = coarseY + (exactY - coarseY) * dig;
@@ -826,10 +825,11 @@ static void buildRiverBedRun(const AzgaarWorld* world, const AzgaarRiver* river,
             v->position[1] = y;
             v->position[2] = sz;
             v->normal[0] = 0.0f; v->normal[1] = 1.0f; v->normal[2] = 0.0f;
-            // Corridor blend (fades to 0 at the outer margin and run ends) plus
-            // the ribbon water plane; the fragment shader resolves the wet
-            // fraction per pixel from waterY - fragY so the shoreline is smooth.
-            v->wetness = blend;
+            // Corridor blend (fades to 0 at the outer margin, run ends and
+            // shallow coarse bank) plus the ribbon water plane; the fragment
+            // shader resolves the wet fraction per pixel from waterY - fragY
+            // so the shoreline is smooth.
+            v->wetness = blend * chan;
             v->waterY  = waterY;
         }
     }

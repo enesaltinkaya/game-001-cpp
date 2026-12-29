@@ -29,6 +29,7 @@ typedef struct RiverPushConstants {
     float projM11;
     float projM20;
     float projM21;
+    u32 materialIndex;
 } RiverPushConstants;
 
 static VulkanPipe pipe;
@@ -211,7 +212,8 @@ void VulkanAzgaarRiverPass::update() {
 
     VulkanImage* sceneColor  = vulkanFrameResourcesGetSceneColor();
     VulkanImage* depthImage  = vulkanFrameResourcesGetDepth();
-    if (!sceneColor || !depthImage) return;
+    VulkanImage* materialImage = vulkanFrameResourcesGetMaterial();
+    if (!sceneColor || !depthImage || !materialImage) return;
 
     Entity* camEntity = cameraGetEntity();
     Camera* cam       = camEntity ? getComponent(camEntity->scene, Camera, camEntity->id) : NULL;
@@ -220,8 +222,10 @@ void VulkanAzgaarRiverPass::update() {
     // The pass is a pure color pass: no depth attachment.  The scene depth
     // buffer is sampled as a texture in the fragment shader for the manual
     // depth test and to recover the carved channel bed below the water
-    // surface (same pattern as azgaar_water).  Ensure it is readable first.
+    // surface (same pattern as azgaar_water).  The material G-buffer supplies
+    // the terrain ground flag used by the river shader's occlusion test.
     vulkanTransition(cmd, depthImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+    vulkanTransition(cmd, materialImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
 
     vulkanBeginRender(.cmd      = cmd,
                       .pipe      = &pipe,
@@ -245,6 +249,7 @@ void VulkanAzgaarRiverPass::update() {
         .projM11    = cam->cameraUbo.projection[1][1],
         .projM20    = cam->cameraUbo.projection[2][0],
         .projM21    = cam->cameraUbo.projection[2][1],
+        .materialIndex = (u32)materialImage->sampledPoolIndex,
     };
     vulkanPush(cmd, &pipe, sizeof(pc), &pc);
 
