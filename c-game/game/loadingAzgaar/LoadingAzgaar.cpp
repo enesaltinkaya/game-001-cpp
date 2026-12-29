@@ -577,7 +577,9 @@ void LoadingAzgaarSystem::update() {
             azgaarWeatherInit(&azgaarWorld);
             // Build the river ribbons + wet-strip decals + river-point hash,
             // and upload the ribbon mesh to the azgaar_river pass.
-            azgaarRiversInit(&azgaarWorld);
+            azgaarRiversInit(&azgaarWorld,
+                             azgaarHeightmapSrc.vtable.heightAt,
+                             &azgaarHeightmapSrc);
             // Landmarks (workstream E) run after the river hash so bridges
             // can span their river; also publishes the sacred-forest density
             // discs the props scatter queries during gameplay.

@@ -160,6 +160,7 @@ static void appendDecals(DecalGpu* dst, u32* count, const DecalInstance* src, si
 }
 
 void VulkanDecalPass::update() {
+    if (getenv("ENGINE_DECALS_DISABLED")) return;
     elapsedCPU = utils::nanos();
     elapsedGPU = 0;
     if (vulkan.skipFrame) { elapsedCPU = utils::nanos() - elapsedCPU; return; }

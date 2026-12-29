@@ -19,7 +19,23 @@ struct AzgaarRiverNearHit {
 
 // Build the ribbon mesh + hash + wet-strip decals and upload the mesh.
 // No-op when the kill switch is set or there is no river geometry.
-void azgaarRiversInit(const AzgaarWorld* world);
+// `groundAt` is the heightmap source' exact heightAt callback (same contract
+// as azgaarSettlementsInit): it includes the settlement plateau, detail noise
+// and river carve, so the ribbon water surface matches the rendered terrain.
+void azgaarRiversInit(const AzgaarWorld* world,
+                      float (*groundAt)(void* userData, float wx, float wz) = nullptr,
+                      void* groundUserData = nullptr);
+
+// Rebuild the high-resolution river-bed corridor around (anchorX, anchorZ)
+// when the camera has moved far enough (or when the heightmap terrain first
+// becomes active).  Called from the streaming system each frame; cheap when
+// the anchor has not moved.
+void azgaarRiverBedUpdate(float anchorX, float anchorZ);
+
+// Rebuild the high-resolution river-channel mask sampled by the grass pass
+// around the grass field centre (world XZ).  Cheap when the centre has not
+// moved AZGAAR_RIVER_GRASS_MASK_REBUILD_M.
+void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius = 0.0f);
 
 // Tear down the pass mesh, decals and hash.
 void azgaarRiversClear(void);

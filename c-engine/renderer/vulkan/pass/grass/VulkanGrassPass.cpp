@@ -138,6 +138,11 @@ typedef struct GrassGenPush {
     float clearMaskMinZ;
     float clearMaskSizeX;
     float clearMaskSizeZ;
+    u32   riverMaskIndex;
+    float riverMaskMinX;
+    float riverMaskMinZ;
+    float riverMaskSizeX;
+    float riverMaskSizeZ;
 } GrassGenPush;
 static_assert(sizeof(GrassGenPush) <= 256, "GrassGenPush must fit the 256 byte push budget");
 
@@ -238,6 +243,21 @@ static void clearMaskDestroy(void) {
     clearMaskIndex = 0xFFFFFFFFu;
 }
 
+static VulkanImage riverMaskImage;
+static u32 riverMaskIndex = 0xFFFFFFFFu;
+static float riverMaskMinX;
+static float riverMaskMinZ;
+static float riverMaskSizeX;
+static float riverMaskSizeZ;
+
+static void riverMaskDestroy(void) {
+    if (riverMaskImage.img) {
+        vulkanDestroyImage(&riverMaskImage, VK_NULL_HANDLE);
+        riverMaskImage = VulkanImage{};
+    }
+    riverMaskIndex = 0xFFFFFFFFu;
+}
+
 static GrassBandPc bands[GRASS_BAND_COUNT];
 static u32 bandCount;
 static u32 activeCfg[GRASS_BAND_COUNT];
@@ -247,6 +267,7 @@ static float activeFieldCenter[2];
 static float prevFieldCenter[2];
 static float activeFieldOuter;
 static bool  fieldCenterValid;
+static bool  fieldCenterComputed;
 static float fieldCenterAbs[2];
 
 static bool resourcesReady;
@@ -614,6 +635,7 @@ static void destroyResources(void) {
     }
     if (bladeIbo.buf) vulkanDestroyBuffer(&bladeIbo, VK_NULL_HANDLE);
     clearMaskDestroy();
+    riverMaskDestroy();
     resourcesReady = false;
 }
 
@@ -702,6 +724,49 @@ void vulkanGrassSetClearMask(const u8* pixels, u32 width, u32 height,
     clearMaskSizeZ  = maxZ - minZ;
 }
 
+void vulkanGrassSetRiverMask(const u8* pixels, u32 width, u32 height,
+                             float minX, float minZ, float maxX, float maxZ) {
+    if (!pixels || width == 0u || height == 0u || maxX <= minX || maxZ <= minZ) {
+        riverMaskDestroy();
+        return;
+    }
+
+    // The mask is rebuilt as the field moves but keeps its dimensions, so
+    // reuse the image instead of cycling sampled-pool slots every rebuild.
+    bool reuse = riverMaskImage.img &&
+                 riverMaskImage.extent.width == width &&
+                 riverMaskImage.extent.height == height;
+    if (!reuse) {
+        riverMaskDestroy();
+        VulkanImage img = vulkanCreateImage(.name   = "grass_river_mask",
+                                            .format = VK_FORMAT_R8_UNORM,
+                                            .usage  = VK_IMAGE_USAGE_SAMPLED_BIT |
+                                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                            .width  = static_cast<int>(width),
+                                            .height = static_cast<int>(height));
+        if (!img.img) {
+            utils::warn("grass: river mask creation failed");
+            return;
+        }
+        riverMaskImage = img;
+    }
+
+    VulkanCommand* cmd = vulkanTransientBegin();
+    vulkanTransition(cmd, &riverMaskImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 1);
+    vulkanCopy(.cmd = cmd,
+               .source.data = (void*)pixels,
+               .target.img = &riverMaskImage,
+               .size = static_cast<u32>(static_cast<u64>(width) * height));
+    vulkanTransition(cmd, &riverMaskImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+    vulkanTransientEnd(cmd, 1);
+
+    riverMaskIndex = static_cast<u32>(riverMaskImage.sampledPoolIndex);
+    riverMaskMinX  = minX;
+    riverMaskMinZ  = minZ;
+    riverMaskSizeX = maxX - minX;
+    riverMaskSizeZ = maxZ - minZ;
+}
+
 void vulkanGrassSetFieldCenter(const float* world) {
     if (!world) {
         fieldCenterValid = false;
@@ -710,6 +775,17 @@ void vulkanGrassSetFieldCenter(const float* world) {
     fieldCenterAbs[0] = world[0];
     fieldCenterAbs[1] = world[2];
     fieldCenterValid  = true;
+}
+
+bool vulkanGrassFieldCenter(float* outXZ) {
+    if (!outXZ || !fieldCenterComputed) return false;
+    outXZ[0] = activeFieldCenter[0];
+    outXZ[1] = activeFieldCenter[1];
+    return true;
+}
+
+float vulkanGrassFieldRadius(void) {
+    return fieldCenterComputed ? activeFieldOuter : 0.0f;
 }
 
 // ── Field centre ──────────────────────────────────────────────────────────
@@ -822,6 +898,11 @@ static void generate(VulkanCommand* cmd, u32 fi, u32 tileCount) {
     base.clearMaskMinZ  = clearMaskMinZ;
     base.clearMaskSizeX = clearMaskSizeX;
     base.clearMaskSizeZ = clearMaskSizeZ;
+    base.riverMaskIndex = riverMaskIndex;
+    base.riverMaskMinX  = riverMaskMinX;
+    base.riverMaskMinZ  = riverMaskMinZ;
+    base.riverMaskSizeX = riverMaskSizeX;
+    base.riverMaskSizeZ = riverMaskSizeZ;
 
     (void)tileCount;
 
@@ -1063,6 +1144,7 @@ void VulkanGrassPass::removed() {
     vulkanDestroyPipe(&generatePipe);
     destroyResources();
     generatedFrame = false;
+    fieldCenterComputed = false;
 }
 
 void VulkanGrassPass::preUpdate() {
@@ -1106,6 +1188,7 @@ void VulkanGrassPass::update() {
     activeFieldCenter[0] = center[0];
     activeFieldCenter[1] = center[1];
     activeFieldOuter     = fieldOuterRadius();
+    fieldCenterComputed  = true;
 
     u32           fi = (u32)renderer.flightIndex;
     VulkanCommand* cmd = vulkan.currentCmd;

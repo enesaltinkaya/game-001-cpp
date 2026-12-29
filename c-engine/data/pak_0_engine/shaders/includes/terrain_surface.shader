@@ -131,7 +131,7 @@ mat3 terrainBuildTBN(vec3 geomNormal) {
 // Evaluate the ground surface at `worldPos` with geometry normal `geomNormal`.
 // `frontFacing` is the rasterizer's gl_FrontFacing (pass true from compute,
 // where no facing exists — nothing is back-facing there anyway).
-TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) {
+TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing, float riverCorridor) {
     TerrainSurface ts;
 
     vec3 geometryNormal = terrainSafeNormalize(geomNormal, vec3(0.0, 1.0, 0.0));
@@ -330,7 +330,7 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing) 
     float rockT = 0.0;
     {
         float slope      = 1.0 - max(dot(geometryNormal, vec3(0.0, 1.0, 0.0)), 0.0);
-        float cliffBlend = smoothstep(0.1, 0.4, slope);
+        float cliffBlend = smoothstep(0.1, 0.4, slope) * (1.0 - clamp(riverCorridor, 0.0, 1.0));
         float maxLandY   = sceneBuffer.terrain.worldMax.y;
         float rockAlt    = maxLandY > 1.0
                                ? smoothstep(0.55, 0.85, worldPos.y / maxLandY) * landMask

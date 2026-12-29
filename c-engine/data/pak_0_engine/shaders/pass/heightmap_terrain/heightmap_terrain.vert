@@ -29,13 +29,19 @@ layout(push_constant, std430) uniform HeightmapPC {
 
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec3 inNormal;
+layout(location = 2) in float inWetness; // 0 on terrain, corridor blend 0..1
+layout(location = 3) in float inWaterY;  // river water surface height (corridor only)
 
 layout(location = 0) out vec3 outNormal;
 layout(location = 1) out vec3 outWorldPos;
+layout(location = 2) out float outWetness;
+layout(location = 3) out float outWaterY;
 
 void main() {
     vec3 worldPos = inPos;
     gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(worldPos, 1.0);
     outNormal   = inNormal;
     outWorldPos = worldPos;
+    outWetness  = inWetness;
+    outWaterY   = inWaterY;
 }

@@ -54,6 +54,22 @@ void vulkanHeightmapTerrainSetDebugHeightRampEnabled(bool enabled);
 // exists with uploaded tiles.
 void vulkanHeightmapTerrainDrawPrepass(void);
 
+// High-resolution river-bed corridor.  Vertices use the same world-space
+// position + normal layout as the terrain lattice plus a corridor blend
+// weight (0 on the dry bank, 1 on the carved channel) and the river's water
+// surface height at that point (interpolated so the fragment shader can
+// resolve the wet/dry shoreline per pixel instead of per 1 m grid row).
+struct HeightmapRiverVertex {
+    float position[3];
+    float normal[3];
+    float wetness;
+    float waterY;
+};
+
+void vulkanHeightmapTerrainSetRiverMesh(const void* vertices, u32 vertexCount,
+                                        const void* indices, u32 indexCount);
+void vulkanHeightmapTerrainClearRiverMesh(void);
+
 // One tile that currently has a GPU height texture.  Consumers that sample the
 // height field directly (instead of drawing the lattice) go through the bindless
 // sampled-pool index: the grass pass lifts its tufts off the very same surface

@@ -2341,6 +2341,18 @@ namespace game {
         const float ex = s.bx - s.ax;
         const float ez = s.bz - s.az;
         const float len2 = ex * ex + ez * ez;
+        // Walk the segment at half-texel steps so every texel the centerline
+        // crosses is cleared, not just the texels containing the endpoints
+        // and midpoint.
+        const float step = fminf(texelX, texelZ) * 0.5f;
+        if (step > 0.0f && len2 > 0.0f) {
+            const float len = sqrtf(len2);
+            const u32 steps = static_cast<u32>(ceilf(len / step));
+            for (u32 i = 0u; i <= steps; ++i) {
+                const float t = steps > 0u ? static_cast<float>(i) / static_cast<float>(steps) : 0.0f;
+                clearTexelAt(s.ax + ex * t, s.az + ez * t);
+            }
+        }
         const float radius2 = radius * radius;
         for (i32 z = z0; z <= z1; ++z) {
             const float wz = g_vegetationMaskMinZ +

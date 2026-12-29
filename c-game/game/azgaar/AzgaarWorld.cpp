@@ -212,6 +212,227 @@ static void azgaarScanSvgRivers(const char* svg, u32 len, SvgRiverPath* out, u32
     *outCount = count;
 }
 
+// Bilinear height-grid sample at map px (raw FMG height units).  Used to
+// orient the extracted river centerline: the source is the high end, the
+// mouth the low end.
+static float azgaarHeightGridAtPx(const AzgaarWorld* world, float xPx, float yPx) {
+    if (!world || world->heightGrid.empty() ||
+        world->heightGridWidth < 2u || world->heightGridHeight < 2u) return 0.0f;
+    float cellW = static_cast<float>(world->widthPx) / static_cast<float>(world->heightGridWidth);
+    float cellH = static_cast<float>(world->heightPx) / static_cast<float>(world->heightGridHeight);
+    float gx = xPx / cellW - 0.5f;
+    float gy = yPx / cellH - 0.5f;
+    i32 x1 = static_cast<i32>(floorf(gx));
+    i32 y1 = static_cast<i32>(floorf(gy));
+    float tx = gx - static_cast<float>(x1);
+    float ty = gy - static_cast<float>(y1);
+    if (x1 < 0) { x1 = 0; tx = 0.0f; }
+    if (y1 < 0) { y1 = 0; ty = 0.0f; }
+    if (x1 > static_cast<i32>(world->heightGridWidth) - 2) {
+        x1 = static_cast<i32>(world->heightGridWidth) - 2;
+        tx = 1.0f;
+    }
+    if (y1 > static_cast<i32>(world->heightGridHeight) - 2) {
+        y1 = static_cast<i32>(world->heightGridHeight) - 2;
+        ty = 1.0f;
+    }
+    u32 w = world->heightGridWidth;
+    float top = world->heightGrid[static_cast<u32>(y1) * w + static_cast<u32>(x1)]
+              + (world->heightGrid[static_cast<u32>(y1) * w + static_cast<u32>(x1 + 1)] -
+                 world->heightGrid[static_cast<u32>(y1) * w + static_cast<u32>(x1)]) * tx;
+    float bottom = world->heightGrid[static_cast<u32>(y1 + 1) * w + static_cast<u32>(x1)]
+                 + (world->heightGrid[static_cast<u32>(y1 + 1) * w + static_cast<u32>(x1 + 1)] -
+                    world->heightGrid[static_cast<u32>(y1 + 1) * w + static_cast<u32>(x1)]) * tx;
+    return top + (bottom - top) * ty;
+}
+
+// FMG's SVG river paths are closed outlines: one bank from mouth to source,
+// then the other bank back to the mouth.  Flattening the whole path as a
+// centerline makes the river double back on itself (reversed flow halfway,
+// overlapping ribbon, wrong width profile).  Split the outline at its
+// arc-length midpoint (the source turn-around), resample both banks to a
+// common arc length, average them into a single centerline, and orient it
+// source -> mouth using the height grid.
+static void azgaarRiverCenterline(const AzgaarWorld* world,
+                                  const float* pts, u32 n,
+                                  std::vector<float>& out) {
+    out.clear();
+    if (n < 2u) return;
+
+    std::vector<float> cumRaw(n);
+    cumRaw[0] = 0.0f;
+    for (u32 i = 0u; i + 1u < n; ++i) {
+        float dx = pts[(i + 1u) * 2u] - pts[i * 2u];
+        float dy = pts[(i + 1u) * 2u + 1u] - pts[i * 2u + 1u];
+        cumRaw[i + 1u] = cumRaw[i] + sqrtf(dx * dx + dy * dy);
+    }
+    float totalLen = cumRaw[n - 1u];
+    float closeDx = pts[(n - 1u) * 2u] - pts[0];
+    float closeDy = pts[(n - 1u) * 2u + 1u] - pts[1];
+    float closeDist = sqrtf(closeDx * closeDx + closeDy * closeDy);
+    bool closed = n >= 4u && totalLen > 1e-4f && closeDist < 0.05f * totalLen;
+    if (!closed) {
+        out.assign(pts, pts + n * 2u);
+        return;
+    }
+
+    // The outline turns around at the far end of the river (the source).
+    // Use the arc-length midpoint of the closed outline rather than the
+    // Euclidean farthest point: on a meandering river a bend can be farther
+    // from the mouth than the source is, which would split the banks at the
+    // wrong place.
+    u32 turn = 0u;
+    float halfLen = totalLen * 0.5f;
+    for (u32 i = 1u; i < n; ++i) {
+        if (cumRaw[i] >= halfLen) { turn = i; break; }
+    }
+    if (turn < 2u || turn + 2u >= n) {
+        out.assign(pts, pts + n * 2u);
+        return;
+    }
+
+    u32 na = turn + 1u;
+    u32 nb = n - turn;
+    std::vector<float> bankB(nb * 2u);
+    for (u32 i = 0u; i < nb; ++i) {
+        u32 src = n - 1u - i;
+        bankB[i * 2u] = pts[src * 2u];
+        bankB[i * 2u + 1u] = pts[src * 2u + 1u];
+    }
+    std::vector<float> cumA(na), cumB(nb);
+    cumA[0] = 0.0f;
+    for (u32 i = 1u; i < na; ++i) {
+        float dx = pts[i * 2u] - pts[(i - 1u) * 2u];
+        float dy = pts[i * 2u + 1u] - pts[(i - 1u) * 2u + 1u];
+        cumA[i] = cumA[i - 1u] + sqrtf(dx * dx + dy * dy);
+    }
+    cumB[0] = 0.0f;
+    for (u32 i = 1u; i < nb; ++i) {
+        float dx = bankB[i * 2u] - bankB[(i - 1u) * 2u];
+        float dy = bankB[i * 2u + 1u] - bankB[(i - 1u) * 2u + 1u];
+        cumB[i] = cumB[i - 1u] + sqrtf(dx * dx + dy * dy);
+    }
+
+    auto sample = [](const float* p, const std::vector<float>& cum, u32 count,
+                     float s, float& ox, float& oy) {
+        if (s <= 0.0f || count < 2u) { ox = p[0]; oy = p[1]; return; }
+        if (s >= cum[count - 1u]) {
+            ox = p[(count - 1u) * 2u];
+            oy = p[(count - 1u) * 2u + 1u];
+            return;
+        }
+        u32 lo = 0u, hi = count - 1u;
+        while (lo + 1u < hi) {
+            u32 mid = (lo + hi) >> 1;
+            if (cum[mid] <= s) lo = mid;
+            else hi = mid;
+        }
+        float seg = cum[lo + 1u] - cum[lo];
+        float t = seg > 1e-8f ? (s - cum[lo]) / seg : 0.0f;
+        ox = p[lo * 2u] + (p[(lo + 1u) * 2u] - p[lo * 2u]) * t;
+        oy = p[lo * 2u + 1u] + (p[(lo + 1u) * 2u + 1u] - p[lo * 2u + 1u]) * t;
+    };
+
+    u32 m = na > nb ? na : nb;
+    out.resize(m * 2u);
+    float lenA = cumA[na - 1u];
+    float lenB = cumB[nb - 1u];
+    for (u32 k = 0u; k < m; ++k) {
+        float t = m > 1u ? static_cast<float>(k) / static_cast<float>(m - 1u) : 0.0f;
+        float ax, ay, bx, by;
+        sample(pts, cumA, na, lenA * t, ax, ay);
+        sample(bankB.data(), cumB, nb, lenB * t, bx, by);
+        out[k * 2u] = (ax + bx) * 0.5f;
+        out[k * 2u + 1u] = (ay + by) * 0.5f;
+    }
+
+    // Orient source -> mouth: the outline starts at the mouth (low ground)
+    // for most rivers; reverse when the start is not higher than the end.
+    float hStart = azgaarHeightGridAtPx(world, out[0], out[1]);
+    float hEnd = azgaarHeightGridAtPx(world, out[(m - 1u) * 2u], out[(m - 1u) * 2u + 1u]);
+    if (hStart <= hEnd) {
+        for (u32 i = 0u; i < m / 2u; ++i) {
+            u32 j = m - 1u - i;
+            float x = out[i * 2u], y = out[i * 2u + 1u];
+            out[i * 2u] = out[j * 2u];
+            out[i * 2u + 1u] = out[j * 2u + 1u];
+            out[j * 2u] = x;
+            out[j * 2u + 1u] = y;
+        }
+    }
+}
+
+// Smooth the averaged bank centerline and resample it in map space.  The SVG
+// outline is dense, but averaging the two banks leaves small kinks and long
+// straight runs.  A couple of Laplacian passes followed by Catmull-Rom
+// interpolation gives both the terrain carve and the ribbon the same smooth
+// curve.  Spacing is four metres in world space (map px are scaled by
+// metersPerPixel), so no additional faceting is introduced by the ribbon.
+static void azgaarRiverSmoothCenterline(const AzgaarWorld* world, std::vector<float>& points) {
+    u32 n = static_cast<u32>(points.size() / 2u);
+    if (n < 3u) return;
+
+    std::vector<float> src = points;
+    std::vector<float> dst(points.size());
+    for (u32 pass = 0; pass < 2u; ++pass) {
+        dst = src;
+        for (u32 i = 1u; i + 1u < n; ++i) {
+            dst[i * 2u] = src[i * 2u] * 0.5f +
+                (src[(i - 1u) * 2u] + src[(i + 1u) * 2u]) * 0.25f;
+            dst[i * 2u + 1u] = src[i * 2u + 1u] * 0.5f +
+                (src[(i - 1u) * 2u + 1u] + src[(i + 1u) * 2u + 1u]) * 0.25f;
+        }
+        src.swap(dst);
+    }
+    points = src;
+
+    std::vector<float> cum(n);
+    cum[0] = 0.0f;
+    float totalLen = 0.0f;
+    for (u32 i = 0u; i + 1u < n; ++i) {
+        float dx = points[(i + 1u) * 2u] - points[i * 2u];
+        float dy = points[(i + 1u) * 2u + 1u] - points[i * 2u + 1u];
+        totalLen += sqrtf(dx * dx + dy * dy);
+        cum[i + 1u] = totalLen;
+    }
+    if (totalLen < 1e-5f) return;
+
+    float spacingPx = world && world->metersPerPixel > 0.0f
+                          ? 4.0f / world->metersPerPixel : 0.04f;
+    if (spacingPx < 0.01f) spacingPx = 0.01f;
+    u32 outCount = static_cast<u32>(ceilf(totalLen / spacingPx)) + 1u;
+    if (outCount < 2u) outCount = 2u;
+    if (outCount > 65536u) outCount = 65536u;
+
+    std::vector<float> smoothed(static_cast<size_t>(outCount) * 2u);
+    float step = totalLen / static_cast<float>(outCount - 1u);
+    u32 seg = 0u;
+    auto catmullRom = [](float p0, float p1, float p2, float p3, float t) {
+        float t2 = t * t;
+        float t3 = t2 * t;
+        return 0.5f * (2.0f * p1 + (-p0 + p2) * t +
+                       (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
+                       (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
+    };
+    for (u32 k = 0u; k < outCount; ++k) {
+        float target = fminf(static_cast<float>(k) * step, totalLen);
+        while (seg + 1u < n && cum[seg + 1u] < target) ++seg;
+        if (seg >= n - 1u) seg = n - 2u;
+        float segLen = cum[seg + 1u] - cum[seg];
+        float t = segLen > 1e-8f ? (target - cum[seg]) / segLen : 0.0f;
+        t = fmaxf(0.0f, fminf(1.0f, t));
+        u32 i0 = seg > 0u ? seg - 1u : 0u;
+        u32 i1 = seg;
+        u32 i2 = seg + 1u;
+        u32 i3 = i2 + 1u < n ? i2 + 1u : i2;
+        smoothed[k * 2u] = catmullRom(points[i0 * 2u], points[i1 * 2u],
+                                      points[i2 * 2u], points[i3 * 2u], t);
+        smoothed[k * 2u + 1u] = catmullRom(points[i0 * 2u + 1u], points[i1 * 2u + 1u],
+                                           points[i2 * 2u + 1u], points[i3 * 2u + 1u], t);
+    }
+    points = std::move(smoothed);
+}
+
 static void parseRivers(AzgaarWorld* world, const char* data, u32 size) {
     u32 svgLen = 0, riversLen = 0;
     const char* svg    = azgaarMapSection(data, size, 5u, &svgLen);
@@ -235,7 +456,7 @@ static void parseRivers(AzgaarWorld* world, const char* data, u32 size) {
                 r->source        = static_cast<u32>(jsonNumberOr(obj, "source", 0.0));
                 r->mouth         = static_cast<u32>(jsonNumberOr(obj, "mouth", 0.0));
                 r->discharge     = static_cast<float>(jsonNumberOr(obj, "discharge", 0.0));
-                r->lengthKm      = static_cast<float>(jsonNumberOr(obj, "length", 0.0));
+                r->lengthPx      = static_cast<float>(jsonNumberOr(obj, "length", 0.0));
                 r->widthPx       = static_cast<float>(jsonNumberOr(obj, "width", 0.0));
                 r->widthFactor   = static_cast<float>(jsonNumberOr(obj, "widthFactor", 1.0));
                 r->sourceWidthPx = static_cast<float>(jsonNumberOr(obj, "sourceWidth", 0.0));
@@ -258,8 +479,8 @@ static void parseRivers(AzgaarWorld* world, const char* data, u32 size) {
     world->riverCount = svgCount;
     if (svgCount) {
         world->rivers.resize(svgCount);
-        // A 4096-float temp (2048 points) comfortably covers the densest path.
-        std::vector<float> tmp(4096u);
+        // Long outlined rivers can contain thousands of cubic samples.
+        std::vector<float> tmp(32768u);
         for (u32 p = 0; p < svgCount; p++) {
             AzgaarRiver* r = &world->rivers[p];
             *r = AzgaarRiver{};
@@ -275,7 +496,7 @@ static void parseRivers(AzgaarWorld* world, const char* data, u32 size) {
                 r->source        = m->source;
                 r->mouth         = m->mouth;
                 r->discharge     = m->discharge;
-                r->lengthKm      = m->lengthKm;
+                r->lengthPx      = m->lengthPx;
                 r->widthPx       = m->widthPx;
                 r->widthFactor   = m->widthFactor;
                 r->sourceWidthPx = m->sourceWidthPx;
@@ -288,10 +509,15 @@ static void parseRivers(AzgaarWorld* world, const char* data, u32 size) {
             }
 
             u32 pc = 0;
-            azgaarParseSvgPathD(svgPaths[p].d, svgPaths[p].dLen, tmp.data(), &pc, 2048u);
+            azgaarParseSvgPathD(svgPaths[p].d, svgPaths[p].dLen, tmp.data(), &pc, 16384u);
             if (pc) {
-                r->pointsPx.assign(tmp.data(), tmp.data() + pc * 2);
-                r->pointCount = pc;
+                std::vector<float> centerline;
+                azgaarRiverCenterline(world, tmp.data(), pc, centerline);
+                azgaarRiverSmoothCenterline(world, centerline);
+                if (!centerline.empty()) {
+                    r->pointsPx = std::move(centerline);
+                    r->pointCount = static_cast<u32>(r->pointsPx.size() / 2u);
+                }
             }
         }
     }
@@ -314,6 +540,22 @@ float azgaarRiverWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
     if (w < 2.0f)  w = 2.0f;
     if (w > 40.0f) w = 40.0f;
     return w;
+}
+
+float azgaarRiverCarveWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
+                                  float frac) {
+    float w = azgaarRiverWidthMeters(world, river, frac);
+    if (w < AZGAAR_RIVER_MIN_CARVE_WIDTH_M) w = AZGAAR_RIVER_MIN_CARVE_WIDTH_M;
+    // Organic width variation along the river: a deterministic, arc-length
+    // phase modulation so the carved banks and the ribbon edge are not
+    // ruler-straight.  Shared by the carve index and the ribbon builder, so
+    // the ribbon always covers the carved channel.  Keep the phase at a
+    // few dozen cycles over the whole river (not 1000) so the width changes
+    // over tens/hundreds of metres instead of every few metres.
+    float phase = frac * 2.0f * 3.14159265f * 25.0f +
+                  static_cast<float>(river->id) * 1.7f;
+    float wobble = 0.18f * sinf(phase) + 0.08f * sinf(phase * 2.3f + 0.9f);
+    return w * (1.0f + wobble);
 }
 
 static inline float azgaarRiverSmoothstep(float edge0, float edge1, float x) {
@@ -342,7 +584,7 @@ void azgaarRiverCarveBuild(AzgaarWorld* world) {
 
     idx.minX     = -halfW;
     idx.minZ     = -halfH;
-    idx.cellSize = 128.0f;
+    idx.cellSize = 64.0f;
     idx.cellsX   = static_cast<u32>(ceilf(worldW / idx.cellSize));
     idx.cellsZ   = static_cast<u32>(ceilf(worldH / idx.cellSize));
     if (idx.cellsX == 0u || idx.cellsZ == 0u) return;
@@ -358,22 +600,29 @@ void azgaarRiverCarveBuild(AzgaarWorld* world) {
             azgaarMapToWorld(world, river->pointsPx[i * 2], river->pointsPx[i * 2 + 1],
                              &wx[i], &wz[i]);
         }
-        float lengthM = river->lengthKm * 1000.0f;
-        float cum     = 0.0f;
+        // Width profile fraction uses the actual world-space centerline
+        // length (the metadata `length` is in map pixels, not metres).
+        float totalLen = 0.0f;
+        for (u32 i = 0; i + 1u < n; ++i) {
+            float ex = wx[i + 1u] - wx[i];
+            float ez = wz[i + 1u] - wz[i];
+            totalLen += sqrtf(ex * ex + ez * ez);
+        }
+        float cum = 0.0f;
         for (u32 i = 0; i + 1u < n; ++i) {
             float ex = wx[i + 1u] - wx[i];
             float ez = wz[i + 1u] - wz[i];
             float segLen = sqrtf(ex * ex + ez * ez);
+            float fracA = totalLen > 1e-6f ? cum / totalLen : 0.0f;
+            float fracB = totalLen > 1e-6f ? (cum + segLen) / totalLen : 1.0f;
+            cum += segLen;
             if (segLen < 1e-4f) continue;
-            float fracA = lengthM > 1e-6f ? cum / lengthM : 0.0f;
-            float fracB = lengthM > 1e-6f ? (cum + segLen) / lengthM : 1.0f;
             AzgaarRiverCarveSeg s;
             s.ax = wx[i];      s.az = wz[i];
             s.bx = wx[i + 1u]; s.bz = wz[i + 1u];
-            s.widthA = azgaarRiverWidthMeters(world, river, fracA);
-            s.widthB = azgaarRiverWidthMeters(world, river, fracB);
+            s.widthA = azgaarRiverCarveWidthMeters(world, river, fracA);
+            s.widthB = azgaarRiverCarveWidthMeters(world, river, fracB);
             idx.segs.push_back(s);
-            cum += segLen;
         }
     }
     if (idx.segs.empty()) return;
@@ -451,9 +700,24 @@ float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz) {
     u32 end   = idx.cellStart[cell + 1u];
     if (start == end) return 0.0f;
 
+    // World-anchored bank variation keeps the channel from reading as a
+    // sequence of ruler-straight lattice facets.  It is deterministic and
+    // shared by every heightmap tile, so physics and rendering agree.
+    // Hoist it out of the segment loop: it only depends on the query point.
+    float bankNoise = sinf(wx * 0.17f + wz * 0.11f) * 0.60f +
+                      sinf(wx * 0.043f - wz * 0.071f) * 0.40f;
+
     float best = 0.0f;
     for (u32 i = start; i < end; ++i) {
         const AzgaarRiverCarveSeg& s = idx.segs[idx.cellSegs[i]];
+        // Cheap bounding-box reject before the projection/sqrt.  The segment
+        // half-width is at most 1.1x the metadata width (bank noise), so this
+        // never rejects a segment that could actually carve the point.
+        float segHalfW = fmaxf(s.widthA, s.widthB) * 0.55f;
+        if (wx < fminf(s.ax, s.bx) - segHalfW || wx > fmaxf(s.ax, s.bx) + segHalfW ||
+            wz < fminf(s.az, s.bz) - segHalfW || wz > fmaxf(s.az, s.bz) + segHalfW) {
+            continue;
+        }
         float ex = s.bx - s.ax;
         float ez = s.bz - s.az;
         float len2 = ex * ex + ez * ez;
@@ -464,13 +728,23 @@ float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz) {
         float dz = wz - (s.az + ez * t);
         float d2 = dx * dx + dz * dz;
         float w  = s.widthA + (s.widthB - s.widthA) * t;
-        float hw = w * 0.5f;
+        float hw = w * 0.5f * (1.0f + 0.10f * bankNoise);
+        if (hw < 0.5f) hw = 0.5f;
         if (d2 >= hw * hw) continue;
         float d = sqrtf(d2);
-        float dep = 1.2f + 0.06f * w;
-        if (dep < 1.2f) dep = 1.2f;
-        if (dep > 4.0f) dep = 4.0f;
-        float inner = hw * 0.50f;
+        float dep = 0.9f + 0.04f * w;
+        if (dep < 0.9f) dep = 0.9f;
+        if (dep > 2.6f) dep = 2.6f;
+        dep *= 1.0f + 0.06f * bankNoise;
+        // Rounded channel: a broad flat-ish bed with a gentler bank
+        // transition than the old 18%-of-half-width wall.  Wider rivers get
+        // a proportionally wider bank slope.  The 8 m terrain grid resolves
+        // the banks, and the high-resolution river corridor mesh resolves the
+        // bed shape at sub-metre spacing near the camera.
+        float innerFrac = 0.55f + 0.10f * fminf(w / 40.0f, 1.0f) + 0.06f * bankNoise;
+        float inner = hw * innerFrac;
+        if (inner < 0.0f) inner = 0.0f;
+        if (inner > hw) inner = hw;
         float carve = dep * (1.0f - azgaarRiverSmoothstep(inner, hw, d));
         if (carve > best) best = carve;
     }

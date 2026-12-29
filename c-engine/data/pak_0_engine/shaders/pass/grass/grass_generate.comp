@@ -122,6 +122,16 @@ void main() {
     atomicAdd(indirect.stats[statBase + 1u], 1u);
 
     float clearMask = grassClearMask(worldXZ);
+    // The vegetation mask texel is coarse (~12-23 m); sharpen the bilinear
+    // falloff so river channels, roads and settlements stay clear instead of
+    // letting blades grow in the feathered half-texel band.
+    clearMask = smoothstep(0.25, 0.75, clearMask);
+    // The carved river channel is narrower than the vegetation mask texel:
+    // its bilinear feather still leaves a band of blades standing in the
+    // water.  The near-field river mask rasterizes the actual channel, so
+    // fade the turf out across it.
+    float riverMask = grassRiverMask(worldXZ);
+    clearMask *= 1.0 - smoothstep(0.05, 0.85, riverMask);
     if (clearMask <= 0.0) return;
 
     float fadeOuter = (fieldOuter > 0.0) ? fieldOuter : outer;
@@ -136,7 +146,7 @@ void main() {
     atomicAdd(indirect.stats[statBase + 2u], 1u);
 
     TerrainSurface surface =
-        terrainSurface(vec3(worldXZ.x, groundY, worldXZ.y), groundNormal, true);
+        terrainSurface(vec3(worldXZ.x, groundY, worldXZ.y), groundNormal, true, 0.0);
 
     float coverage = clamp((surface.grassMask - coverageOffset) * coverageGain, 0.0, 1.0);
     coverage       = min(coverage + coverageBias, 1.0) * rangeFade * clearMask;

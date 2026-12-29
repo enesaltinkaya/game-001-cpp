@@ -16,6 +16,8 @@
 
 layout(location = 0) in vec3 inNormal;
 layout(location = 1) in vec3 inWorldPos;
+layout(location = 2) in float inWetness;
+layout(location = 3) in float inWaterY;
 
 layout(location = 0) out vec4 outColor;     // scene color (HDR, R16G16B16A16)
 layout(location = 1) out vec2 outNormal;    // oct-encoded world normal (R16G16)
@@ -31,6 +33,10 @@ layout(push_constant, std430) uniform HeightmapPC {
     vec4 flags;  // x = heightScale, y = texDim (TEX), z = wireFrame,
                  // w = debugHeightRamp
 } pc;
+
+// set1/binding0 is the tile's R32F height texture (bound for the coarse
+// lattice pipes; nothing in this shader samples it any more — the river
+// corridor mesh replaces the coarse lattice inside the channel).
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
@@ -123,6 +129,12 @@ float turfGrainFaded(vec2 p, float dpx, float dpy) {
 }
 
 void main() {
+    // River-corridor pipe marks itself via pc.flags.x == 0 (heightScale is
+    // unused by this shader).  At the outer margin and run ends its blend
+    // fades to 0: discard those fragments so the coarse lattice underneath
+    // stays visible with no z-fighting or shading seam.
+    if (pc.flags.x < 0.5 && inWetness <= 0.001) discard;
+
     vec3 geometryNormal = normalize(inNormal);
     if (!gl_FrontFacing) geometryNormal = -geometryNormal;
 
@@ -131,10 +143,39 @@ void main() {
     vec3 V = normalize(sceneBuffer.cameras[0].position.xyz - fragPos);
 
     // Ground material: the shared surface chain (see terrain_surface.shader).
-    TerrainSurface surface = terrainSurface(fragPos, geometryNormal, gl_FrontFacing);
+    // River-corridor vertices carry the corridor blend in wetness (0 on the
+    // plain terrain lattice, fading to 0 at the outer seam and run ends) and
+    // the river's water surface height; resolve the submerged fraction per
+    // pixel from the fragment's world height so the wet shoreline is smooth
+    // instead of following the corridor grid's triangle rows.
+    float corridor = clamp(inWetness, 0.0, 1.0);
+    // Wider, softer damp band: the terrain surface is piecewise-linear on the
+    // corridor grid, so a narrow threshold shows the grid's triangle facets
+    // as hard wedges at close range.
+    float wet      = smoothstep(-0.55, 0.35, inWaterY - fragPos.y) * corridor;
+
+    TerrainSurface surface = terrainSurface(fragPos, geometryNormal, gl_FrontFacing, corridor);
     vec3 baseColor         = surface.albedo;
     float roughness        = surface.roughness;
     vec3 N                 = surface.normal;
+
+    // River-bed corridor material: wet gravel/sand.  wet is 1 on the carved
+    // channel bed and fades to 0 on the banks.  Keep the geometry normal (no
+    // grass normal bump) and darken the albedo so the bed reads as wet river
+    // substrate through the translucent water.
+    if (wet > 0.001) {
+        vec2 bedUV = fragPos.xz * (TERRAIN_GRASS_TILE * 2.5);
+        vec3 gravel = sceneBuffer.terrain.sandAlbedoIndex != 0u
+            ? texture(sampler2D(textures[nonuniformEXT(sceneBuffer.terrain.sandAlbedoIndex)],
+                                samplers[SAMPLER_LINEAR]), bedUV).rgb
+            : TERRAIN_FALLBACK_SAND_COLOR;
+        float pebble = 0.5 + 0.5 * terrainMicroNoise(fragPos.xz / 1.7 + 5.3);
+        vec3 wetColor = mix(gravel * vec3(0.70, 0.64, 0.55), vec3(0.26, 0.23, 0.19), 0.35);
+        wetColor *= 0.85 + 0.20 * pebble;
+        baseColor = mix(baseColor, wetColor, wet * 0.75);
+        roughness = mix(roughness, 0.35, wet * 0.75);
+        N = terrainSafeNormalize(mix(N, geometryNormal, wet * 0.75), geometryNormal);
+    }
 
     // Micro-band roughness: perturb the shading normal with the 4-16 m value
     // noise (finite differences, 0.5 m step).  Does not move geometry.
@@ -325,6 +366,11 @@ void main() {
     }
 
     if (pc.flags.z != 0.0) color = vec3(1.0, 0.0, 0.0);
+    if (pc.flags.z != 0.0) {
+        // Debug: corridor wetness ramp (red = wet, green = dry).
+        outColor = vec4(clamp(inWetness, 0.0, 1.0), clamp(1.0 - inWetness, 0.0, 1.0), 0.0, 1.0);
+        return;
+    }
 
     if (any(isnan(color)) || any(isinf(color))) color = vec3(0.0);
     color = clamp(color, vec3(0.0), vec3(65504.0));

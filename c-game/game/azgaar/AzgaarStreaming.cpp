@@ -2,10 +2,14 @@
 #include "azgaar/AzgaarStreaming.h"
 #include "azgaar/AzgaarWorld.h"
 #include "azgaar/AzgaarProps.h"
+#include "azgaar/AzgaarRivers.h"
 #include "loadingAzgaar/LoadingAzgaar.h"
 #include "logger/Logger.h"
-#include "ecs/system/window/WindowSystem.h"
 #include "ecs/Ecs.h"
+#include "ecs/system/camera/CameraSystem.h"
+#include "ecs/system/transform/TransformComponent.h"
+#include "ecs/system/window/WindowSystem.h"
+#include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
 #include "renderer/vulkan/pass/heightmap_terrain/VulkanHeightmapTerrainPass.h"
 
 namespace game {
@@ -54,4 +58,26 @@ void AzgaarStreamingSystem::update() {
     }
 
     if (!streamWorld) return;
+
+    // Keep the near-camera high-resolution river-bed corridor centred on the
+    // active camera.  azgaarRiverBedUpdate is a no-op until the camera has
+    // moved AZGAAR_RIVER_BED_REBUILD_M, so this is cheap per frame.
+    engine::Entity* camEntity = engine::cameraGetEntity();
+    if (camEntity) {
+        engine::Transform* t = getComponent(camEntity->scene, engine::Transform, camEntity->id);
+        if (t) {
+            azgaarRiverBedUpdate(t->pos[0], t->pos[2]);
+            // Re-centre the grass river-channel mask on the grass field (the
+            // player), falling back to the camera before the field exists.
+            float centerX = t->pos[0];
+            float centerZ = t->pos[2];
+            float grassCenter[2];
+            if (engine::vulkanGrassFieldCenter(grassCenter)) {
+                centerX = grassCenter[0];
+                centerZ = grassCenter[1];
+            }
+            azgaarRiverGrassMaskUpdate(centerX, centerZ,
+                                       engine::vulkanGrassFieldRadius());
+        }
+    }
 }}  // namespace game

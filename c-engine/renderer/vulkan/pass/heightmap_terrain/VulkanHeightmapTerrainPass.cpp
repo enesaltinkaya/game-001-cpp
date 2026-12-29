@@ -15,6 +15,7 @@
 #include "ecs/system/camera/CameraSystem.h"
 #include "ecs/system/heightmap/HeightmapTerrain.h"
 #include "ecs/system/transform/TransformComponent.h"
+#include "thread/Thread.h"
 
 namespace engine {
 
@@ -43,6 +44,8 @@ typedef struct HeightmapTerrainPushConstants {
 static VulkanPipe scenePipe;
 static VulkanPipe sceneWireFramePipe;
 static VulkanPipe prepassPipe;
+static VulkanPipe riverScenePipe;
+static VulkanPipe riverPrepassPipe;
 
 // Descriptor-set layout used by the pipeline layouts (set1 = height).
 // The height texture is the only per-tile descriptor; per-tile descriptor
@@ -70,10 +73,26 @@ static const i32 LATTICE_SEG = 255;
 typedef struct HeightmapCornerVertex {
     float pos[3];
     float normal[3];
+    float wetness; // 0 on the terrain lattice; river-bed vertices carry the corridor blend
+    float waterY;  // river water surface height; unused on the terrain lattice
 } HeightmapCornerVertex;
+
+// Both vertex layouts are bound by the same pipeline binding (stride below).
+static_assert(sizeof(HeightmapCornerVertex) == sizeof(HeightmapRiverVertex),
+              "terrain lattice and river corridor must share the vertex layout");
 
 static VulkanBuffer latticeIbo;
 static u32 latticeIdxCount = 0;
+
+// River-only high-resolution corridor mesh and its pending upload.
+static VulkanBuffer riverVbo;
+static VulkanBuffer riverIbo;
+static u32 riverIndexCount = 0;
+static bool riverUploaded = false;
+static utils::Thread riverUploadLock = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+static std::vector<HeightmapRiverVertex> pendingRiverVertices;
+static std::vector<u32> pendingRiverIndices;
+static bool pendingRiverClear = false;
 
 // Bilinear fetch of the CPU height grid in TEXEL SPACE (s in [0, dim-1],
 // texel centres at integers), replicating the linear sampler's spec formula
@@ -209,6 +228,8 @@ static void latticeBuildCorners(const HeightmapTileView* v, HeightmapCornerVerte
             o->normal[0] = nx * inv;
             o->normal[1] = inv;
             o->normal[2] = nz * inv;
+            o->wetness   = 0.0f;
+            o->waterY    = 0.0f;
         }
     }
 }
@@ -296,10 +317,34 @@ static void setTerrainDefaults(void) {
 
 // ── Pipeline management ───────────────────────────────────────────────────
 
+// Terrain scene and depth-prepass vertices carry (pos, normal, wetness,
+// waterY); the river-bed corridor uses the same 32-byte vertex layout, so one
+// binding description serves both.  The prepass needs wetness too so it
+// discards the exact same zero-blend fragments as the scene shader.
+static VkVertexInputAttributeDescription terrainSceneAttrs[] = {
+    {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
+    {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 12},
+    {.location = 2, .binding = 0, .format = VK_FORMAT_R32_SFLOAT,       .offset = 24},
+    {.location = 3, .binding = 0, .format = VK_FORMAT_R32_SFLOAT,       .offset = 28},
+};
+static VkVertexInputAttributeDescription terrainPrepassAttrs[] = {
+    {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
+    {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 12},
+    {.location = 2, .binding = 0, .format = VK_FORMAT_R32_SFLOAT,       .offset = 24},
+    {.location = 3, .binding = 0, .format = VK_FORMAT_R32_SFLOAT,       .offset = 28},
+};
+static VkVertexInputBindingDescription terrainVertexBinding = {
+    .binding   = 0,
+    .stride    = sizeof(HeightmapCornerVertex),
+    .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+};
+
 static void recreatePipelines(void) {
     if (scenePipe.pipe) vulkanDestroyPipe(&scenePipe);
     if (sceneWireFramePipe.pipe) vulkanDestroyPipe(&sceneWireFramePipe);
     if (prepassPipe.pipe) vulkanDestroyPipe(&prepassPipe);
+    if (riverScenePipe.pipe) vulkanDestroyPipe(&riverScenePipe);
+    if (riverPrepassPipe.pipe) vulkanDestroyPipe(&riverPrepassPipe);
 
     if (layoutHeightDesc.set) vulkanDestroyDesc(&layoutHeightDesc);
     layoutHeightDesc = vulkanCreateDesc(.name = "heightmap_layout_height", .combinedImageSamplers = 1);
@@ -309,39 +354,31 @@ static void recreatePipelines(void) {
         .vs                   = "shaders/pass/heightmap_terrain/spv/heightmap_terrain.vert.spv",
         .fs                   = "shaders/pass/heightmap_terrain/spv/heightmap_terrain.frag.spv",
         .set1                 = &layoutHeightDesc,
-        .in1attr              = VkVertexInputAttributeDescription{
-            .location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0,
-        },
-        .in1bind              = VkVertexInputBindingDescription{
-            .binding = 0, .stride = sizeof(HeightmapCornerVertex), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
-        },
-        .in2attr              = VkVertexInputAttributeDescription{
-            .location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 12,
-        },
+        .vertexAttributes     = terrainSceneAttrs,
+        .vertexAttributeCount = 4,
+        .vertexBindings       = &terrainVertexBinding,
+        .vertexBindingCount   = 1,
         .colorFormat1         = VK_FORMAT_R16G16B16A16_SFLOAT,
         .colorFormat2         = VK_FORMAT_R16G16_SFLOAT,
         .colorFormat3         = VK_FORMAT_R8G8B8A8_UNORM,
         .colorFormat4         = VK_FORMAT_R16G16B16A16_SFLOAT,
         .depthFormat          = VK_FORMAT_D32_SFLOAT,
+        .depthTestOnly        = 1,
         .clearColor1          = {0, 0, 0, 0}, .clearColor1Enabled = 1,
         .clearColor2          = {0, 0, 0, 0}, .clearColor2Enabled = 1,
         .clearColor3          = {0, 0, 0, 0}, .clearColor3Enabled = 1,
-        .clearColor4          = {0, 0, 0, 0}, .clearColor4Enabled = 1);
+        .clearColor4          = {0, 0, 0, 0}, .clearColor4Enabled = 1,
+        .noCull               = 1);
 
     sceneWireFramePipe = vulkanCreatePipe(
         .name                 = "heightmap_terrain_wireframe",
         .vs                   = "shaders/pass/heightmap_terrain/spv/heightmap_terrain.vert.spv",
         .fs                   = "shaders/pass/heightmap_terrain/spv/heightmap_terrain.frag.spv",
         .set1                 = &layoutHeightDesc,
-        .in1attr              = VkVertexInputAttributeDescription{
-            .location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0,
-        },
-        .in1bind              = VkVertexInputBindingDescription{
-            .binding = 0, .stride = sizeof(HeightmapCornerVertex), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
-        },
-        .in2attr              = VkVertexInputAttributeDescription{
-            .location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 12,
-        },
+        .vertexAttributes     = terrainSceneAttrs,
+        .vertexAttributeCount = 4,
+        .vertexBindings       = &terrainVertexBinding,
+        .vertexBindingCount   = 1,
         .colorFormat1         = VK_FORMAT_R16G16B16A16_SFLOAT,
         .colorFormat2         = VK_FORMAT_R16G16_SFLOAT,
         .colorFormat3         = VK_FORMAT_R8G8B8A8_UNORM,
@@ -356,26 +393,78 @@ static void recreatePipelines(void) {
     // Depth/velocity pre-pass pipe: same lattice, writes depth + velocity +
     // view-normal XY (called inside VulkanDepthPass' render pass).
     prepassPipe = vulkanCreatePipe(
-        .name               = "heightmap_terrain_depth_prepass",
-        .vs                 = "shaders/pass/heightmap_terrain/spv/heightmap_terrain_depth.vert.spv",
-        .fs                 = "shaders/pass/heightmap_terrain/spv/heightmap_terrain_depth.frag.spv",
-        .set1               = &layoutHeightDesc,
-        .in1attr            = VkVertexInputAttributeDescription{
-            .location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0,
-        },
-        .in1bind            = VkVertexInputBindingDescription{
-            .binding = 0, .stride = sizeof(HeightmapCornerVertex), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
-        },
-        .in2attr            = VkVertexInputAttributeDescription{
-            .location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 12,
-        },
-        .colorFormat1       = VK_FORMAT_R16G16_SFLOAT,
-        .colorFormat2       = VK_FORMAT_R16G16_SNORM,
-        .depthFormat        = VK_FORMAT_D32_SFLOAT);
+        .name                 = "heightmap_terrain_depth_prepass",
+        .vs                   = "shaders/pass/heightmap_terrain/spv/heightmap_terrain_depth.vert.spv",
+        .fs                   = "shaders/pass/heightmap_terrain/spv/heightmap_terrain_depth.frag.spv",
+        .set1                 = &layoutHeightDesc,
+        .vertexAttributes     = terrainPrepassAttrs,
+        .vertexAttributeCount = 4,
+        .vertexBindings       = &terrainVertexBinding,
+        .vertexBindingCount   = 1,
+        .colorFormat1         = VK_FORMAT_R16G16_SFLOAT,
+        .colorFormat2         = VK_FORMAT_R16G16_SNORM,
+        .depthFormat          = VK_FORMAT_D32_SFLOAT);
+
+    // River corridor pipes use the same terrain shaders and vertex layout,
+    // but ALWAYS depth compare lets the deeper fine bed replace the coarse
+    // lattice inside the river footprint.  The prepass owns the depth write;
+    // the scene pipe only compares (ALWAYS, no write) so the prepass depth
+    // (corridor surface + nearer props/player) stays intact for the later
+    // scene passes and the azgaar_river manual depth test.
+    riverScenePipe = vulkanCreatePipe(
+        .name                 = "heightmap_river_bed_scene",
+        .vs                   = "shaders/pass/heightmap_terrain/spv/heightmap_terrain.vert.spv",
+        .fs                   = "shaders/pass/heightmap_terrain/spv/heightmap_terrain.frag.spv",
+        .set1                 = &layoutHeightDesc,
+        .vertexAttributes     = terrainSceneAttrs,
+        .vertexAttributeCount = 4,
+        .vertexBindings       = &terrainVertexBinding,
+        .vertexBindingCount   = 1,
+        .colorFormat1         = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .colorFormat2         = VK_FORMAT_R16G16_SFLOAT,
+        .colorFormat3         = VK_FORMAT_R8G8B8A8_UNORM,
+        .colorFormat4         = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .depthFormat          = VK_FORMAT_D32_SFLOAT,
+        .depthCompareOp       = VK_COMPARE_OP_ALWAYS,
+        .depthTestOnly        = 1,
+        .noCull               = 1);
+    riverPrepassPipe = vulkanCreatePipe(
+        .name                 = "heightmap_river_bed_depth_prepass",
+        .vs                   = "shaders/pass/heightmap_terrain/spv/heightmap_terrain_depth.vert.spv",
+        .fs                   = "shaders/pass/heightmap_terrain/spv/heightmap_terrain_depth.frag.spv",
+        .set1                 = &layoutHeightDesc,
+        .vertexAttributes     = terrainPrepassAttrs,
+        .vertexAttributeCount = 4,
+        .vertexBindings       = &terrainVertexBinding,
+        .vertexBindingCount   = 1,
+        .colorFormat1         = VK_FORMAT_R16G16_SFLOAT,
+        .colorFormat2         = VK_FORMAT_R16G16_SNORM,
+        .depthFormat          = VK_FORMAT_D32_SFLOAT,
+        .depthCompareOp       = VK_COMPARE_OP_ALWAYS,
+        .noCull               = 1);
 }
 
 static void swapchainCreated(void*) {
     recreatePipelines();
+}
+
+void vulkanHeightmapTerrainSetRiverMesh(const void* vertices, u32 vertexCount,
+                                        const void* indices, u32 indexCount) {
+    utils::threadLock(&riverUploadLock);
+    pendingRiverClear = false;
+    pendingRiverVertices.assign(static_cast<const HeightmapRiverVertex*>(vertices),
+                                static_cast<const HeightmapRiverVertex*>(vertices) + vertexCount);
+    pendingRiverIndices.assign(static_cast<const u32*>(indices),
+                               static_cast<const u32*>(indices) + indexCount);
+    utils::threadUnlock(&riverUploadLock);
+}
+
+void vulkanHeightmapTerrainClearRiverMesh(void) {
+    utils::threadLock(&riverUploadLock);
+    pendingRiverClear = true;
+    pendingRiverVertices.clear();
+    pendingRiverIndices.clear();
+    utils::threadUnlock(&riverUploadLock);
 }
 
 // ── GPU tile cache ────────────────────────────────────────────────────────
@@ -391,10 +480,79 @@ static void heightmapGpuTileDestroy(HeightmapGpuTile* e) {
 }
 
 static void heightmapPassReset(void) {
+    if (riverVbo.buf) vulkanDestroyBuffer(&riverVbo, VK_NULL_HANDLE);
+    if (riverIbo.buf) vulkanDestroyBuffer(&riverIbo, VK_NULL_HANDLE);
+    riverIndexCount = 0u;
+    riverUploaded = false;
     for (u32 i = 0; i < gpuTiles.size(); i++) {
         if (gpuTiles[i].inUse) heightmapGpuTileDestroy(&gpuTiles[i]);
     }
     gpuTiles.clear();
+}
+
+static void uploadRiverPending(void) {
+    utils::threadLock(&riverUploadLock);
+    bool hasClear = pendingRiverClear;
+    bool hasData = !pendingRiverVertices.empty() && !pendingRiverIndices.empty();
+    if (!hasClear && !hasData) {
+        utils::threadUnlock(&riverUploadLock);
+        return;
+    }
+
+    const HeightmapRiverVertex* vertices = hasData ? pendingRiverVertices.data() : nullptr;
+    const u32* indices = hasData ? pendingRiverIndices.data() : nullptr;
+    u32 vertexCount = hasData ? static_cast<u32>(pendingRiverVertices.size()) : 0u;
+    u32 indexCount = hasData ? static_cast<u32>(pendingRiverIndices.size()) : 0u;
+    if (hasData) {
+        pendingRiverVertices.clear();
+        pendingRiverIndices.clear();
+    }
+    pendingRiverClear = false;
+    utils::threadUnlock(&riverUploadLock);
+
+    if (hasClear) {
+        utils::threadLock(&riverUploadLock);
+        if (riverVbo.buf) vulkanDestroyBuffer(&riverVbo, VK_NULL_HANDLE);
+        if (riverIbo.buf) vulkanDestroyBuffer(&riverIbo, VK_NULL_HANDLE);
+        riverIndexCount = 0u;
+        riverUploaded = false;
+        utils::threadUnlock(&riverUploadLock);
+        return;
+    }
+    if (!vertices || !indices) return;
+
+    VulkanBuffer vbo = vulkanCreateGpuBuffer(
+        "heightmap_river_bed_vbo", (u64)vertexCount * sizeof(HeightmapRiverVertex),
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    VulkanBuffer ibo = vulkanCreateGpuBuffer(
+        "heightmap_river_bed_ibo", (u64)indexCount * sizeof(u32),
+        VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    if (!vbo.buf || !ibo.buf) {
+        if (vbo.buf) vulkanDestroyBuffer(&vbo, VK_NULL_HANDLE);
+        if (ibo.buf) vulkanDestroyBuffer(&ibo, VK_NULL_HANDLE);
+        return;
+    }
+
+    VulkanCommand* cmd = vulkanTransientBegin();
+    vulkanCopy(.cmd = cmd, .source.data = (void*)vertices, .target.buf = &vbo,
+               .size = static_cast<u32>(vertexCount * sizeof(HeightmapRiverVertex)));
+    vulkanCopy(.cmd = cmd, .source.data = (void*)indices, .target.buf = &ibo,
+               .size = static_cast<u32>(indexCount * sizeof(u32)));
+    vulkanTransientEnd(cmd, 1);
+
+    utils::threadLock(&riverUploadLock);
+    if (riverVbo.buf) vulkanDestroyBuffer(&riverVbo, VK_NULL_HANDLE);
+    if (riverIbo.buf) vulkanDestroyBuffer(&riverIbo, VK_NULL_HANDLE);
+    riverVbo = vbo;
+    riverIbo = ibo;
+    riverIndexCount = indexCount;
+    riverUploaded = true;
+    static bool riverUploadLogged = false;
+    if (!riverUploadLogged) {
+        riverUploadLogged = true;
+        utils::info("heightmap river bed uploaded: %u vertices, %u indices", vertexCount, indexCount);
+    }
+    utils::threadUnlock(&riverUploadLock);
 }
 
 // Upload one tile's CPU height grid to the GPU (R32F) and (re)bind the
@@ -516,6 +674,7 @@ static HeightmapGpuTile* gpuTileAcquireFree(void) {
 
 void VulkanHeightmapTerrainPass::preUpdate() {
     if (vulkan.skipFrame) return;
+    uploadRiverPending();
 
     // Tick deferred descriptor destruction (pools must survive in-flight
     // command buffers; 3 frames is well past the GPU queue depth).
@@ -650,6 +809,37 @@ u32 heightmapTerrainSnapshotGpuTiles(HeightmapGpuTileInfo* out, u32 cap) {
     return n;
 }
 
+static void heightmapPassDrawRiver(VulkanCommand* cmd, VulkanPipe* pipe) {
+    if (!riverUploaded || !riverVbo.buf || !riverIbo.buf || riverIndexCount == 0u) return;
+    if (!pipe || !pipe->pipe) return;
+
+    // The shared fragment shader declares set1/binding0 for the coarse-lattice
+    // height discard.  The corridor pipe matches that layout, so bind any
+    // resident tile's height descriptor (the corridor's pc.flags.x == 0 means
+    // the fragment shader never samples it).
+    for (u32 i = 0; i < gpuTiles.size(); i++) {
+        if (gpuTiles[i].inUse && gpuTiles[i].heightDesc.set) {
+            vulkanBindDesc(cmd, pipe, &gpuTiles[i].heightDesc, 1);
+            break;
+        }
+    }
+
+    vulkanBindPipe(cmd, pipe);
+    vulkanBindVertex(cmd, &riverVbo, 0, NULL, 0, NULL, 0);
+    vulkanBindIndex(cmd, &riverIbo, 0, VK_INDEX_TYPE_UINT32);
+    HeightmapTerrainPushConstants pc = {
+        .tileOriginX = 0.0f, .tileOriginZ = 0.0f,
+        .tileSizeMeters = 2048.0f, .gridSegments = 255.0f,
+        .heightScale = 0.0f, .texDim = 512.0f,
+        .wireFrame = getenv("ENGINE_RIVER_BED_DEBUG_COLOR") ? 1.0f : 0.0f, .debugHeightRamp = 0.0f,
+    };
+    vulkanPush(cmd, pipe, sizeof(pc), &pc);
+    vkCmdDrawIndexed(cmd->cmd, riverIndexCount, 1, 0, 0, 0);
+    renderer.drawCalls++;
+    renderer.instanceCount++;
+    renderer.triangleCount += riverIndexCount / 3u;
+}
+
 // ── Scene pass ────────────────────────────────────────────────────────────
 
 // Uniform tessellation: every visible tile is drawn with the same
@@ -669,7 +859,7 @@ u32 heightmapTerrainSnapshotGpuTiles(HeightmapGpuTileInfo* out, u32 cap) {
 // (25 x ~130 k tris) for a seam-free surface.
 static i32 heightmapRingSegments(i32 ring) {
     (void)ring;
-    return 255;
+    return LATTICE_SEG;
 }
 
 static void heightmapPassDrawTiles(VulkanCommand* cmd,
@@ -779,6 +969,11 @@ void VulkanHeightmapTerrainPass::update() {
                            camTileZ,
                            0,
                            debugHeightRampEnabled ? 1 : 0);
+    // Replace the coarse lattice with the high-resolution river corridor
+    // inside the river footprint.  ALWAYS depth compare lets the deeper fine
+    // bed win over the coarse 8 m lattice (GREATER_OR_EQUAL rejected it);
+    // props/player are drawn after this so they still occlude the corridor.
+    heightmapPassDrawRiver(cmd, &riverScenePipe);
 
     if (wireFrameEnabled && sceneWireFramePipe.pipe) {
         heightmapPassDrawTiles(cmd,
@@ -854,6 +1049,10 @@ void vulkanHeightmapTerrainDrawPrepass(void) {
         renderer.instanceCount++;
         renderer.triangleCount += 2u * (u32)seg * (u32)seg;
     }
+    // Write the high-resolution river bed into the depth/velocity attachments
+    // so downstream passes (contact shadows, HiZ, water depth sampling) see
+    // the same fine bed the scene pass draws.
+    heightmapPassDrawRiver(cmd, &riverPrepassPipe);
 }
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────
@@ -872,6 +1071,8 @@ void VulkanHeightmapTerrainPass::removed() {
     vulkanDestroyPipe(&scenePipe);
     vulkanDestroyPipe(&sceneWireFramePipe);
     vulkanDestroyPipe(&prepassPipe);
+    vulkanDestroyPipe(&riverScenePipe);
+    vulkanDestroyPipe(&riverPrepassPipe);
     if (layoutHeightDesc.set) vulkanDestroyDesc(&layoutHeightDesc);
     if (latticeIbo.buf) vulkanDestroyBuffer(&latticeIbo, VK_NULL_HANDLE);
     cachedHt = NULL;

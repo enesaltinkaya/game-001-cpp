@@ -593,6 +593,48 @@ float heightmapTerrainSample(const HeightmapTerrain* ht, float wx, float wz) {
     return have ? y : ht->source.heightAt(ht->source.userData, wx, wz);
 }
 
+float heightmapTerrainSamplePhysics(const HeightmapTerrain* ht, float wx, float wz) {
+    if (!ht || !ht->initialized) return 0.0f;
+
+    utils::threadLock(&heightmapLock);
+    float y    = 0.0f;
+    bool  have = false;
+    if (ht->registered) {
+        HeightmapTile* tile =
+            heightmapTerrainFindTile(const_cast<HeightmapTerrain*>(ht),
+                                     heightmapWorldToTileCoord(ht, wx),
+                                     heightmapWorldToTileCoord(ht, wz));
+        if (tile && tile->state == HEIGHTMAP_TILE_READY && !tile->physicsHeights.empty()) {
+            float gx = (wx - tile->originX) / tile->sizeMeters * static_cast<float>(HEIGHTMAP_PHYSICS_PSN - 1);
+            float gz = (wz - tile->originZ) / tile->sizeMeters * static_cast<float>(HEIGHTMAP_PHYSICS_PSN - 1);
+            if (gx < 0.0f) gx = 0.0f;
+            else if (gx > static_cast<float>(HEIGHTMAP_PHYSICS_PSN) - 1.0f) gx = static_cast<float>(HEIGHTMAP_PHYSICS_PSN) - 1.0f;
+            if (gz < 0.0f) gz = 0.0f;
+            else if (gz > static_cast<float>(HEIGHTMAP_PHYSICS_PSN) - 1.0f) gz = static_cast<float>(HEIGHTMAP_PHYSICS_PSN) - 1.0f;
+            i32 ix = static_cast<i32>(gx);
+            i32 iz = static_cast<i32>(gz);
+            if (ix >= static_cast<i32>(HEIGHTMAP_PHYSICS_PSN) - 1) ix = HEIGHTMAP_PHYSICS_PSN - 2;
+            if (iz >= static_cast<i32>(HEIGHTMAP_PHYSICS_PSN) - 1) iz = HEIGHTMAP_PHYSICS_PSN - 2;
+            float fx = gx - static_cast<float>(ix);
+            float fz = gz - static_cast<float>(iz);
+            const float* g = tile->physicsHeights.data();
+            const u32 stride = HEIGHTMAP_PHYSICS_PSN;
+            float h00 = g[static_cast<size_t>(iz) * stride + static_cast<size_t>(ix)];
+            float h10 = g[static_cast<size_t>(iz) * stride + static_cast<size_t>(ix + 1)];
+            float h01 = g[static_cast<size_t>(iz + 1) * stride + static_cast<size_t>(ix)];
+            float h11 = g[static_cast<size_t>(iz + 1) * stride + static_cast<size_t>(ix + 1)];
+            // Same diagonal (a-d, from (0,0) to (1,1)) as latticeIboEnsure.
+            y = fx >= fz
+                ? (1.0f - fx) * h00 + (fx - fz) * h10 + fz * h11
+                : (1.0f - fz) * h00 + (fz - fx) * h01 + fx * h11;
+            have = true;
+        }
+    }
+    utils::threadUnlock(&heightmapLock);
+
+    return have ? y : ht->source.heightAt(ht->source.userData, wx, wz);
+}
+
 // ── Phase 3: Jolt heightfield collision ────────────────────────────────────
 // One static heightfield body per READY tile, built from the tile's physics
 // grid (HEIGHTMAP_PHYSICS_PSN^2 samples, spacing size/(PSN-1) — the SAME

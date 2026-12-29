@@ -62,6 +62,20 @@ int vulkanGrassDebugMode(void);
 void vulkanGrassSetClearMask(const u8* pixels, u32 width, u32 height,
                              float minX, float minZ, float maxX, float maxZ);
 
+// World-space R8 river-channel mask covering the grass field (255 = carved
+// channel, 0 = land), sampled linearly like the clear mask. Unlike the
+// full-world vegetation mask this is rasterized at high resolution around the
+// field, so blades do not grow through the river surface. NULL clears it.
+void vulkanGrassSetRiverMask(const u8* pixels, u32 width, u32 height,
+                             float minX, float minZ, float maxX, float maxZ);
+
+// Current grass field centre (world XZ). Returns false before the field has
+// been generated so callers can fall back to the camera position.
+bool vulkanGrassFieldCenter(float* outXZ);
+
+// Outer radius (metres) of the active grass field, 0 before generation.
+float vulkanGrassFieldRadius(void);
+
 // Keep the field centred on a world position instead of on the camera (the game
 // points this at the player, so grass follows the character while a debug camera
 // flies away).  NULL restores camera-centred.

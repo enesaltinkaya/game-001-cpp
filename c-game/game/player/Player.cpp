@@ -293,6 +293,10 @@ namespace game {
     }
 
     static void playerDbSave(const char* name, PlayerDb* data) {
+        // Keep headless screenshot/log runs from changing the parked camera.
+        const char* hidden = getenv("ENGINE_HIDDEN_WINDOW");
+        if (hidden && atoi(hidden)) return;
+
         void* stmt = utils::sqliteStatement("REPLACE INTO player (name, data) VALUES (?, ?);");
         utils::sqliteBindText(stmt, 1, name);
         utils::sqliteBindBlob(stmt, 2, data, sizeof(PlayerDb));

@@ -4,15 +4,10 @@
 
 // ── Deterministic value noise (world-anchored) ─────────────────────────────
 
-// Geometry-band fBm: 2 octaves, wavelengths 128/64 m. The band is limited to
-// wavelengths >= 64 m so every frequency is well above Nyquist on ALL views
-// of the surface: the 4 m CPU grid (>= 16 samples), the 8.03 m physics grid
-// and ring-0 render lattice (>= 8 samples), and the coarser far rings.
-// Shorter wavelengths (32/16/8/4 m) live in the fragment shader's micro band
-// (normal perturbation only): putting them in geometry would alias on the
-// ring-0 lattice (a 16 m octave is 1 sample/wavelength there — it vanishes
-// from the rendered surface while CPU/physics keep it, so grass and the
-// player float above the rendered ground).
+// Geometry-band fBm: broad 128/64 m shapes.  The terrain lattice/physics
+// sample the height grid at ~8 m, so shorter wavelengths would alias; the
+// river-bed corridor mesh adds its own 32/16/8 m relief inside the carved
+// channel (see azgaarRiverBedDetail).
 namespace game {
 enum {
     AZGAAR_HM_DETAIL_OCTAVES = 2,
@@ -66,6 +61,22 @@ static float azgaarHmDetail(const AzgaarHeightmapSource* src, float wx, float wz
     return sum;
 }
 
+// River-bed relief is deliberately separate from the large terrain detail
+// band.  The high-resolution river corridor mesh resolves the 32/16/8 m
+// undulations, while the fade keeps the channel banks clean.
+static float azgaarRiverBedDetail(const AzgaarHeightmapSource* src,
+                                  float wx, float wz, float carve) {
+    if (carve <= 0.0f) return 0.0f;
+    float channel = fminf(carve / 0.25f, 1.0f);
+    float broad = azgaarHmValueNoise(wx / 32.0f, wz / 32.0f,
+                                     src->noiseSeed + 0x9e3779b9u);
+    float mid = azgaarHmValueNoise(wx / 16.0f, wz / 16.0f,
+                                   src->noiseSeed + 0x85ebca6bu);
+    float fine = azgaarHmValueNoise(wx / 8.0f, wz / 8.0f,
+                                    src->noiseSeed + 0xc2b2ae35u);
+    return (broad * 0.15f + mid * 0.10f + fine * 0.06f) * channel;
+}
+
 // ── HeightmapSource callbacks ──────────────────────────────────────────────
 
 static float azgaarHeightmapHeightAt(void* userData, float wx, float wz) {
@@ -102,7 +113,9 @@ static float azgaarHeightmapHeightAt(void* userData, float wx, float wz) {
     // plateau so a river crossing a town still cuts through it; the carve is
     // a pure function of (world, wx, wz), so evicted tiles regenerate
     // bit-identically and physics/grass/render all see the same surface.
-    meters -= azgaarRiverCarveDepth(world, wx, wz);
+    float riverCarve = azgaarRiverCarveDepth(world, wx, wz);
+    meters -= riverCarve;
+    meters += azgaarRiverBedDetail(src, wx, wz, riverCarve);
 
     return meters;
 }

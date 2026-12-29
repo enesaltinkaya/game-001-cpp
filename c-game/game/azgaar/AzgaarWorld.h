@@ -121,7 +121,10 @@ struct AzgaarRiver {
     u32   source;
     u32   mouth;
     float discharge;
-    float lengthKm;
+    // FMG's section-32 `length` is in map pixels (it matches the SVG
+    // centerline length, not kilometres).  The width profile uses the
+    // actual world-space centerline length instead; kept for reference.
+    float lengthPx;
     float widthPx;
     float sourceWidthPx;
     float widthFactor;
@@ -342,6 +345,19 @@ float azgaarHeightToMeters(const AzgaarWorld* world, float h);
 // 1 = mouth), in metres, clamped to the ribbon's [2, 40] m band.
 float azgaarRiverWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
                              float frac);
+
+// Minimum carve width in metres.  The terrain lattice is ~8 m per cell, so
+// the high-resolution river corridor mesh (AzgaarRivers) resolves the 12 m
+// channel at ~1.5-2 m; the ribbon extends past the carve so the terrain
+// occludes its edge.
+#define AZGAAR_RIVER_MIN_CARVE_WIDTH_M 12.0f
+// Shared by the smoothed carve centerline and the water ribbon builder.
+#define AZGAAR_RIVER_SPACING_M 4.0f
+
+// Width of the carved channel at fraction `frac`: the river's ribbon width
+// clamped up to AZGAAR_RIVER_MIN_CARVE_WIDTH_M.
+float azgaarRiverCarveWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
+                                  float frac);
 
 // Build the immutable river segment index used for channel carving and water
 // level queries.  Called once after parseRivers().  No-op when the river kill

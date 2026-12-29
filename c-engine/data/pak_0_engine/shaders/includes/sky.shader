@@ -50,7 +50,7 @@ vec3 skyStars(vec3 dir) {
     return stars;
 }
 
-vec3 skyEvaluate(vec3 worldDir) {
+vec3 skyEvaluateDiffuse(vec3 worldDir) {
     // Elevation: 1 at zenith, -1 at nadir
     float elevation = worldDir.y;
     // 0 = day, 1 = night (uploaded by LightSystem from renderer night mode)
@@ -97,6 +97,12 @@ vec3 skyEvaluate(vec3 worldDir) {
     // Stars fade out toward the horizon haze and are absent below it.
     float starFade = smoothstep(0.0, 0.20, elevation);
     skyColor += skyStars(worldDir) * night * starFade;
+
+    return skyColor;
+}
+
+vec3 skyEvaluate(vec3 worldDir) {
+    vec3 skyColor = skyEvaluateDiffuse(worldDir);
 
     // ── Sun / moon disc ──────────────────────────────────────────────────
     vec3 sunDir = normalize(-sceneBuffer.directionalLight.direction.xyz);

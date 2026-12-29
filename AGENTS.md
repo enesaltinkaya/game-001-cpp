@@ -55,7 +55,7 @@ export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
 export ENGINE_DEBUG=1
 these are important if you want to debug and need to run c-game without run.sh.
 
-### Parked player / camera — do not disturb
+### Parked player / camera
 
 Where each `play` run starts comes from the saved transforms in
 `build/c-game/data/db/db.db` (SQLite `transform` table: `player`, `camera`,
@@ -63,12 +63,7 @@ Where each `play` run starts comes from the saved transforms in
 user parks the player next to the object under test so a screenshot run
 frames exactly that object.
 
-- **Do not move the parked player/camera.** Never edit or delete those db
-  rows, and never patch spawn code (`playerGetSpawn()` etc.) to aim
-  elsewhere — it destroys the parked setup and wastes the whole session.
-- If a different vantage point is genuinely needed for verification,
-  **ask the user** to park the player there (or approve a temporary change)
-  before touching anything.
+If the task requires for player location to change, inform the user, when the task is done restore its original location.
 
 ### File locations
 

@@ -39,7 +39,7 @@
 #define GRASS_LATTICE_SEG   255.0
 // Texel-space position of lattice corner i: localX = i * size / 255 maps to
 // texel space sx = localX / size * (TEX - 1) = i * 511 / 255.
-#define GRASS_CORNER_TEXEL (511.0 / 255.0)
+#define GRASS_CORNER_TEXEL (511.0 / GRASS_LATTICE_SEG)
 
 // Player parting (matches the instanced props' reaction so both react alike).
 #define GRASS_PUSH_REACH        2.0   // metres of radial falloff
@@ -166,6 +166,11 @@ layout(push_constant) uniform PushConstants {
     float clearMaskMinZ;
     float clearMaskSizeX;
     float clearMaskSizeZ;
+    uint riverMaskIndex;
+    float riverMaskMinX;
+    float riverMaskMinZ;
+    float riverMaskSizeX;
+    float riverMaskSizeZ;
 };
 
 #else
@@ -314,6 +319,19 @@ float grassClearMask(vec2 worldXZ) {
                              samplers[SAMPLER_CLAMP_LINEAR]), uv).r;
 }
 
+// One inside the carved river channel (near-field mask uploaded by the game,
+// sampled linearly).  The full-world vegetation mask texel is ~20 m, so its
+// feather still leaves blades standing in the water; this one follows the
+// channel footprint at a couple of metres.
+float grassRiverMask(vec2 worldXZ) {
+    if (riverMaskIndex == 0xFFFFFFFFu) return 0.0;
+    vec2 uv = (worldXZ - vec2(riverMaskMinX, riverMaskMinZ)) /
+              vec2(riverMaskSizeX, riverMaskSizeZ);
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 0.0;
+    return texture(sampler2D(textures[nonuniformEXT(riverMaskIndex)],
+                             samplers[SAMPLER_CLAMP_LINEAR]), uv).r;
+}
+
 // Bilinear fetch of the raw height grid in TEXEL SPACE (texel centres at
 // integers), replicating the linear sampler's formula and the clamping of
 // engine::latticeBilinear, so the generator lifts exactly the surface the
@@ -334,7 +352,7 @@ float grassGridBilinear(uint idx, vec2 s) {
 }
 
 // Height of the RENDERED lattice surface at tile-local [0,1]^2.  The terrain
-// pass does not draw the raw 512^2 grid: it lifts a 256^2 corner lattice
+// pass does not draw the raw 512^2 grid: it lifts a 512^2 corner lattice
 // (each corner itself bilinearly sampled from the grid) and interpolates
 // between corners, so reproducing that two-step sampling is what keeps the
 // blade bases flush with the ground.

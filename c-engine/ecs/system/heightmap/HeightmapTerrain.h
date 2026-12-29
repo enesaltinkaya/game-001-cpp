@@ -35,7 +35,9 @@
 // sample i sits at origin + i * size / (TEX - 1), so neighbouring tiles share
 // identical border columns (watertight) and the grid matches a texel-centre
 // texture addressed as uv = (local/size) * (TEX-1)/TEX + 0.5/TEX.
-// 256 physics samples = ~8 m, endpoints shared the same way.
+// The render lattice and physics grid use the same 256 samples (~8 m cells),
+// so the walked surface matches the rendered terrain.  River channels get a
+// separate high-resolution corridor mesh near the camera (see AzgaarRivers).
 #define HEIGHTMAP_TEX           512
 #define HEIGHTMAP_PHYSICS_PSN   256
 
@@ -193,4 +195,10 @@ float heightmapGridBilinear(const float* grid, u32 dim, float gx, float gz);
 // grid of a READY tile (matches the GPU/physics bilinear surface exactly);
 // falls back to the source for tiles that are not READY yet.
 float heightmapTerrainSample(const HeightmapTerrain* ht, float wx, float wz);
+
+// Height (metres) on the 256^2 coarse lattice that both the rendered terrain
+// mesh and the Jolt heightfield use.  Uses the same two-triangle split as the
+// render lattice so a high-resolution detail mesh can join it without a seam,
+// floating lip or depth discontinuity.
+float heightmapTerrainSamplePhysics(const HeightmapTerrain* ht, float wx, float wz);
 }  // namespace engine

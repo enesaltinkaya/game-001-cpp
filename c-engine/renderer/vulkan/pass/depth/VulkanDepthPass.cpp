@@ -199,6 +199,17 @@ void VulkanDepthPass::update() {
     vulkanViewport(cmd, 0, depthImage->extent.height, depthImage->extent.width, -((i32)depthImage->extent.height));
     vulkanScissor(cmd, 0, 0, depthImage->extent.width, depthImage->extent.height);
 
+    // Heightmap terrain (Azgaar world): draw the coarse lattice and the
+    // high-resolution river corridor BEFORE scene objects.  The corridor
+    // writes depth unconditionally (ALWAYS) to replace the coarse lattice,
+    // so drawing it first lets nearer scene props/player overwrite it.
+    Entity* camEntity = cameraGetEntity();
+    Camera* cam = camEntity ? getComponent(camEntity->scene, Camera, camEntity->id) : NULL;
+    bool heightmapBackend = heightmapTerrainGetActive() != NULL;
+    if (cam && heightmapBackend) {
+        vulkanHeightmapTerrainDrawPrepass();
+    }
+
     for (u32 si = 0; si < visibleSceneCount; si++) {
         const Scene* scene = visibleScenes[si];
         if (!scene->backendScene) continue;
@@ -289,12 +300,8 @@ void VulkanDepthPass::update() {
     // that downstream passes (contact shadows, HiZ, shadows) and FSR see
     // their depth.  No color clears — we append to the existing attachments
     // that already contain scene-object data.
-Entity* camEntity = cameraGetEntity();
-    Camera* cam = camEntity ? getComponent(camEntity->scene, Camera, camEntity->id) : NULL;
-
     // Heightmap terrain (Azgaar world): the heightmap pass renders its own
-    // implicit-grid pre-pass draws (see below).
-    bool heightmapBackend = heightmapTerrainGetActive() != NULL;
+    // implicit-grid pre-pass draws (see above).
 
     VulkanBuffer* waterVbo = NULL;
     VulkanBuffer* waterIbo = NULL;
@@ -302,15 +309,6 @@ Entity* camEntity = cameraGetEntity();
     u32 waterIndexCount = 0;
     bool hasWater = vulkanAzgaarWaterGetGpuMesh(&waterVbo, &waterIbo,
                                                 &waterVertexCount, &waterIndexCount);
-
-    if (cam && heightmapBackend) {
-        // Heightmap terrain (Azgaar world): the heightmap pass renders
-        // its implicit grid into the same depth/velocity/view-normal
-        // attachments with its own pre-pass pipe (per-tile height textures),
-        // so downstream passes and FSR see the heightmap surface. This gives
-        // FSR valid per-pixel motion vectors without a full-mesh terrain.
-        vulkanHeightmapTerrainDrawPrepass();
-    }
 
     // Azgaar props need motion vectors for FSR; the prepass renders the
     // animated (wind-swayed) props into the velocity / view-normal

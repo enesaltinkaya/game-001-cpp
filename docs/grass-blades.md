@@ -60,6 +60,11 @@ tuft sees exactly the ground under it:
 - `grassClearMask` — world-space road/settlement clear mask uploaded by the
   game. Zero suppresses blades on roads and village footprints; linear sampling
   feathers the boundary by one mask texel.
+- `grassRiverMask` — near-field R8 river-channel footprint (built by
+  `AzgaarRivers.cpp` from the carve index, ~2 m texels, re-centred on the grass
+  field, sampled linearly). Coverage fades to zero across the carved channel,
+  because the full-world vegetation mask texel (~20 m) is too coarse to keep
+  blades out of the water.
 - `TerrainSurface.grassMask` — turf density. 1.0 on soil, `0.22` on parched
   straw, `0.05` on beach sand, `0.03` on FMG desert sand, `0` on rock, snow
   and under water (`TERRAIN_GRASS_*_FLOOR` in the include). Snow buries blades
