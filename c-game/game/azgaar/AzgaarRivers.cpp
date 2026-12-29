@@ -721,7 +721,6 @@ static void buildRiverBedRun(const AzgaarWorld* world, const AzgaarRiver* river,
     g_bedVerts.resize(vBase + vertNeed);
     g_bedIndices.resize(iBase + idxNeed);
     std::vector<float> rowColStep(rows, 0.0f);
-    std::vector<float> vertChan(vertNeed, 0.0f);
 
     for (u32 row = 0; row < rows; ++row) {
         float s = s0 + static_cast<float>(row) * AZGAAR_RIVER_BED_LONG_SPACING_M;
@@ -796,22 +795,23 @@ static void buildRiverBedRun(const AzgaarWorld* world, const AzgaarRiver* river,
             float blend     = edgeBlend * endBlend;
 
             // The walkable surface is the coarse physics lattice; the corridor
-            // only digs the analytic channel bed below it.  Gate the dig on the
-            // analytic water depth (waterY - exactY), not the coarse-lattice
-            // depth: the coarse 8 m lattice does not resolve the 12 m channel,
-            // so gating on it left the bed shallow in patches and the water
-            // transparent over bright sand.  Keeping the shallow shoreline
-            // band on the coarse surface still makes the waterline smooth and
-            // guarantees the corridor can never occlude the player (the
-            // silhouette pass stamps occluded pixels black).
+            // samples the analytic heightAt (the carved channel incl. its
+            // banks) and only ever digs BELOW the coarse surface, so it can
+            // never occlude the walkable surface or the player.  Do not gate
+            // the dig on the water depth: the shallow shoreline band is right
+            // where the waterline sits, and keeping it on the coarse surface
+            // left a ~0.5-0.8 m cliff between the coarse bank and the carved
+            // bed that the 0.25 m grid resolved as a sawtooth of triangular
+            // wedges along the waterline at grazing view angles.  The analytic
+            // bank is a gentle continuous slope, so following it gives a
+            // smooth shoreline.
             float coarseY = ht ? engine::heightmapTerrainSamplePhysics(ht, sx, sz) : 0.0f;
             float exactY  = groundAt ? groundAt(groundUserData, sx, sz)
                            : (ht ? engine::heightmapTerrainSample(ht, sx, sz)
                                  : riverBedFallbackHeight(world, sx, sz));
-            float chan    = ht ? riverBedSmoothstep(0.35f, 0.85f, waterY - exactY) : 1.0f;
             if (!ht) coarseY = exactY;
 
-            float dig = blend * chan;
+            float dig = blend;
             float y   = coarseY;
             if (exactY < coarseY) {
                 y = coarseY + (exactY - coarseY) * dig;
@@ -831,7 +831,6 @@ static void buildRiverBedRun(const AzgaarWorld* world, const AzgaarRiver* river,
             // fraction per pixel from waterY - fragY so the shoreline is smooth.
             v->wetness = blend;
             v->waterY  = waterY;
-            vertChan[static_cast<size_t>(row) * cols + col] = chan;
         }
     }
 
@@ -873,12 +872,12 @@ static void buildRiverBedRun(const AzgaarWorld* world, const AzgaarRiver* river,
             engine::HeightmapRiverVertex* v =
                 &g_bedVerts[vBase + static_cast<size_t>(row) * cols + col];
             // Blend the smooth corridor normal toward the coarse lattice
-            // normal where the corridor does not carry analytic detail (dry
-            // bank, outer margin, run ends) so the seam has no shading step.
+            // normal at the outer margin and run ends so the seam with the
+            // lattice has no shading step.
             u32 edge = col < crossSegs - col ? col : crossSegs - col;
             float edgeBlend = riverBedSmoothstep(0.0f, AZGAAR_RIVER_BED_BANK_MARGIN_M,
                                                  static_cast<float>(edge) * colStep);
-            float blend = edgeBlend * endBlend * vertChan[static_cast<size_t>(row) * cols + col];
+            float blend = edgeBlend * endBlend;
             if (blend < 0.999f && ht) {
                 float cnx, cny, cnz;
                 riverCoarseNormalAt(ht, v->position[0], v->position[2], &cnx, &cny, &cnz);
