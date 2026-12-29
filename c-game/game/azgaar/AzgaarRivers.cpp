@@ -796,19 +796,19 @@ static void buildRiverBedRun(const AzgaarWorld* world, const AzgaarRiver* river,
             float blend     = edgeBlend * endBlend;
 
             // The walkable surface is the coarse physics lattice; the corridor
-            // only digs the analytic channel bed below it, and only where the
-            // water is deep enough to hide the analytic detail.  Keeping the
-            // shallow shoreline band on the coarse surface makes the waterline
-            // smooth and guarantees the corridor can never occlude the player
-            // (the silhouette pass stamps occluded pixels black).
+            // only digs the analytic channel bed below it.  Gate the dig on the
+            // analytic water depth (waterY - exactY), not the coarse-lattice
+            // depth: the coarse 8 m lattice does not resolve the 12 m channel,
+            // so gating on it left the bed shallow in patches and the water
+            // transparent over bright sand.  Keeping the shallow shoreline
+            // band on the coarse surface still makes the waterline smooth and
+            // guarantees the corridor can never occlude the player (the
+            // silhouette pass stamps occluded pixels black).
             float coarseY = ht ? engine::heightmapTerrainSamplePhysics(ht, sx, sz) : 0.0f;
-            float chan    = ht ? riverBedSmoothstep(0.35f, 0.85f, waterY - coarseY) : 1.0f;
-            float exactY  = coarseY;
-            if (!ht || chan > 0.0f) {
-                exactY = groundAt ? groundAt(groundUserData, sx, sz)
-                       : (ht ? engine::heightmapTerrainSample(ht, sx, sz)
-                             : riverBedFallbackHeight(world, sx, sz));
-            }
+            float exactY  = groundAt ? groundAt(groundUserData, sx, sz)
+                           : (ht ? engine::heightmapTerrainSample(ht, sx, sz)
+                                 : riverBedFallbackHeight(world, sx, sz));
+            float chan    = ht ? riverBedSmoothstep(0.35f, 0.85f, waterY - exactY) : 1.0f;
             if (!ht) coarseY = exactY;
 
             float dig = blend * chan;
@@ -1181,14 +1181,20 @@ void azgaarRiversInit(const AzgaarWorld* world,
             float px = -s->tz;
             float pz = s->tx;
             float halfW = s->ribbonWidthM * 0.5f;
+            // The ribbon carries the channel cross-section parameters the
+            // fragment shader needs to rebuild a smooth depth profile far
+            // from the camera (where the rendered bed is the coarse 8 m
+            // lattice): carve width in normal.x, target centre depth in
+            // tangent.y (tangent.xz stays the flow direction).
+            float carveW = s->ribbonWidthM / AZGAAR_RIVER_RIBBON_WIDTH_SCALE;
             for (u32 j = 0; j < vertsPerSample; ++j) {
                 float across = (j == 0u ? -halfW : halfW);
                 engine::SceneVertex* v = &g_verts[g_vertCount++];
                 v->position[0] = s->wx + px * across;
                 v->position[1] = s->wy;
                 v->position[2] = s->wz + pz * across;
-                v->normal[0] = 0.0f; v->normal[1] = 1.0f; v->normal[2] = 0.0f;
-                v->tangent[0] = s->tx; v->tangent[1] = 0.0f;
+                v->normal[0] = carveW; v->normal[1] = 1.0f; v->normal[2] = 0.0f;
+                v->tangent[0] = s->tx; v->tangent[1] = s->waterDepth;
                 v->tangent[2] = s->tz;
                 // The river shader uses this signed across-channel distance
                 // for stable, flow-aligned ripple coordinates.

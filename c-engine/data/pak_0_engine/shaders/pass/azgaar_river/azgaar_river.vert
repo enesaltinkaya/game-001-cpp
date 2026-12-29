@@ -8,8 +8,9 @@
 // space, so there is no camera-following recentering.  Per-vertex attributes
 // (SceneVertex layout):
 //   loc0 position  = lifted world position (terrain height + 3 cm)
-//   loc1 normal    = up (0,1,0)
-//   loc2 tangent   = xyz flow direction, w signed across-channel distance (m)
+//   loc1 normal    = x = carved channel width (m), y = 1 (up), z = 0
+//   loc2 tangent   = xz flow direction, y = target centre water depth (m),
+//                    w signed across-channel distance (m)
 //   loc3 uv        = x arc length (for scrolling ripples), y flow factor
 //                      (0..1, discharge-normalised)
 
@@ -27,16 +28,22 @@ layout(location = 2) out vec3 outFlowDir;
 layout(location = 3) out float outArcLen;
 layout(location = 4) out float outFlowFactor;
 layout(location = 5) out float outCrossCoord;
+layout(location = 6) out float outTargetDepth;
+layout(location = 7) out float outCarveW;
 
 void main() {
     gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(inPosition, 1.0);
     outWorldPos = inPosition;
-    outNormal   = inNormal;
+    // The ribbon is a flat water plane; the fragment shader perturbs the
+    // shading normal with the ripple field.
+    outNormal   = vec3(0.0, 1.0, 0.0);
 
-    vec3 fd    = inTangent.xyz;
+    vec2 fd    = inTangent.xz;
     float fdLen = length(fd);
-    outFlowDir = fdLen > 1e-6 ? fd / fdLen : vec3(1.0, 0.0, 0.0);
-    outArcLen     = inUV.x;
-    outFlowFactor = inUV.y;
-    outCrossCoord = inTangent.w;
+    outFlowDir = fdLen > 1e-6 ? vec3(fd.x / fdLen, 0.0, fd.y / fdLen) : vec3(1.0, 0.0, 0.0);
+    outArcLen      = inUV.x;
+    outFlowFactor  = inUV.y;
+    outCrossCoord  = inTangent.w;
+    outTargetDepth = inTangent.y;
+    outCarveW      = inNormal.x;
 }

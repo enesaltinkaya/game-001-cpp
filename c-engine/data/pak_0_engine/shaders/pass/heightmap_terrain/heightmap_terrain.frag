@@ -152,7 +152,7 @@ void main() {
     // Wider, softer damp band: the terrain surface is piecewise-linear on the
     // corridor grid, so a narrow threshold shows the grid's triangle facets
     // as hard wedges at close range.
-    float wet      = smoothstep(-0.55, 0.35, inWaterY - fragPos.y) * corridor;
+    float wet      = smoothstep(-0.75, 0.55, inWaterY - fragPos.y) * corridor;
 
     TerrainSurface surface = terrainSurface(fragPos, geometryNormal, gl_FrontFacing, corridor);
     vec3 baseColor         = surface.albedo;
@@ -170,11 +170,11 @@ void main() {
                                 samplers[SAMPLER_LINEAR]), bedUV).rgb
             : TERRAIN_FALLBACK_SAND_COLOR;
         float pebble = 0.5 + 0.5 * terrainMicroNoise(fragPos.xz / 1.7 + 5.3);
-        vec3 wetColor = mix(gravel * vec3(0.70, 0.64, 0.55), vec3(0.26, 0.23, 0.19), 0.35);
+        vec3 wetColor = mix(gravel * vec3(0.38, 0.34, 0.27), vec3(0.09, 0.08, 0.06), 0.55);
         wetColor *= 0.85 + 0.20 * pebble;
-        baseColor = mix(baseColor, wetColor, wet * 0.75);
-        roughness = mix(roughness, 0.35, wet * 0.75);
-        N = terrainSafeNormalize(mix(N, geometryNormal, wet * 0.75), geometryNormal);
+        baseColor = mix(baseColor, wetColor, wet * 0.90);
+        roughness = mix(roughness, 0.30, wet * 0.90);
+        N = terrainSafeNormalize(mix(N, geometryNormal, wet * 0.90), geometryNormal);
     }
 
     // Micro-band roughness: perturb the shading normal with the 4-16 m value
