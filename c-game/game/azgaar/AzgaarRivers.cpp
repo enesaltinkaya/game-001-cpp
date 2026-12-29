@@ -29,9 +29,7 @@ struct RiverHashPoint {
 // All of it is gated by the ENGINE_AZGAAR_RIVERS_DISABLED kill switch.
 
 #define AZGAAR_RIVER_SPACING_M   10.0f  // centerline resample spacing
-#define AZGAAR_RIVER_MIN_W_M     2.0f   // min ribbon width
-#define AZGAAR_RIVER_MAX_W_M     40.0f   // max ribbon width
-#define AZGAAR_RIVER_LIFT_M      0.03f   // z-fight guard lift above surface
+#define AZGAAR_RIVER_FREEBOARD_M 0.60f  // water surface below the bank top
 #define AZGAAR_RIVER_BUCKET_M    10.0f   // hash bucket size
 #define AZGAAR_RIVER_STRIP_SPACING_M 40.0f // wet decal spacing
 #define AZGAAR_RIVER_DECAL_MAX   8192u
@@ -72,6 +70,7 @@ struct RiverSample {
     float tx, tz;   // unit flow direction (source → mouth)
     float arcLen;   // cumulative arc length in metres
     float widthM;
+    float bedY;     // carved channel bed height (before freeboard)
 };
 
 // ── Hash storage (sparse) ───────────────────────────────────────────────
@@ -208,7 +207,6 @@ static u32 resampleRiver(const AzgaarWorld* world, const AzgaarRiver* r,
 
     engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
     float seaLevel = azgaarSeaLevelMeters(world);
-    double mppD = world->metersPerPixel;
 
     // `target = k * SPACING_M` increases monotonically, so the containing
     // segment index only moves forward.  A single running pointer keeps this
@@ -248,24 +246,58 @@ static u32 resampleRiver(const AzgaarWorld* world, const AzgaarRiver* r,
             hPxY = r->pointsPx[i * 2 + 1] + (r->pointsPx[(i + 1u) * 2 + 1] - r->pointsPx[i * 2 + 1]) * t;
         }
 
-        // Lift: terrain height (or sea level at mouths) + 3 cm guard.  Uses the
-        // fast bilinear height-grid read as the fallback.
-        float naturalH = ht ? engine::heightmapTerrainSample(ht, wx, wz)
-                             : azgaarHeightToMeters(world, azgaarDirectHeight(world, hPxX, hPxY));
-        float y = fmaxf(naturalH, seaLevel) + AZGAAR_RIVER_LIFT_M;
+        // The heightmap source already carved the channel, so the sampled
+        // height is the channel bed.  Add the carve depth back to recover the
+        // original bank height, then put the water surface a small freeboard
+        // below it.  Clamp to sea level so river mouths meet the ocean.
+        float carve = azgaarRiverCarveDepth(world, wx, wz);
+        float bedY;
+        if (ht) {
+            bedY = engine::heightmapTerrainSample(ht, wx, wz);
+        } else {
+            bedY = azgaarHeightToMeters(world, azgaarDirectHeight(world, hPxX, hPxY)) - carve;
+        }
+        float waterY = bedY + carve - AZGAAR_RIVER_FREEBOARD_M;
+        if (waterY < seaLevel) waterY = seaLevel;
 
-        // Width profile at fraction s/lengthM
+        // Width profile at fraction s/lengthM (shared with the carve index).
         float frac = lengthM > 1e-6f ? target / lengthM : 0.0f;
-        float wPx = r->sourceWidthPx + (r->widthPx - r->sourceWidthPx) * frac;
-        float widthM = fminf(fmaxf(wPx * static_cast<float>(mppD), AZGAAR_RIVER_MIN_W_M), AZGAAR_RIVER_MAX_W_M);
+        float widthM = azgaarRiverWidthMeters(world, r, frac);
 
-        out[k].wx = wx; out[k].wz = wz; out[k].wy = y;
+        out[k].wx = wx; out[k].wz = wz; out[k].wy = waterY;
+        out[k].bedY = bedY;
         out[k].tx = tx; out[k].tz = tz;
         out[k].arcLen = target;
         out[k].widthM = widthM;
     }
 
-    return count + 1u;
+    // Smooth the water surface along the flow (the ribbon is flat across its
+    // width, so per-sample terrain noise would otherwise make it ripple
+    // vertically), then enforce a downstream non-increasing profile.  The
+    // final clamp keeps the surface above the carved bed even where the
+    // centerline climbs.
+    u32 nSamples = count + 1u;
+    std::vector<float> smoothed(nSamples);
+    for (u32 k = 0; k < nSamples; ++k) {
+        float sum = 0.0f;
+        u32   cnt = 0u;
+        i32   lo  = static_cast<i32>(k) - 2;
+        i32   hi  = static_cast<i32>(k) + 2;
+        for (i32 j = lo; j <= hi; ++j) {
+            if (j < 0 || j >= static_cast<i32>(nSamples)) continue;
+            sum += out[j].wy;
+            cnt++;
+        }
+        smoothed[k] = sum / static_cast<float>(cnt);
+    }
+    for (u32 k = 0; k < nSamples; ++k) out[k].wy = smoothed[k];
+    for (u32 k = 1; k < nSamples; ++k) {
+        if (out[k].wy > out[k - 1u].wy) out[k].wy = out[k - 1u].wy;
+        float minY = out[k].bedY + 0.05f;
+        if (out[k].wy < minY) out[k].wy = minY;
+    }
+
+    return nSamples;
 }
 
 // ── Spatial hash build (10 m buckets, sparse) ──────────────────────────

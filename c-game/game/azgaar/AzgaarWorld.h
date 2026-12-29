@@ -132,6 +132,26 @@ struct AzgaarRiver {
     u32     pointCount;
 };
 
+// River channel carve index (built once after parseRivers).  Segments are in
+// world XZ; widths are in metres.  Used by the heightmap source to carve a
+// deterministic channel and by the river ribbon builder to derive the water
+// surface level.  Immutable after azgaarRiverCarveBuild(), so heightmap
+// builder threads can query it without locking.
+struct AzgaarRiverCarveSeg {
+    float ax, az;
+    float bx, bz;
+    float widthA, widthB;
+};
+
+struct AzgaarRiverCarveIndex {
+    std::vector<AzgaarRiverCarveSeg> segs;
+    std::vector<u32> cellStart;  // size cellsX * cellsZ + 1
+    std::vector<u32> cellSegs;   // segment indices per cell
+    float minX, minZ;
+    float cellSize;
+    u32   cellsX, cellsZ;
+};
+
 // Named settlement (section 15, workstream D).
 // Positions are converted to world space at parse time (azgaarMapToWorld of x,y).
 // `flatY` is the natural terrain height at the centre (sampled before any
@@ -249,6 +269,7 @@ struct AzgaarWorld {
     std::vector<AzgaarRoute> routes;
     std::vector<AzgaarRiver> rivers;
     u32    riverCount;
+    AzgaarRiverCarveIndex riverCarve;
     std::vector<AzgaarMarker> markers; // section 35 (workstream E)
     u32    markerCount;
 
@@ -316,6 +337,21 @@ void azgaarMapToWorld(const AzgaarWorld* world, float mapX, float mapY, float* o
 float azgaarSeaLevelMeters(const AzgaarWorld* world);
 
 float azgaarHeightToMeters(const AzgaarWorld* world, float h);
+
+// Width of a river at fraction `frac` along its length (0 = source,
+// 1 = mouth), in metres, clamped to the ribbon's [2, 40] m band.
+float azgaarRiverWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
+                             float frac);
+
+// Build the immutable river segment index used for channel carving and water
+// level queries.  Called once after parseRivers().  No-op when the river kill
+// switch is set or there is no river geometry.
+void azgaarRiverCarveBuild(AzgaarWorld* world);
+
+// Depth (metres) to subtract from the terrain at world (wx, wz) to carve the
+// river channel.  Pure function of the world's river data; returns 0 outside
+// every river footprint.
+float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz);
 
 float azgaarWorldSampleHeightNearest(const AzgaarWorld* world, float xPx, float yPx);
 float azgaarWorldSampleHeightCell(const AzgaarWorld* world, float xPx, float yPx, u32* outCellIndex);

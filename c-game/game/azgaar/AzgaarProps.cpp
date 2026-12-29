@@ -2287,10 +2287,86 @@ namespace game {
         }
     }
 
+    // Clear a capsule around a river segment.  Rivers are narrow relative to
+    // the mask texel (~12-23 m), so only texel centres inside the channel
+    // radius plus half a texel are zeroed; bilinear sampling feathers the
+    // bank.  This keeps grass blades from growing through the carved river
+    // bed (the blade pass samples this mask as coverage).
+    static void vegetationMaskClearRiverSegment(const AzgaarRiverCarveSeg& s) {
+        if (g_vegetationClearMask.empty()) return;
+        const float texelX = g_vegetationMaskSizeX / g_vegetationMaskW;
+        const float texelZ = g_vegetationMaskSizeZ / g_vegetationMaskH;
+        const float radius = fmaxf(s.widthA, s.widthB) * 0.5f +
+                             0.25f * fminf(texelX, texelZ);
+        const float minWX = fminf(s.ax, s.bx) - radius;
+        const float maxWX = fmaxf(s.ax, s.bx) + radius;
+        const float minWZ = fminf(s.az, s.bz) - radius;
+        const float maxWZ = fmaxf(s.az, s.bz) + radius;
+        i32 x0 = static_cast<i32>(floorf((minWX - g_vegetationMaskMinX) /
+                                        g_vegetationMaskSizeX * g_vegetationMaskW));
+        i32 x1 = static_cast<i32>(ceilf((maxWX - g_vegetationMaskMinX) /
+                                       g_vegetationMaskSizeX * g_vegetationMaskW));
+        i32 z0 = static_cast<i32>(floorf((minWZ - g_vegetationMaskMinZ) /
+                                        g_vegetationMaskSizeZ * g_vegetationMaskH));
+        i32 z1 = static_cast<i32>(ceilf((maxWZ - g_vegetationMaskMinZ) /
+                                       g_vegetationMaskSizeZ * g_vegetationMaskH));
+        if (x1 < 0 || z1 < 0 || x0 >= static_cast<i32>(g_vegetationMaskW) ||
+            z0 >= static_cast<i32>(g_vegetationMaskH)) return;
+        x0 = x0 < 0 ? 0 : x0;
+        z0 = z0 < 0 ? 0 : z0;
+        x1 = x1 >= static_cast<i32>(g_vegetationMaskW) ? static_cast<i32>(g_vegetationMaskW) - 1 : x1;
+        z1 = z1 >= static_cast<i32>(g_vegetationMaskH) ? static_cast<i32>(g_vegetationMaskH) - 1 : z1;
+
+        // The mask texel is much coarser than a narrow river, so a texel
+        // centre can be farther than `radius` from the centerline even when
+        // the river passes through that texel.  Always clear the texels the
+        // segment itself crosses (endpoints + midpoint) in addition to the
+        // radius splat, otherwise narrow rivers leave grass blades standing
+        // in the channel.
+        auto clearTexelAt = [&](float wx, float wz) {
+            i32 tx = static_cast<i32>(floorf((wx - g_vegetationMaskMinX) /
+                                            g_vegetationMaskSizeX * g_vegetationMaskW));
+            i32 tz = static_cast<i32>(floorf((wz - g_vegetationMaskMinZ) /
+                                            g_vegetationMaskSizeZ * g_vegetationMaskH));
+            if (tx < 0 || tz < 0 ||
+                tx >= static_cast<i32>(g_vegetationMaskW) ||
+                tz >= static_cast<i32>(g_vegetationMaskH)) return;
+            g_vegetationClearMask[static_cast<size_t>(tz) * g_vegetationMaskW +
+                                  static_cast<size_t>(tx)] = 0u;
+        };
+        clearTexelAt(s.ax, s.az);
+        clearTexelAt(s.bx, s.bz);
+        clearTexelAt((s.ax + s.bx) * 0.5f, (s.az + s.bz) * 0.5f);
+
+        const float ex = s.bx - s.ax;
+        const float ez = s.bz - s.az;
+        const float len2 = ex * ex + ez * ez;
+        const float radius2 = radius * radius;
+        for (i32 z = z0; z <= z1; ++z) {
+            const float wz = g_vegetationMaskMinZ +
+                             (static_cast<float>(z) + 0.5f) * g_vegetationMaskSizeZ / g_vegetationMaskH;
+            for (i32 x = x0; x <= x1; ++x) {
+                const float wx = g_vegetationMaskMinX +
+                                 (static_cast<float>(x) + 0.5f) * g_vegetationMaskSizeX / g_vegetationMaskW;
+                float t = 0.0f;
+                if (len2 > 1e-8f) {
+                    t = ((wx - s.ax) * ex + (wz - s.az) * ez) / len2;
+                    t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+                }
+                const float dx = wx - (s.ax + ex * t);
+                const float dz = wz - (s.az + ez * t);
+                if (dx * dx + dz * dz <= radius2) {
+                    g_vegetationClearMask[static_cast<size_t>(z) * g_vegetationMaskW + x] = 0u;
+                }
+            }
+        }
+    }
+
     static void vegetationMaskBuild(const AzgaarWorld* world) {
         g_vegetationClearMask = {};
         g_vegetationMaskW = g_vegetationMaskH = 0u;
-        if (!world || (world->settlementCount == 0u && world->routeCount == 0u)) return;
+        if (!world || (world->settlementCount == 0u && world->routeCount == 0u &&
+                       world->riverCarve.segs.empty())) return;
 
         const float halfW = static_cast<float>(world->widthPx * 0.5) *
                             static_cast<float>(world->metersPerPixel);
@@ -2353,6 +2429,12 @@ namespace game {
                                                kVegetationRoadClearRadius);
                 }
             }
+        }
+
+        // Rivers: clear the carved channel so the blade pass does not grow
+        // grass through the water surface.
+        for (size_t i = 0; i < world->riverCarve.segs.size(); ++i) {
+            vegetationMaskClearRiverSegment(world->riverCarve.segs[i]);
         }
     }
 

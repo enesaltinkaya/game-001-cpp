@@ -303,6 +303,180 @@ static void parseRivers(AzgaarWorld* world, const char* data, u32 size) {
           world->riverCount, withGeom, metaCount);
 }
 
+float azgaarRiverWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
+                             float frac) {
+    if (!world || !river) return 0.0f;
+    if (frac < 0.0f) frac = 0.0f;
+    if (frac > 1.0f) frac = 1.0f;
+    float mpp  = static_cast<float>(world->metersPerPixel);
+    float wPx  = river->sourceWidthPx + (river->widthPx - river->sourceWidthPx) * frac;
+    float w    = wPx * mpp;
+    if (w < 2.0f)  w = 2.0f;
+    if (w > 40.0f) w = 40.0f;
+    return w;
+}
+
+static inline float azgaarRiverSmoothstep(float edge0, float edge1, float x) {
+    float t = (x - edge0) / (edge1 - edge0);
+    if (t < 0.0f) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    return t * t * (3.0f - 2.0f * t);
+}
+
+void azgaarRiverCarveBuild(AzgaarWorld* world) {
+    if (!world) return;
+    AzgaarRiverCarveIndex& idx = world->riverCarve;
+    idx = AzgaarRiverCarveIndex{};
+
+    const char* env = getenv("ENGINE_AZGAAR_RIVERS_DISABLED");
+    if (env && atoi(env)) return;
+    if (world->riverCount == 0u || world->rivers.empty()) return;
+
+    float halfW = static_cast<float>(world->widthPx) * 0.5f *
+                  static_cast<float>(world->metersPerPixel);
+    float halfH = static_cast<float>(world->heightPx) * 0.5f *
+                  static_cast<float>(world->metersPerPixel);
+    float worldW = 2.0f * halfW;
+    float worldH = 2.0f * halfH;
+    if (worldW <= 0.0f || worldH <= 0.0f) return;
+
+    idx.minX     = -halfW;
+    idx.minZ     = -halfH;
+    idx.cellSize = 128.0f;
+    idx.cellsX   = static_cast<u32>(ceilf(worldW / idx.cellSize));
+    idx.cellsZ   = static_cast<u32>(ceilf(worldH / idx.cellSize));
+    if (idx.cellsX == 0u || idx.cellsZ == 0u) return;
+
+    // World-space centerline segments with the same width profile as the
+    // ribbon builder.
+    for (u32 r = 0; r < world->riverCount; ++r) {
+        const AzgaarRiver* river = &world->rivers[r];
+        u32 n = river->pointCount;
+        if (river->pointsPx.empty() || n < 2u) continue;
+        std::vector<float> wx(n), wz(n);
+        for (u32 i = 0; i < n; ++i) {
+            azgaarMapToWorld(world, river->pointsPx[i * 2], river->pointsPx[i * 2 + 1],
+                             &wx[i], &wz[i]);
+        }
+        float lengthM = river->lengthKm * 1000.0f;
+        float cum     = 0.0f;
+        for (u32 i = 0; i + 1u < n; ++i) {
+            float ex = wx[i + 1u] - wx[i];
+            float ez = wz[i + 1u] - wz[i];
+            float segLen = sqrtf(ex * ex + ez * ez);
+            if (segLen < 1e-4f) continue;
+            float fracA = lengthM > 1e-6f ? cum / lengthM : 0.0f;
+            float fracB = lengthM > 1e-6f ? (cum + segLen) / lengthM : 1.0f;
+            AzgaarRiverCarveSeg s;
+            s.ax = wx[i];      s.az = wz[i];
+            s.bx = wx[i + 1u]; s.bz = wz[i + 1u];
+            s.widthA = azgaarRiverWidthMeters(world, river, fracA);
+            s.widthB = azgaarRiverWidthMeters(world, river, fracB);
+            idx.segs.push_back(s);
+            cum += segLen;
+        }
+    }
+    if (idx.segs.empty()) return;
+
+    const size_t cells = static_cast<size_t>(idx.cellsX) * idx.cellsZ;
+    std::vector<u32> counts(cells, 0u);
+
+    auto cellRange = [&](const AzgaarRiverCarveSeg& s,
+                         i32& x0, i32& x1, i32& z0, i32& z1) {
+        float radius = fmaxf(s.widthA, s.widthB) * 0.5f;
+        float minx = fminf(s.ax, s.bx) - radius;
+        float maxx = fmaxf(s.ax, s.bx) + radius;
+        float minz = fminf(s.az, s.bz) - radius;
+        float maxz = fmaxf(s.az, s.bz) + radius;
+        x0 = static_cast<i32>(floorf((minx - idx.minX) / idx.cellSize));
+        x1 = static_cast<i32>(floorf((maxx - idx.minX) / idx.cellSize));
+        z0 = static_cast<i32>(floorf((minz - idx.minZ) / idx.cellSize));
+        z1 = static_cast<i32>(floorf((maxz - idx.minZ) / idx.cellSize));
+        if (x0 < 0) x0 = 0;
+        if (z0 < 0) z0 = 0;
+        if (x1 >= static_cast<i32>(idx.cellsX)) x1 = static_cast<i32>(idx.cellsX) - 1;
+        if (z1 >= static_cast<i32>(idx.cellsZ)) z1 = static_cast<i32>(idx.cellsZ) - 1;
+    };
+
+    for (size_t i = 0; i < idx.segs.size(); ++i) {
+        i32 x0, x1, z0, z1;
+        cellRange(idx.segs[i], x0, x1, z0, z1);
+        for (i32 z = z0; z <= z1; ++z) {
+            for (i32 x = x0; x <= x1; ++x) {
+                counts[static_cast<size_t>(z) * idx.cellsX + static_cast<size_t>(x)]++;
+            }
+        }
+    }
+
+    idx.cellStart.resize(cells + 1u);
+    u32 running = 0;
+    for (size_t c = 0; c < cells; ++c) {
+        idx.cellStart[c] = running;
+        running += counts[c];
+    }
+    idx.cellStart[cells] = running;
+
+    idx.cellSegs.resize(running);
+    std::vector<u32> cursor(idx.cellStart.begin(), idx.cellStart.end() - 1);
+    for (size_t i = 0; i < idx.segs.size(); ++i) {
+        i32 x0, x1, z0, z1;
+        cellRange(idx.segs[i], x0, x1, z0, z1);
+        for (i32 z = z0; z <= z1; ++z) {
+            for (i32 x = x0; x <= x1; ++x) {
+                size_t cell = static_cast<size_t>(z) * idx.cellsX + static_cast<size_t>(x);
+                idx.cellSegs[cursor[cell]++] = static_cast<u32>(i);
+            }
+        }
+    }
+
+    utils::info("Azgaar river carve index: %u segments, %u cells, %u cell entries",
+                static_cast<u32>(idx.segs.size()), static_cast<u32>(cells), running);
+}
+
+float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz) {
+    if (!world) return 0.0f;
+    const AzgaarRiverCarveIndex& idx = world->riverCarve;
+    if (idx.segs.empty()) return 0.0f;
+
+    float fx = (wx - idx.minX) / idx.cellSize;
+    float fz = (wz - idx.minZ) / idx.cellSize;
+    i32 cx = static_cast<i32>(floorf(fx));
+    i32 cz = static_cast<i32>(floorf(fz));
+    if (cx < 0 || cz < 0 ||
+        cx >= static_cast<i32>(idx.cellsX) || cz >= static_cast<i32>(idx.cellsZ)) {
+        return 0.0f;
+    }
+    size_t cell = static_cast<size_t>(cz) * idx.cellsX + static_cast<size_t>(cx);
+    u32 start = idx.cellStart[cell];
+    u32 end   = idx.cellStart[cell + 1u];
+    if (start == end) return 0.0f;
+
+    float best = 0.0f;
+    for (u32 i = start; i < end; ++i) {
+        const AzgaarRiverCarveSeg& s = idx.segs[idx.cellSegs[i]];
+        float ex = s.bx - s.ax;
+        float ez = s.bz - s.az;
+        float len2 = ex * ex + ez * ez;
+        float t = len2 > 1e-8f ? ((wx - s.ax) * ex + (wz - s.az) * ez) / len2 : 0.0f;
+        if (t < 0.0f) t = 0.0f;
+        if (t > 1.0f) t = 1.0f;
+        float dx = wx - (s.ax + ex * t);
+        float dz = wz - (s.az + ez * t);
+        float d2 = dx * dx + dz * dz;
+        float w  = s.widthA + (s.widthB - s.widthA) * t;
+        float hw = w * 0.5f;
+        if (d2 >= hw * hw) continue;
+        float d = sqrtf(d2);
+        float dep = 1.2f + 0.06f * w;
+        if (dep < 1.2f) dep = 1.2f;
+        if (dep > 4.0f) dep = 4.0f;
+        float inner = hw * 0.50f;
+        float carve = dep * (1.0f - azgaarRiverSmoothstep(inner, hw, d));
+        if (carve > best) best = carve;
+    }
+    return best;
+}
+
 // FMG burg group strings (section 15 "group" field) -> AzgaarBurgGroup.
 // Unknown groups default to village (the most common burg type).
 static AzgaarBurgGroup parseBurgGroup(const char* group) {
@@ -2321,6 +2495,7 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     // centerlines) and join them into world->rivers.  Failure-tolerant: a
     // missing section simply yields zero rivers (warn + empty).
     parseRivers(world, data, size);
+    azgaarRiverCarveBuild(world);
 
     // Workstream D (settlements): parse section 15 burgs into world->settlements
     // (positions -> world space, footprint from population, state colours).

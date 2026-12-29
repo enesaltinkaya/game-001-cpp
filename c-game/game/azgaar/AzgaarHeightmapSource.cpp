@@ -96,6 +96,14 @@ static float azgaarHeightmapHeightAt(void* userData, float wx, float wz) {
     // houses float above the ground.)
     meters = azgaarSettlementsPlateauY(world, wx, wz, meters);
 
+    // River channels (workstream C): carve a deterministic trench along the
+    // parsed centerlines so the water ribbon sits in a real channel instead
+    // of floating on top of the terrain.  Applied after the settlement
+    // plateau so a river crossing a town still cuts through it; the carve is
+    // a pure function of (world, wx, wz), so evicted tiles regenerate
+    // bit-identically and physics/grass/render all see the same surface.
+    meters -= azgaarRiverCarveDepth(world, wx, wz);
+
     return meters;
 }
 

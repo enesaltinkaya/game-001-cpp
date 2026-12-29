@@ -27,6 +27,8 @@ typedef struct RiverPushConstants {
     float farZ;
     float projM00;
     float projM11;
+    float projM20;
+    float projM21;
 } RiverPushConstants;
 
 static VulkanPipe pipe;
@@ -70,10 +72,7 @@ static void recreatePipelines(void) {
         .vs                   = "shaders/pass/azgaar_river/spv/azgaar_river.vert.spv",
         .fs                   = "shaders/pass/azgaar_river/spv/azgaar_river.frag.spv",
         .colorFormat1         = VK_FORMAT_R16G16B16A16_SFLOAT,
-        .depthFormat          = VK_FORMAT_D32_SFLOAT,
-        .depthTestOnly       = 1,
-        .depthCompareOp      = VK_COMPARE_OP_GREATER_OR_EQUAL,
-        .noCull              = 1,
+        .noCull               = 1,
         .blend               = 1,
         .clearColor1          = {0, 0, 0, 0}, .clearColor1Enabled = 0,
         .clearDepth           = {0, 0}, .clearDepthEnabled = 0,
@@ -218,14 +217,15 @@ void VulkanAzgaarRiverPass::update() {
     Camera* cam       = camEntity ? getComponent(camEntity->scene, Camera, camEntity->id) : NULL;
     if (!cam) return;
 
-    // The scene pass already wrote the depth buffer; bind it as a read-only
-    // depth-stencil attachment (test-only) so the ribbon is occluded by closer
-    // geometry.  The depth is an attachment here, NOT a sampled texture, so no
-    // SHADER_READ_ONLY transition is needed (and one would conflict).
+    // The pass is a pure color pass: no depth attachment.  The scene depth
+    // buffer is sampled as a texture in the fragment shader for the manual
+    // depth test and to recover the carved channel bed below the water
+    // surface (same pattern as azgaar_water).  Ensure it is readable first.
+    vulkanTransition(cmd, depthImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+
     vulkanBeginRender(.cmd      = cmd,
                       .pipe      = &pipe,
-                      .color1    = sceneColor,
-                      .depth     = depthImage);
+                      .color1    = sceneColor);
 
     vulkanViewport(cmd, 0, sceneColor->extent.height, sceneColor->extent.width,
                    -((i32)sceneColor->extent.height));
@@ -243,6 +243,8 @@ void VulkanAzgaarRiverPass::update() {
         .farZ       = cam->zfar,
         .projM00    = cam->cameraUbo.projection[0][0],
         .projM11    = cam->cameraUbo.projection[1][1],
+        .projM20    = cam->cameraUbo.projection[2][0],
+        .projM21    = cam->cameraUbo.projection[2][1],
     };
     vulkanPush(cmd, &pipe, sizeof(pc), &pc);
 
