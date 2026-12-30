@@ -120,6 +120,7 @@ struct RiverSample {
     float bedY;     // carved channel bed height (before freeboard)
     float bankY;    // lower of the two channel-edge bank heights
     float waterDepth; // target water depth above the bed
+    float curvature; // d(flow angle)/d(arc), rad/m (positive = bends left)
 };
 
 // Miter-limited offset for the water ribbon.  A plain perpendicular offset
@@ -473,6 +474,28 @@ static u32 resampleRiver(const AzgaarWorld* world, const AzgaarRiver* r,
         }
     }
 
+    // Channel curvature (d(flow angle)/d(arc), rad/m), same central
+    // differences.  The ribbon shader extrapolates the centreline with it so
+    // an occluder hit far along the flow is tested against its own channel
+    // cross-section instead of the fragment's frame, which the river bends
+    // away from over tens of metres.
+    for (u32 k = 0; k < nSamples; ++k) {
+        u32 prev = k > 0u ? k - 1u : 0u;
+        u32 next = k + 1u < nSamples ? k + 1u : k;
+        float arcSpan = out[next].arcLen - out[prev].arcLen;
+        if (arcSpan <= 1e-4f) {
+            out[k].curvature = 0.0f;
+            continue;
+        }
+        float thPrev = atan2f(out[prev].tz, out[prev].tx);
+        float thNext = atan2f(out[next].tz, out[next].tx);
+        float dth    = thNext - thPrev;
+        const float twoPi = 6.283185307179586f;
+        if (dth >  3.14159265f) dth -= twoPi;
+        if (dth < -3.14159265f) dth += twoPi;
+        out[k].curvature = dth / arcSpan;
+    }
+
     // Smooth the bed profile along the flow (32 m window) so the water
     // surface follows the valley instead of every terrain bump.  The old
     // code smoothed the water surface itself without a bank clamp, which
@@ -823,8 +846,9 @@ void azgaarRiversInit(const AzgaarWorld* world,
             // The ribbon carries the channel cross-section parameters the
             // fragment shader needs to rebuild a smooth depth profile far
             // from the camera (where the rendered bed is the coarse 8 m
-            // lattice): carve width in normal.x, target centre depth in
-            // tangent.y (tangent.xz stays the flow direction).
+            // lattice): carve width in normal.x, channel curvature in
+            // normal.z, target centre depth in tangent.y (tangent.xz stays
+            // the flow direction).
             float carveW = s->ribbonWidthM / AZGAAR_RIVER_RIBBON_WIDTH_SCALE;
             for (u32 j = 0; j < vertsPerSample; ++j) {
                 float across = (j == 0u ? -halfW : halfW);
@@ -832,7 +856,7 @@ void azgaarRiversInit(const AzgaarWorld* world,
                 v->position[0] = s->wx + px * across;
                 v->position[1] = s->wy;
                 v->position[2] = s->wz + pz * across;
-                v->normal[0] = carveW; v->normal[1] = 1.0f; v->normal[2] = 0.0f;
+                v->normal[0] = carveW; v->normal[1] = 1.0f; v->normal[2] = s->curvature;
                 v->tangent[0] = s->tx; v->tangent[1] = s->waterDepth;
                 v->tangent[2] = s->tz;
                 // The river shader uses this signed across-channel distance

@@ -8,7 +8,8 @@
 // space, so there is no camera-following recentering.  Per-vertex attributes
 // (SceneVertex layout):
 //   loc0 position  = lifted world position (terrain height + 3 cm)
-//   loc1 normal    = x = carved channel width (m), y = 1 (up), z = 0
+//   loc1 normal    = x = carved channel width (m), y = 1 (up),
+//                    z = channel curvature (d(flow angle)/d(arc), rad/m)
 //   loc2 tangent   = xz flow direction, y = target centre water depth (m),
 //                    w signed across-channel distance (m)
 //   loc3 uv        = x arc length (for scrolling ripples), y flow factor
@@ -30,6 +31,7 @@ layout(location = 4) out float outFlowFactor;
 layout(location = 5) out float outCrossCoord;
 layout(location = 6) out float outTargetDepth;
 layout(location = 7) out float outCarveW;
+layout(location = 8) out float outCurvature;
 
 void main() {
     gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(inPosition, 1.0);
@@ -46,4 +48,5 @@ void main() {
     outCrossCoord  = inTangent.w;
     outTargetDepth = inTangent.y;
     outCarveW      = inNormal.x;
+    outCurvature   = inNormal.z;  // channel curvature (d(flow angle)/d(arc))
 }

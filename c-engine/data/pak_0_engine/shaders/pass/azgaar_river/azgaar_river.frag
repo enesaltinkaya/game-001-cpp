@@ -34,6 +34,7 @@ layout(location = 4) in float inFlowFactor;
 layout(location = 5) in float inCrossCoord;
 layout(location = 6) in float inTargetDepth;
 layout(location = 7) in float inCarveW;
+layout(location = 8) in float inCurvature;
 
 layout(location = 0) out vec4 outColor;  // sceneColor (HDR, R16G16B16A16)
 
@@ -66,13 +67,11 @@ float linearizeDepth(float d) {
     return (pc.nearZ * pc.farZ) / max(pc.nearZ + (pc.farZ - pc.nearZ) * d, 1e-7);
 }
 
-// Reconstruct the visible scene position, including the player and props.
-// The ground flag alone cannot distinguish a submerged bed from a dry bank.
-vec3 scenePosAtPixel() {
+// Reconstruct the visible scene world position at an arbitrary pixel.
+vec3 sceneWorldPosAt(ivec2 pixel) {
     float d = texelFetch(sampler2D(textures[nonuniformEXT(pc.depthIndex)],
-                                   samplers[SAMPLER_NEAREST]),
-                  ivec2(gl_FragCoord.xy), 0).r;
-    vec2 uv  = (vec2(gl_FragCoord.xy) + 0.5) / vec2(pc.width, pc.height);
+                                   samplers[SAMPLER_NEAREST]), pixel, 0).r;
+    vec2 uv  = (vec2(pixel) + 0.5) / vec2(pc.width, pc.height);
     vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     float linZ = linearizeDepth(d);
     vec3 viewPos = vec3((ndc.x + pc.projM20) * linZ / pc.projM00,
@@ -81,9 +80,23 @@ vec3 scenePosAtPixel() {
     return (sceneBuffer.cameras[0].invView * vec4(viewPos, 1.0)).xyz;
 }
 
+// Reconstruct the visible scene position, including the player and props.
+// The ground flag alone cannot distinguish a submerged bed from a dry bank.
+vec3 scenePosAtPixel() {
+    return sceneWorldPosAt(ivec2(gl_FragCoord.xy));
+}
+
 // Short screen-space reflection march over the pre-river scene copy.  The
 // depth test rejects samples beyond the first visible bank or prop; if no
 // hit is found, the procedural sky/IBL reflection remains the fallback.
+//
+// A flat water plane can only mirror geometry above the surface.  At grazing
+// angles the reflection ray runs almost parallel to the view ray, so the
+// marched samples project onto the terrain sitting behind the water plane
+// (the submerged bed / lower ground seen through the water).  The depth test
+// accepts them because they are nearer than the marched point along the view
+// axis, which mirrored the dry terrain colour onto the distant water instead
+// of the sky.  Reject hits at or below the water plane.
 vec4 riverSceneReflection(vec3 worldPos, vec3 reflectDir, vec3 fallback) {
     const float distances[3] = float[3](4.0, 12.0, 30.0);
     for (int i = 0; i < 3; ++i) {
@@ -101,6 +114,7 @@ vec4 riverSceneReflection(vec3 worldPos, vec3 reflectDir, vec3 fallback) {
         if (sceneD <= 0.000001) continue;
         float pointLinZ = -(sceneBuffer.cameras[0].view * vec4(p, 1.0)).z;
         if (linearizeDepth(sceneD) > pointLinZ + 0.25) continue;
+        if (sceneWorldPosAt(pixel).y <= worldPos.y) continue;
 
         vec3 hitColor = texture(
             sampler2D(textures[nonuniformEXT(pc.sceneColorIndex)], samplers[SAMPLER_LINEAR]),
@@ -204,9 +218,6 @@ void main() {
     float inner = clamp(hw * innerFrac, 0.0, hw);
     float carve = dep * (1.0 - smoothstep(inner, hw, abs(inCrossCoord)));
     float analyticDepth = carve - dep + inTargetDepth;
-    // Scene-resolved bed classification: true only where the visible
-    // terrain is actually below the water plane.
-    bool sceneIsBed = hasScene && sceneGround > 0.5 && scenePos.y < waterY;
 
     // The analytic carve profile is authoritative for the water footprint:
     // the rendered terrain is the coarse 8 m lattice, which cannot resolve
@@ -218,25 +229,46 @@ void main() {
     vec2 flowXZ  = normalize(inFlowDir.xz);
     vec2 crossXZ = vec2(-flowXZ.y, flowXZ.x);
 
-    // A dry coarse-lattice fragment inside this river cross-section is the
-    // coarse bank poking through the analytic channel, not an occluder:
-    // overpaint it so the water surface stays smooth.  Ground outside the
-    // channel (banks, terrain between camera and river) and all non-ground
-    // geometry still depth-occlude the ribbon normally.
+    // Coarse-lattice ground inside the river channel is the bed/bank poking
+    // through the analytic water surface, not an occluder: overpaint it so
+    // the water surface stays smooth.  Ground outside the channel (banks,
+    // terrain between camera and river) and all non-ground geometry still
+    // depth-occlude the ribbon normally.  The analytic profile at the
+    // occluder's own cross-section decides which it is: a point the profile
+    // places above the waterline (the banks) is a real occluder, not a
+    // coarse-lattice poke-through, so it must not be overpainted.
+    //
+    // The occluder is tested against its own channel cross-section: the
+    // centreline of the fragment's frame is extrapolated along the flow by
+    // the occluder's along-flow offset, including the channel curvature (the
+    // river bends away from the fragment's frame over tens of metres).  A
+    // fixed along-flow cutoff must not reject the occluder either: at grazing
+    // angles the coarse bed is hit well back along the view ray (the slide
+    // scales with occluder height over the view elevation), so such a cutoff
+    // made the water vanish behind the coarse terrain at grazing angles while
+    // the top-down view overpainted it.  The occluder's height relative to
+    // the fragment's water plane is irrelevant here: coarse channel ground
+    // that sits below it is still bed the water covers.
     bool sceneIsChannelGround = false;
-    if (hasScene && sceneGround > 0.5 && !sceneIsBed) {
+    if (hasScene && sceneGround > 0.5) {
         vec2 centerXZ = inWorldPos.xz - crossXZ * inCrossCoord;
         vec2 d = scenePos.xz - centerXZ;
-        float sceneAcross = abs(dot(d, crossXZ));
-        float sceneAlong  = abs(dot(d, flowXZ));
-        sceneIsChannelGround = sceneAcross <= hw + 1.0 && sceneAlong <= 12.0;
+        float alongSigned  = dot(d, flowXZ);
+        float acrossSigned = dot(d, crossXZ) -
+                             0.5 * inCurvature * alongSigned * alongSigned;
+        float sceneAcross = abs(acrossSigned);
+        float sceneCarve  = dep * (1.0 - smoothstep(inner, hw, sceneAcross));
+        float sceneDepth  = sceneCarve - dep + inTargetDepth;
+        sceneIsChannelGround = sceneDepth > 0.0;
     }
 
     // ── Occlusion ────────────────────────────────────────────────────────
-    // Only submerged ground and the coarse channel ground inside the
-    // analytic footprint may be overpainted by the ribbon.  Props, the
-    // player and dry banks occlude it normally.
-    if (hasScene && !sceneIsBed && !sceneIsChannelGround && fragLinZ > sceneLinZ + 0.02) discard;
+    // Everything nearer than the ribbon occludes it (including terrain that
+    // sits below the ribbon's water level but in front of it, e.g. a river
+    // seen above eye level over nearer ground).  Only the coarse-lattice
+    // ground the analytic profile places underwater inside the channel
+    // footprint is overpainted.
+    if (hasScene && !sceneIsChannelGround && fragLinZ > sceneLinZ + 0.02) discard;
 
     // Feather the outer waterline smoothly from the analytic channel profile
     // so the shore does not follow the coarse lattice triangles.
