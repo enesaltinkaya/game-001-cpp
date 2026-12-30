@@ -1,6 +1,7 @@
 #include "azgaar/AzgaarProps.h"
 #include "azgaar/AzgaarWorld.h"
 #include "azgaar/AzgaarLandmarks.h"
+#include "azgaar/AzgaarRivers.h"
 #include "azgaar/AzgaarWeather.h"
 #include "ecs/system/heightmap/HeightmapTerrain.h"
 #include "ecs/system/heightmap/HeightmapSource.h"
@@ -795,7 +796,9 @@ namespace game {
     }
 
     static void buildReed(MeshBuilder* mb) {
-        mbBlades(mb, 3, 1.0f, 0.06f, 0.2f);
+        // A fuller clump reads as riparian vegetation rather than a handful
+        // of isolated blades, while remaining a very cheap procedural mesh.
+        mbBlades(mb, 7, 1.0f, 0.045f, 0.30f);
     }
 
     // ── Building placeholders (Phase 3, workstream D) ─────────────────────────
@@ -4341,6 +4344,212 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         u32 tempCount                     = 0;
         u32 perSpecies[AZGAAR_PROP_COUNT] = {};
         const float* heightsData          = heights.data();
+
+        // ── Riparian detail ───────────────────────────────────────────────
+        // The ordinary biome scatter is deliberately sparse on sand and does
+        // not know about river banks.  Walk the immutable river-point hash
+        // once per tile and grow reeds / embed rocks just outside the carved
+        // channel.  Candidates are keyed by world position, not tile index,
+        // and only the tile containing the final position accepts them, so
+        // eviction and neighbouring-tile rebuilds stay bit-identical.
+        if (!g_world->riverCarve.segs.empty()) {
+            constexpr u32 kRiverPointCapacity = 8192u;
+            constexpr float kRiverQueryMargin = 14.0f;
+            std::vector<AzgaarRiverNearHit> riverPoints(kRiverPointCapacity);
+            const u32 riverPointCount = azgaarRiversInRect(
+                originX - kRiverQueryMargin, originZ - kRiverQueryMargin,
+                originX + tileSize + kRiverQueryMargin,
+                originZ + tileSize + kRiverQueryMargin,
+                riverPoints.data(), kRiverPointCapacity);
+
+            auto groundAtWorld = [&](float x, float z) {
+                return engine::heightmapGridBilinear(
+                    physHeights.data(), PSN, (x - originX) * psnScale, (z - originZ) * psnScale);
+            };
+
+            for (u32 rpIndex = 0; rpIndex < riverPointCount; ++rpIndex) {
+                const AzgaarRiverNearHit& rp = riverPoints[rpIndex];
+                const u32 riverQx = static_cast<u32>(static_cast<i32>(floorf(rp.wx * 0.5f)));
+                const u32 riverQz = static_cast<u32>(static_cast<i32>(floorf(rp.wz * 0.5f)));
+                auto riverRand = [&](u32 salt) {
+                    return propsRand(g_mapSeed ^ rp.riverId, riverQx, riverQz, salt);
+                };
+
+                const float halfW = fmaxf(rp.carveWidthM,
+                                          static_cast<float>(AZGAAR_RIVER_MIN_CARVE_WIDTH_M)) * 0.5f;
+                const float crossX = -rp.tz;
+                const float crossZ = rp.tx;
+                const float reedSide = riverRand(0x300u) < 0.5f ? -1.0f : 1.0f;
+                // Six reed clumps and two rocks per hash point.  Offsets are
+                // flow-aligned and alternate banks, so both sides receive
+                // detail instead of a radial ring around each sample.
+                for (u32 k = 0; k < 8u; ++k) {
+                    const bool isReed = k < 6u;
+                    const bool inWaterRock = !isReed && k == 6u &&
+                                             riverRand(0x300u + k) < 0.28f;
+                    const u32 sp = isReed ? AZGAAR_PROP_REED : AZGAAR_PROP_ROCK;
+                    if (g_variantCount[sp] == 0u) continue;
+
+                    const float side = isReed
+                        ? ((k & 1u) ? -reedSide : reedSide)
+                        : ((k & 1u) ? -1.0f : 1.0f);
+                    const float radial = inWaterRock
+                        ? halfW * (0.55f + 0.25f * riverRand(0x330u + k))
+                        : halfW * 1.12f + (isReed
+                            ? 0.35f + riverRand(0x330u + k) * 2.20f
+                            : 0.10f + riverRand(0x340u + k) * 2.40f);
+                    const float along = (riverRand(0x350u + k) - 0.5f) *
+                                        (isReed ? 3.0f : 5.0f);
+                    const float px = rp.wx + rp.tx * along + crossX * side * radial;
+                    const float pz = rp.wz + rp.tz * along + crossZ * side * radial;
+                    // Assign each final instance to exactly one tile.
+                    if (px < originX || px >= originX + tileSize ||
+                        pz < originZ || pz >= originZ + tileSize) continue;
+                    // Reeds and rocks belong on the dry bank, not in the
+                    // carved water surface.  The small tolerance keeps the
+                    // waterline irregular instead of making a perfect edge.
+                    if (!inWaterRock && azgaarRiverCarveDepth(g_world, px, pz) > 0.04f) continue;
+                    const float ground = groundAtWorld(px, pz);
+                    if (inWaterRock) {
+                        // Keep the rock base below the local water surface so
+                        // its top breaks the surface like a real river boulder.
+                        if (ground > rp.waterY + 0.15f) continue;
+                    } else if (ground < seaY + 0.05f) {
+                        continue;
+                    }
+                    if (roadNear(&g_roadHash, px, pz, isReed ? 4.0f : 12.0f)) continue;
+
+                    float scale = isReed
+                        ? 0.40f + 0.65f * riverRand(0x350u + k)
+                        : 0.22f + 1.25f * riverRand(0x360u + k);
+                    if (inWaterRock) scale = 0.45f + 1.35f * riverRand(0x360u + k);
+                    if (!isReed && !inWaterRock && riverRand(0x365u + k) < 0.10f) scale *= 1.45f;
+                    if (placedTooClose(&ph, px, pz, sp, scale)) continue;
+
+                    engine::PropInstance inst = {};
+                    inst.pos[0] = px;
+                    inst.pos[1] = ground - (isReed ? 0.03f : (inWaterRock ? 0.12f : 0.06f) * scale);
+                    inst.pos[2] = pz;
+                    inst.yaw = riverRand(0x370u + k) * 2.0f * static_cast<float>(M_PI);
+                    inst.scale = scale;
+                    if (isReed) {
+                        const float tint = riverRand(0x380u + k);
+                        inst.color[0] = 0.24f + 0.12f * tint;
+                        inst.color[1] = 0.40f + 0.20f * tint;
+                        inst.color[2] = 0.12f + 0.08f * tint;
+                    } else {
+                        const float tint = riverRand(0x390u + k);
+                        inst.color[0] = 0.32f + 0.16f * tint;
+                        inst.color[1] = 0.31f + 0.15f * tint;
+                        inst.color[2] = 0.28f + 0.13f * tint;
+                    }
+                    inst.phase = riverRand(0x3a0u + k) * 2.0f * static_cast<float>(M_PI);
+                    inst.species = sp;
+                    const u32 vc = g_variantCount[sp];
+                    if (isReed) {
+                        inst.variant = vc > 1u
+                            ? static_cast<u32>(riverRand(0x3b0u + k) * static_cast<float>(vc))
+                            : 0u;
+                    } else {
+                        // River Basalt is the dark, water-worn variant; Granite
+                        // supplies occasional lighter stones.  Avoid the warm
+                        // desert variants that made the first riparian pass
+                        // look like a pile of orange boulders.
+                        const float pick = riverRand(0x3b0u + k);
+                        inst.variant = vc > 3u && pick < 0.75f ? 3u : 0u;
+                    }
+                    if (tempCount < AZGAAR_PROPS_TILE_CAP) {
+                        temp[tempCount++] = inst;
+                        perSpecies[sp]++;
+                        placedHashInsert(&ph, px, pz, sp, scale);
+                    }
+                }
+
+                // Fine gravel in the shallows.  These are deliberately not
+                // inserted into the large-prop overlap hash: pebbles may
+                // cluster naturally around boulders and other pebbles.
+                for (u32 p = 0; p < 3u; ++p) {
+                    const float angle = riverRand(0x400u + p) * 2.0f * static_cast<float>(M_PI);
+                    const float radial = halfW * (0.15f + 0.70f * riverRand(0x401u + p));
+                    const float along = (riverRand(0x402u + p) - 0.5f) * 6.0f;
+                    const float px = rp.wx + rp.tx * along + cosf(angle) * radial;
+                    const float pz = rp.wz + rp.tz * along + sinf(angle) * radial;
+                    if (px < originX || px >= originX + tileSize ||
+                        pz < originZ || pz >= originZ + tileSize) continue;
+                    if (azgaarRiverCarveDepth(g_world, px, pz) <= 0.05f) continue;
+                    const float ground = groundAtWorld(px, pz);
+                    if (ground > rp.waterY - 0.03f) continue;
+
+                    const float scale = 0.10f + 0.20f * riverRand(0x403u + p);
+                    engine::PropInstance inst = {};
+                    inst.pos[0] = px;
+                    inst.pos[1] = ground - 0.02f * scale;
+                    inst.pos[2] = pz;
+                    inst.yaw = riverRand(0x404u + p) * 2.0f * static_cast<float>(M_PI);
+                    inst.scale = scale;
+                    const float tint = riverRand(0x405u + p);
+                    inst.color[0] = 0.34f + 0.16f * tint;
+                    inst.color[1] = 0.34f + 0.15f * tint;
+                    inst.color[2] = 0.32f + 0.14f * tint;
+                    inst.species = AZGAAR_PROP_ROCK;
+                    const u32 vc = g_variantCount[AZGAAR_PROP_ROCK];
+                    inst.variant = vc > 3u && riverRand(0x406u + p) < 0.65f ? 3u : 0u;
+                    if (tempCount < AZGAAR_PROPS_TILE_CAP) {
+                        temp[tempCount++] = inst;
+                        perSpecies[AZGAAR_PROP_ROCK]++;
+                    }
+                }
+
+                // Occasional fern / shrub clumps on the dry bank.  The far
+                // twin is required because shrubs use a separate LOD mesh.
+                if ((rpIndex & 3u) == 0u &&
+                    g_variantCount[AZGAAR_PROP_SHRUB] > 0u &&
+                    g_variantCount[AZGAAR_PROP_SHRUB_FAR] > 0u) {
+                    const float side = riverRand(0x500u) < 0.5f ? -1.0f : 1.0f;
+                    const float radial = halfW * 1.12f + 1.5f + riverRand(0x501u) * 3.0f;
+                    const float along = (riverRand(0x502u) - 0.5f) * 5.0f;
+                    const float px = rp.wx + rp.tx * along + crossX * side * radial;
+                    const float pz = rp.wz + rp.tz * along + crossZ * side * radial;
+                    if (px < originX || px >= originX + tileSize ||
+                        pz < originZ || pz >= originZ + tileSize) continue;
+                    if (azgaarRiverCarveDepth(g_world, px, pz) > 0.04f) continue;
+                    const float ground = groundAtWorld(px, pz);
+                    if (ground < seaY + 0.05f || roadNear(&g_roadHash, px, pz, 8.0f)) continue;
+                    const float scale = 0.55f + 0.65f * riverRand(0x503u);
+                    if (placedTooClose(&ph, px, pz, AZGAAR_PROP_SHRUB, scale)) continue;
+
+                    engine::PropInstance inst = {};
+                    inst.pos[0] = px;
+                    inst.pos[1] = ground - 0.03f;
+                    inst.pos[2] = pz;
+                    inst.yaw = riverRand(0x504u) * 2.0f * static_cast<float>(M_PI);
+                    inst.scale = scale;
+                    inst.color[0] = 0.20f + 0.08f * riverRand(0x505u);
+                    inst.color[1] = 0.34f + 0.16f * riverRand(0x506u);
+                    inst.color[2] = 0.12f + 0.08f * riverRand(0x507u);
+                    propsCanopyTintToTexture(inst.color);
+                    inst.phase = riverRand(0x508u) * 2.0f * static_cast<float>(M_PI);
+                    inst.species = AZGAAR_PROP_SHRUB;
+                    const u32 vc = g_variantCount[AZGAAR_PROP_SHRUB];
+                    inst.variant = vc > 7u && riverRand(0x509u) < 0.55f
+                        ? 7u  // Autumn Fern
+                        : static_cast<u32>(riverRand(0x50au) * static_cast<float>(vc));
+                    if (tempCount < AZGAAR_PROPS_TILE_CAP) {
+                        temp[tempCount++] = inst;
+                        perSpecies[AZGAAR_PROP_SHRUB]++;
+                        placedHashInsert(&ph, px, pz, AZGAAR_PROP_SHRUB, scale);
+                    }
+                    if (tempCount < AZGAAR_PROPS_TILE_CAP) {
+                        engine::PropInstance finst = inst;
+                        finst.species = AZGAAR_PROP_SHRUB_FAR;
+                        const u32 fvc = g_variantCount[AZGAAR_PROP_SHRUB_FAR];
+                        finst.variant = fvc > 1u ? (inst.variant < fvc ? inst.variant : 0u) : 0u;
+                        temp[tempCount++] = finst;
+                        perSpecies[AZGAAR_PROP_SHRUB_FAR]++;
+                    }
+                }
+            }
+        }
 
         for (u32 tz = 0; tz < TEX; tz++) {
             const float* row  = heightsData + static_cast<size_t>(tz) * TEX;

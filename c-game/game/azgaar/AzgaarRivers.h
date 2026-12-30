@@ -13,8 +13,11 @@
 namespace game {
 struct AzgaarRiverNearHit {
     float wx, wz;   // world position of the river point
+    float tx, tz;   // unit flow direction at the point
     u32   riverId;  // which river (section 32 id)
-    float widthM;   // local ribbon width in metres
+    float widthM;   // local metadata ribbon width in metres
+    float carveWidthM; // local carved channel width in metres
+    float waterY;      // local river water surface height
 };
 
 // Build the ribbon mesh + hash + wet-strip decals and upload the mesh.
@@ -43,5 +46,11 @@ void azgaarRiversClear(void);
 // Query the river-point spatial hash: fills out[] with river points within
 // `radius` metres of (wx,wz); returns the number written (capped at maxPts).
 u32 azgaarRiversNear(float wx, float wz, float radius,
+                       AzgaarRiverNearHit* out, u32 maxPts);
+
+// Copy the river points inside an axis-aligned world-XZ rectangle.  Used by
+// the deterministic per-tile riparian scatter, which needs all nearby points
+// without issuing a spatial query for every terrain texel.
+u32 azgaarRiversInRect(float minX, float minZ, float maxX, float maxZ,
                        AzgaarRiverNearHit* out, u32 maxPts);
 }  // namespace game

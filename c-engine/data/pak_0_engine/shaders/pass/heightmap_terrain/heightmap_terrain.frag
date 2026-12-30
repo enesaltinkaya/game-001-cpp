@@ -159,22 +159,45 @@ void main() {
     float roughness        = surface.roughness;
     vec3 N                 = surface.normal;
 
+    // A narrow riparian fringe keeps the river from looking like a canal cut
+    // through uniform biome sand.  It is strongest just above the waterline
+    // and fades into the ordinary bank material a few metres inland.
+    float bankHeight = fragPos.y - inWaterY;
+    float riparian = corridor * smoothstep(-0.05, 0.35, bankHeight) *
+                     (1.0 - smoothstep(1.4, 3.8, bankHeight));
+    if (riparian > 0.001) {
+        float bankNoise = 0.5 + 0.5 * terrainMicroNoise(fragPos.xz / 2.7 + 12.4);
+        vec3 riparianColor = mix(vec3(0.10, 0.14, 0.055),
+                                 baseColor * vec3(0.58, 0.82, 0.42), 0.62);
+        riparianColor *= 0.82 + 0.30 * bankNoise;
+        baseColor = mix(baseColor, riparianColor, riparian * 0.58);
+        roughness = mix(roughness, 0.82, riparian * 0.45);
+        surface.grassMask = max(surface.grassMask, riparian * 0.65);
+    }
+
     // River-bed corridor material: wet gravel/sand.  wet is 1 on the carved
     // channel bed and fades to 0 on the banks.  Keep the geometry normal (no
     // grass normal bump) and darken the albedo so the bed reads as wet river
-    // substrate through the translucent water.
+    // substrate through the translucent water.  Two pebble scales provide
+    // close-up gravel grain without adding another texture or draw pass.
     if (wet > 0.001) {
         vec2 bedUV = fragPos.xz * (TERRAIN_GRASS_TILE * 2.5);
         vec3 gravel = sceneBuffer.terrain.sandAlbedoIndex != 0u
             ? texture(sampler2D(textures[nonuniformEXT(sceneBuffer.terrain.sandAlbedoIndex)],
                                 samplers[SAMPLER_LINEAR]), bedUV).rgb
             : TERRAIN_FALLBACK_SAND_COLOR;
-        float pebble = 0.5 + 0.5 * terrainMicroNoise(fragPos.xz / 1.7 + 5.3);
+        float pebbleFine = terrainMicroNoise(fragPos.xz / 0.38 + 19.1);
+        float pebbleMid  = terrainMicroNoise(fragPos.xz / 1.15 + 5.3);
+        float pebble = 0.5 + 0.5 * (0.55 * pebbleFine + 0.45 * pebbleMid);
         vec3 wetColor = mix(gravel * vec3(0.38, 0.34, 0.27), vec3(0.09, 0.08, 0.06), 0.55);
-        wetColor *= 0.85 + 0.20 * pebble;
+        wetColor *= 0.72 + 0.48 * pebble;
+        wetColor = mix(wetColor, wetColor * vec3(0.72, 0.80, 0.68),
+                       smoothstep(0.10, 0.80, pebbleMid) * 0.25);
         baseColor = mix(baseColor, wetColor, wet * 0.90);
-        roughness = mix(roughness, 0.30, wet * 0.90);
+        roughness = mix(roughness, 0.24 + 0.16 * pebble, wet * 0.90);
         N = terrainSafeNormalize(mix(N, geometryNormal, wet * 0.90), geometryNormal);
+        N = terrainSafeNormalize(N + vec3(pebbleFine, 0.0, pebbleMid) * (0.10 * wet),
+                                 geometryNormal);
     }
 
     // Micro-band roughness: perturb the shading normal with the 4-16 m value

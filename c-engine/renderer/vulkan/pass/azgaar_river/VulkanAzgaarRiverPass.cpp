@@ -30,6 +30,7 @@ typedef struct RiverPushConstants {
     float projM20;
     float projM21;
     u32 materialIndex;
+    u32 sceneColorIndex;
 } RiverPushConstants;
 
 static VulkanPipe pipe;
@@ -213,7 +214,8 @@ void VulkanAzgaarRiverPass::update() {
     VulkanImage* sceneColor  = vulkanFrameResourcesGetSceneColor();
     VulkanImage* depthImage  = vulkanFrameResourcesGetDepth();
     VulkanImage* materialImage = vulkanFrameResourcesGetMaterial();
-    if (!sceneColor || !depthImage || !materialImage) return;
+    VulkanImage* sceneCopy = vulkanFrameResourcesGetCompositeColor();
+    if (!sceneColor || !depthImage || !materialImage || !sceneCopy) return;
 
     Entity* camEntity = cameraGetEntity();
     Camera* cam       = camEntity ? getComponent(camEntity->scene, Camera, camEntity->id) : NULL;
@@ -226,6 +228,12 @@ void VulkanAzgaarRiverPass::update() {
     // the terrain ground flag used by the river shader's occlusion test.
     vulkanTransition(cmd, depthImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
     vulkanTransition(cmd, materialImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+
+    // Preserve the opaque scene for refraction.  The composite target is not
+    // used again until the later composite pass, so it is a convenient
+    // full-resolution scratch image for this pass.
+    vulkanCopyColorImage(cmd, sceneColor, sceneCopy,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     vulkanBeginRender(.cmd      = cmd,
                       .pipe      = &pipe,
@@ -250,6 +258,7 @@ void VulkanAzgaarRiverPass::update() {
         .projM20    = cam->cameraUbo.projection[2][0],
         .projM21    = cam->cameraUbo.projection[2][1],
         .materialIndex = (u32)materialImage->sampledPoolIndex,
+        .sceneColorIndex = (u32)sceneCopy->sampledPoolIndex,
     };
     vulkanPush(cmd, &pipe, sizeof(pc), &pc);
 

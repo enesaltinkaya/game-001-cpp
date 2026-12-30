@@ -20,8 +20,11 @@ static vec3 Y_UP = {0.0f, 1.0f, 0.0f};
 // Kept parallel to AzgaarRiverNearHit (the query result type).
 struct RiverHashPoint {
     float wx, wz;
+    float tx, tz;
     u32   riverId;
     float widthM;
+    float carveWidthM;
+    float waterY;
 };
 
 // ── Azgaar rivers (workstream C) ────
@@ -147,6 +150,52 @@ struct RiverSample {
     float bankY;    // lower of the two channel-edge bank heights
     float waterDepth; // target water depth above the bed
 };
+
+// Miter-limited offset for the water ribbon.  A plain perpendicular offset
+// folds the left/right edges through each other at sharp bends; those folded
+// quads overlap and alpha-blend into pale triangular wedges.  The bed corridor
+// already uses this join, so the water and terrain share the same bend shape.
+static void riverRibbonMiterAt(const RiverSample* samples, u32 k, u32 n,
+                               float* outX, float* outZ) {
+    const RiverSample* s = &samples[k];
+    u32 prev = k > 0u ? k - 1u : 0u;
+    u32 next = k + 1u < n ? k + 1u : k;
+
+    float ax = s->wx - samples[prev].wx;
+    float az = s->wz - samples[prev].wz;
+    if (k == 0u) {
+        ax = samples[next].wx - s->wx;
+        az = samples[next].wz - s->wz;
+    }
+    float bx = samples[next].wx - s->wx;
+    float bz = samples[next].wz - s->wz;
+    if (k + 1u >= n) {
+        bx = s->wx - samples[prev].wx;
+        bz = s->wz - samples[prev].wz;
+    }
+    float alen = sqrtf(ax * ax + az * az);
+    float blen = sqrtf(bx * bx + bz * bz);
+    if (alen > 1e-6f) { ax /= alen; az /= alen; }
+    else { ax = s->tx; az = s->tz; }
+    if (blen > 1e-6f) { bx /= blen; bz /= blen; }
+    else { bx = ax; bz = az; }
+
+    float p0x = -az, p0z = ax;
+    float p1x = -bz, p1z = bx;
+    float mx = p0x + p1x, mz = p0z + p1z;
+    float ml = sqrtf(mx * mx + mz * mz);
+    if (ml <= 1e-6f) {
+        *outX = p0x;
+        *outZ = p0z;
+        return;
+    }
+    mx /= ml;
+    mz /= ml;
+    float mdot = mx * p0x + mz * p0z;
+    float miterScale = 1.0f / fmaxf(mdot, 0.3f);
+    *outX = mx * miterScale;
+    *outZ = mz * miterScale;
+}
 
 // ── Hash storage (sparse) ───────────────────────────────────────────────
 // The world spans hundreds of km, so a dense numBX*numBY grid would be
@@ -585,12 +634,36 @@ u32 azgaarRiversNear(float wx, float wz, float radius,
                 if (dx * dx + dz * dz <= r2) {
                     out[written].wx = p->wx;
                     out[written].wz = p->wz;
+                    out[written].tx = p->tx;
+                    out[written].tz = p->tz;
                     out[written].riverId = p->riverId;
                     out[written].widthM = p->widthM;
+                    out[written].carveWidthM = p->carveWidthM;
+                    out[written].waterY = p->waterY;
                     written++;
                 }
             }
         }
+    }
+    return written;
+}
+
+u32 azgaarRiversInRect(float minX, float minZ, float maxX, float maxZ,
+                       AzgaarRiverNearHit* out, u32 maxPts) {
+    if (!g_hashReady || !out || maxPts == 0u) return 0;
+    u32 written = 0;
+    for (u32 i = 0; i < g_hashCount && written < maxPts; ++i) {
+        const RiverHashPoint& p = g_hashPts[i];
+        if (p.wx < minX || p.wx > maxX || p.wz < minZ || p.wz > maxZ) continue;
+        out[written].wx = p.wx;
+        out[written].wz = p.wz;
+        out[written].tx = p.tx;
+        out[written].tz = p.tz;
+        out[written].riverId = p.riverId;
+        out[written].widthM = p.widthM;
+        out[written].carveWidthM = p.carveWidthM;
+        out[written].waterY = p.waterY;
+        ++written;
     }
     return written;
 }
@@ -825,11 +898,13 @@ static void buildRiverBedRun(const AzgaarWorld* world, const AzgaarRiver* river,
             v->position[1] = y;
             v->position[2] = sz;
             v->normal[0] = 0.0f; v->normal[1] = 1.0f; v->normal[2] = 0.0f;
-            // Corridor blend (fades to 0 at the outer margin, run ends and
-            // shallow coarse bank) plus the ribbon water plane; the fragment
-            // shader resolves the wet fraction per pixel from waterY - fragY
-            // so the shoreline is smooth.
-            v->wetness = blend * chan;
+            // Corridor material blend (fades to 0 at the outer margin and run
+            // ends) plus the ribbon water plane.  Keep the material corridor
+            // active on the dry bank too: the fragment shader resolves the
+            // wet fraction and riparian tint per pixel from waterY - fragY.
+            // `dig` above still uses chan, so the walkable geometry does not
+            // switch surfaces at the waterline.
+            v->wetness = blend;
             v->waterY  = waterY;
         }
     }
@@ -1176,9 +1251,9 @@ void azgaarRiversInit(const AzgaarWorld* world,
         size_t vBase = g_vertCount;
         for (u32 k = 0; k < n; ++k) {
             RiverSample* s = &smp[k];
-            // Perpendicular to flow dir in XZ (rotate +90°)
-            float px = -s->tz;
-            float pz = s->tx;
+            // Miter-limited perpendicular offset; see riverRibbonMiterAt.
+            float px, pz;
+            riverRibbonMiterAt(smp.data(), k, n, &px, &pz);
             float halfW = s->ribbonWidthM * 0.5f;
             // The ribbon carries the channel cross-section parameters the
             // fragment shader needs to rebuild a smooth depth profile far
@@ -1205,7 +1280,11 @@ void azgaarRiversInit(const AzgaarWorld* world,
             // final sample).  Buffer pre-sized via growHash(totalHashPts).
             if ((k % AZGAAR_RIVER_HASH_STRIDE) == 0u || k + 1u == n) {
                 RiverHashPoint* hp = &g_hashPts[g_hashCount++];
-                hp->wx = s->wx; hp->wz = s->wz; hp->riverId = r->id; hp->widthM = s->widthM;
+                hp->wx = s->wx; hp->wz = s->wz;
+                hp->tx = s->tx; hp->tz = s->tz;
+                hp->riverId = r->id; hp->widthM = s->widthM;
+                hp->carveWidthM = s->ribbonWidthM / AZGAAR_RIVER_RIBBON_WIDTH_SCALE;
+                hp->waterY = s->wy;
             }
         }
 

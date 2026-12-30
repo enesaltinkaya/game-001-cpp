@@ -9,18 +9,20 @@
 //   • flow-advected multi-octave ripple field + wind-driven surface chop
 //     (normal perturbation, with screen-space derivative fading so distant
 //     octaves do not shimmer)
-//   • Schlick Fresnel sky reflection (ripple-broken, so the reflection reads
-//     as moving water instead of a flat mirror)
+//   • Schlick Fresnel reflection of the procedural sky and the scene IBL
+//     (ripple-broken, so the reflection reads as moving water instead of a
+//     flat mirror)
 //   • Fresnel-weighted Blinn-Phong sun glint + broad sun sheen
 //   • sun/ambient-lit water body with depth-resolved Beer-Lambert absorption
 //     and turbidity (shallow edges stay translucent over the wet bed, deep
 //     water turns dark and opaque)
-//   • organic noise-displaced shoreline with a thin foam line, plus flow
-//     foam streaks in faster water
+//   • organic noise-displaced shoreline, plus flow foam streaks in faster
+//     water
 //
 // The ribbon is a flat water plane in the carved channel.  The scene depth
 // buffer gives the real water depth (bed height) and the shoreline; the
-// water is hard-culled where the terrain is at or above the water surface,
+// analytic channel profile remains a fallback on the coarse distant lattice.
+// The water is hard-culled where the terrain is at or above the water surface,
 // so no translucent film is painted over dry banks.
 
 layout(location = 0) in vec3 inWorldPos;
@@ -52,6 +54,7 @@ layout(push_constant) uniform RiverPushConstants {
     float projM20;  // jittered-VP x translation term (TAA), 0 when jitter off
     float projM21;  // jittered-VP y translation term (TAA)
     uint  materialIndex;
+    uint  sceneColorIndex;
 } pc;
 
 // ── Scene depth sampling ───────────────────────────────────────────────
@@ -60,6 +63,35 @@ layout(push_constant) uniform RiverPushConstants {
 // channel bed below the water surface.  Same reconstruction as azgaar_water.
 float linearizeDepth(float d) {
     return (pc.nearZ * pc.farZ) / max(pc.nearZ + (pc.farZ - pc.nearZ) * d, 1e-7);
+}
+
+// Short screen-space reflection march over the pre-river scene copy.  The
+// depth test rejects samples beyond the first visible bank or prop; if no
+// hit is found, the procedural sky/IBL reflection remains the fallback.
+vec4 riverSceneReflection(vec3 worldPos, vec3 reflectDir, vec3 fallback) {
+    const float distances[3] = float[3](4.0, 12.0, 30.0);
+    for (int i = 0; i < 3; ++i) {
+        vec3 p = worldPos + reflectDir * distances[i];
+        vec4 clip = sceneBuffer.cameras[0].viewProjection * vec4(p, 1.0);
+        if (clip.w <= 0.0) continue;
+        vec2 ndc = clip.xy / clip.w;
+        vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) continue;
+
+        ivec2 pixel = ivec2(uv * vec2(pc.width, pc.height));
+        pixel = clamp(pixel, ivec2(0), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+        float sceneD = texelFetch(sampler2D(textures[nonuniformEXT(pc.depthIndex)],
+                                            samplers[SAMPLER_NEAREST]), pixel, 0).r;
+        if (sceneD <= 0.000001) continue;
+        float pointLinZ = -(sceneBuffer.cameras[0].view * vec4(p, 1.0)).z;
+        if (linearizeDepth(sceneD) > pointLinZ + 0.25) continue;
+
+        vec3 hitColor = texture(
+            sampler2D(textures[nonuniformEXT(pc.sceneColorIndex)], samplers[SAMPLER_LINEAR]),
+            uv).rgb;
+        return vec4(hitColor, 1.0);
+    }
+    return vec4(fallback, 0.0);
 }
 
 // ── Ripple field ────────────────────────────────────────────────────────
@@ -87,10 +119,13 @@ float riverRipple(float across, float along, float t, float speed,
     float s3 = along - t * speed * 1.70;
     float s4 = along - t * speed * 2.10;
     float h = 0.0;
-    h += 0.55 * snoise(vec2(across * 0.16, s1 * 0.16)) * octaveFade(6.25, dpx, dpy);
-    h += 0.30 * snoise(vec2(across * 0.35 + 7.0, s2 * 0.36 - 3.0)) * octaveFade(2.86, dpx, dpy);
-    h += 0.15 * snoise(vec2(across * 0.80 + 13.0, s3 * 0.84 + 5.0)) * octaveFade(1.25, dpx, dpy);
-    h += 0.08 * snoise(vec2(across * 1.90 + 21.0, s4 * 1.90 - 7.0)) * octaveFade(0.53, dpx, dpy);
+    // Stretch the first octave along the flow: long, soft streaks sit on
+    // top of shorter transverse ripples instead of reading as one repeated
+    // isotropic noise pattern.  The later octaves add capillary detail.
+    h += 0.46 * snoise(vec2(across * 0.22, s1 * 0.11)) * octaveFade(4.55, dpx, dpy);
+    h += 0.28 * snoise(vec2(across * 0.55 + 7.0, s2 * 0.32 - 3.0)) * octaveFade(1.82, dpx, dpy);
+    h += 0.16 * snoise(vec2(across * 1.10 + 13.0, s3 * 1.25 + 5.0)) * octaveFade(0.80, dpx, dpy);
+    h += 0.08 * snoise(vec2(across * 2.40 + 21.0, s4 * 2.80 - 7.0)) * octaveFade(0.36, dpx, dpy);
     return h;
 }
 
@@ -115,12 +150,17 @@ float rippleHeight(vec2 p, float across, float along, float t, float speed,
 void main() {
     float time = float(sceneBuffer.time) / 1000.0;
 
-    // Screen-space footprint of the world position, computed before any
-    // discard so derivatives are in uniform control flow.
-    vec2 dWorldXZ_dx = dFdx(inWorldPos.xz);
-    vec2 dWorldXZ_dy = dFdy(inWorldPos.xz);
-    float dpx = length(dWorldXZ_dx);
-    float dpy = length(dWorldXZ_dy);
+    // Smooth world-space pixel footprint.  dFdx/dFdy are constant over each
+    // large ribbon triangle, so using them here makes the ripple octaves fade
+    // in visible triangular patches at bends and changes in water height.
+    // A camera-distance/grazing estimate is continuous across those edges.
+    vec3 cameraDelta = inWorldPos - sceneBuffer.cameras[0].position.xyz;
+    float cameraDistance = max(length(cameraDelta), 1e-4);
+    float viewY = abs(cameraDelta.y) / cameraDistance;
+    float pixelWorld = cameraDistance /
+                       max(abs(pc.projM11) * float(pc.height) * 0.5, 1e-4);
+    float dpx = pixelWorld / max(viewY, 0.08);
+    float dpy = pixelWorld;
 
     // ── Scene depth: manual depth test + channel bed ─────────────────────
     float sceneD = texelFetch(sampler2D(textures[nonuniformEXT(pc.depthIndex)],
@@ -156,11 +196,12 @@ void main() {
 
     float colorDepth = max(analyticDepth, 0.0);
 
+    bool sceneIsBed = hasScene && sceneGround > 0.5;
+
     // ── Occlusion ────────────────────────────────────────────────────────
     // The material G-buffer marks terrain as ground.  Skip the manual depth
     // test for that bed so coarse or fine terrain triangles cannot cut the
     // water into sand bars.  Player, props and grass still occlude normally.
-    bool sceneIsBed = hasScene && sceneGround > 0.5;
     if (hasScene && !sceneIsBed && fragLinZ > sceneLinZ + 0.02) discard;
 
     // Hard cull over dry land: the water surface is keyed to the undisturbed
@@ -205,7 +246,7 @@ void main() {
     vec2 gradXZ = vec2(hX - hC, hZ - hC) / eps;
 
     // Calm near the shoreline, rougher in fast/deep flow.
-    float normalStrength = (0.15 + 0.15 * inFlowFactor) *
+    float normalStrength = (0.18 + 0.20 * inFlowFactor) *
                            smoothstep(0.02, 0.35, colorDepth);
     if (sceneBuffer.water.enabled > 0.5) {
         normalStrength *= clamp(sceneBuffer.water.normalStrength, 0.5, 1.5);
@@ -229,13 +270,28 @@ void main() {
     // the reflected elevation vary across the surface, breaking the sky
     // gradient into wavelets.
     vec3 skyRefl = skyEvaluateDiffuse(reflectDir);
+    // The procedural sky supplies the clear blue fallback, while the outdoor
+    // IBL adds environmental colour variation to the reflected wavelets.
+    // A small roughness-dependent LOD keeps the reflection soft and stable.
+    if (sceneBuffer.ibl.enabled != 0u && sceneBuffer.ibl.prefilterMapIndex != 0u) {
+        float reflectionRoughness = clamp(0.08 + 0.10 * length(gradXZ) * normalStrength,
+                                          0.04, 0.32);
+        float envLod = reflectionRoughness * max(sceneBuffer.ibl.prefilterMapMaxLod, 1.0);
+        vec3 envDir = normalize(mat3(sceneBuffer.ibl.envRotation) * reflectDir);
+        vec3 envRefl = textureLod(
+            samplerCube(cubeTextures[nonuniformEXT(sceneBuffer.ibl.prefilterMapIndex)],
+                        samplers[SAMPLER_LINEAR]), envDir, envLod).rgb;
+        envRefl *= sceneBuffer.ibl.specularIntensity;
+        skyRefl = mix(skyRefl, envRefl, 0.25);
+    }
     // Below the horizon the reflection sees the opposite bank/vegetation, not
-    // the sky dome's neutral ground colour.  Blend to a muted green-brown over
-    // a wide elevation band so the ripple troughs read as soft bank
-    // reflections instead of hard dark patches.
+    // the sky dome's neutral ground colour.  Keep some IBL colour in this band
+    // so the troughs read as soft bank reflections instead of dark patches.
     float belowHorizon = 1.0 - smoothstep(-0.35, 0.10, reflectDir.y);
-    skyRefl = mix(skyRefl, vec3(0.070, 0.095, 0.060), belowHorizon);
-    vec3 reflectionTint = vec3(0.88, 0.94, 1.0);
+    skyRefl = mix(skyRefl, vec3(0.070, 0.095, 0.060), belowHorizon * 0.65);
+    vec4 localReflection = riverSceneReflection(inWorldPos, reflectDir, skyRefl);
+    skyRefl = mix(skyRefl, localReflection.rgb, localReflection.a * 0.75);
+    vec3 reflectionTint = vec3(0.78, 0.90, 1.0);
 
     vec3 sunDir = normalize(-sceneBuffer.directionalLight.direction.xyz);
     vec3 sunColor = sceneBuffer.directionalLight.color.rgb
@@ -272,20 +328,20 @@ void main() {
     float bodyScale = mix(1.0, 0.08, night);
 
     vec3 shallowTint = sceneBuffer.water.enabled > 0.5
-        ? mix(sceneBuffer.water.shallowColor.rgb * 0.30, vec3(0.060, 0.110, 0.075), 0.75)
-        : vec3(0.060, 0.110, 0.075);
+        ? mix(sceneBuffer.water.shallowColor.rgb * 0.30, vec3(0.045, 0.115, 0.095), 0.75)
+        : vec3(0.045, 0.115, 0.095);
     vec3 deepTint = sceneBuffer.water.enabled > 0.5
-        ? mix(sceneBuffer.water.deepColor.rgb * 0.25, vec3(0.007, 0.030, 0.045), 0.75)
-        : vec3(0.007, 0.030, 0.045);
+        ? mix(sceneBuffer.water.deepColor.rgb * 0.25, vec3(0.006, 0.035, 0.055), 0.75)
+        : vec3(0.006, 0.035, 0.055);
 
     // Wavelength-dependent absorption (red is absorbed first) plus suspended
     // sediment scattering.  Extinction drives both the body colour and the
     // opacity: shallow water is clear, deep water is opaque.
-    const vec3 ABSORB = vec3(0.55, 0.12, 0.06);  // 1/m
-    const float TURBIDITY = 1.15;                 // 1/m
+    const vec3 ABSORB = vec3(0.32, 0.08, 0.04);  // 1/m
+    const float TURBIDITY = 0.40;                 // 1/m: clear shallow river water
     float extinction = dot(ABSORB, vec3(0.2126, 0.7152, 0.0722)) + TURBIDITY;
     float bodyOpacity = 1.0 - exp(-extinction * colorDepth);
-    float deepMix = 1.0 - exp(-0.45 * colorDepth);
+    float deepMix = 1.0 - exp(-0.30 * colorDepth);
     vec3 waterColor = mix(shallowTint, deepTint, deepMix);
 
     // Light the water body like the surrounding terrain: sun (shadowed) plus
@@ -296,23 +352,20 @@ void main() {
     vec3 bodyColor = waterColor * bodyLight * bodyScale;
 
     // ── Foam ─────────────────────────────────────────────────────────────
-    // Flow streaks in the channel interior plus a thin noise-broken foam
-    // line at the waterline.  Both are lit by the same sun/ambient as the
-    // body, so they do not read as unlit white paint.
+    // Flow streaks in the channel interior, lit by the same sun/ambient as
+    // the body so they do not read as unlit white paint.
     float foam = 0.0;
-    if (inFlowFactor > 0.01) {
-        float streakNoise = 0.5 + 0.5 * snoise(vec2(across * 0.5 + 3.0,
-                                                     along * 0.25 - time * speed * 1.2));
-        float streak = smoothstep(0.62, 0.90, streakNoise) * (0.35 + 0.65 * inFlowFactor);
-        foam = clamp(streak * smoothstep(0.25, 0.75, colorDepth), 0.0, 1.0) * 0.30;
-    }
-    float shoreNoise2 = 0.5 + 0.5 * snoise(vec2(inWorldPos.xz * 0.8) +
-                                           vec2(time * 0.2, 0.0));
-    float shoreBand = smoothstep(0.0, 0.05, shoreDepth) *
-                      (1.0 - smoothstep(0.05, 0.20, shoreDepth));
-    float shoreFoam = shoreBand * smoothstep(0.40, 0.78, shoreNoise2) *
-                      (0.35 + 0.40 * inFlowFactor);
-    foam = max(foam, shoreFoam);
+    // Even small tributaries get a little broken flow foam; discharge mainly
+    // controls how much of the surface is broken up.  Two stretched noise
+    // scales make the streaks follow the current instead of forming dots.
+    float streakNoise = 0.5 + 0.5 * snoise(vec2(across * 0.72 + 3.0,
+                                                 along * 0.16 - time * speed * 1.2));
+    streakNoise = 0.65 * streakNoise +
+                  0.35 * (0.5 + 0.5 * snoise(vec2(across * 1.65 - 8.0,
+                                                  along * 0.42 - time * speed * 1.8)));
+    float streak = smoothstep(0.58, 0.88, streakNoise);
+    float foamGate = smoothstep(0.18, 0.65, colorDepth) * (0.10 + 0.90 * inFlowFactor);
+    foam = clamp(streak * foamGate, 0.0, 1.0) * 0.24;
 
     vec3 foamColor = sceneBuffer.water.enabled > 0.5
         ? sceneBuffer.water.foamColor.rgb
@@ -340,8 +393,19 @@ void main() {
     alpha *= shoreFade;
     alpha = max(alpha, foam * 0.9);
 
-    if (any(isnan(color)) || any(isinf(color))) color = vec3(0.0);
-    color = clamp(color, vec3(0.0), vec3(65504.0));
+    // Refract the opaque scene through the ripple gradient.  Composite in
+    // the shader and write alpha 1 so the bed is sampled once, rather than
+    // being blended a second time by the fixed-function pipeline.
+    vec2 screenUV = (gl_FragCoord.xy + 0.5) / vec2(pc.width, pc.height);
+    vec2 refractionOffset = gradXZ * (0.0015 / max(colorDepth, 0.35));
+    vec2 refractionUV = clamp(screenUV + refractionOffset, vec2(0.001), vec2(0.999));
+    vec3 refractedScene = texture(
+        sampler2D(textures[nonuniformEXT(pc.sceneColorIndex)], samplers[SAMPLER_LINEAR]),
+        refractionUV).rgb;
+    float compositeAlpha = clamp(alpha, 0.0, 1.0);
+    vec3 finalColor = color * compositeAlpha + refractedScene * (1.0 - compositeAlpha);
 
-    outColor = vec4(color, alpha);
+    if (any(isnan(finalColor)) || any(isinf(finalColor))) finalColor = vec3(0.0);
+    finalColor = clamp(finalColor, vec3(0.0), vec3(65504.0));
+    outColor = vec4(finalColor, 1.0);
 }
