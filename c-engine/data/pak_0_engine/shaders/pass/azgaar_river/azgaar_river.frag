@@ -65,6 +65,21 @@ float linearizeDepth(float d) {
     return (pc.nearZ * pc.farZ) / max(pc.nearZ + (pc.farZ - pc.nearZ) * d, 1e-7);
 }
 
+// Reconstruct the visible scene position, including the player and props.
+// The ground flag alone cannot distinguish a submerged bed from a dry bank.
+vec3 scenePosAtPixel() {
+    float d = texelFetch(sampler2D(textures[nonuniformEXT(pc.depthIndex)],
+                                   samplers[SAMPLER_NEAREST]),
+                  ivec2(gl_FragCoord.xy), 0).r;
+    vec2 uv  = (vec2(gl_FragCoord.xy) + 0.5) / vec2(pc.width, pc.height);
+    vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float linZ = linearizeDepth(d);
+    vec3 viewPos = vec3((ndc.x + pc.projM20) * linZ / pc.projM00,
+                        (ndc.y + pc.projM21) * linZ / pc.projM11,
+                        -linZ);
+    return (sceneBuffer.cameras[0].invView * vec4(viewPos, 1.0)).xyz;
+}
+
 // Short screen-space reflection march over the pre-river scene copy.  The
 // depth test rejects samples beyond the first visible bank or prop; if no
 // hit is found, the procedural sky/IBL reflection remains the fallback.
@@ -169,11 +184,14 @@ void main() {
     vec3 fragView = (sceneBuffer.cameras[0].view * vec4(inWorldPos, 1.0)).xyz;
     float fragLinZ  = -fragView.z;
     float sceneLinZ = linearizeDepth(sceneD);
+    float waterY = inWorldPos.y;
 
     // Reverse-Z: 0 is the far/sky clear value and 1 is the near plane.
     bool hasScene = sceneD > 0.000001;
     float sceneGround = 0.0;
+    vec3 scenePos = vec3(0.0);
     if (hasScene) {
+        scenePos = scenePosAtPixel();
         sceneGround = texelFetch(sampler2D(textures[nonuniformEXT(pc.materialIndex)],
                                            samplers[SAMPLER_NEAREST]),
                                  ivec2(gl_FragCoord.xy), 0).a;
@@ -196,13 +214,17 @@ void main() {
 
     float colorDepth = max(analyticDepth, 0.0);
 
-    bool sceneIsBed = hasScene && sceneGround > 0.5;
+    bool sceneIsBed = hasScene && sceneGround > 0.5 && scenePos.y < waterY;
 
     // ── Occlusion ────────────────────────────────────────────────────────
-    // The material G-buffer marks terrain as ground.  Skip the manual depth
-    // test for that bed so coarse or fine terrain triangles cannot cut the
-    // water into sand bars.  Player, props and grass still occlude normally.
+    // Only submerged ground is a bed: coarse or fine terrain triangles there
+    // must not cut the water into sand bars.  Dry ground and the player still
+    // occlude the ribbon normally.
     if (hasScene && !sceneIsBed && fragLinZ > sceneLinZ + 0.02) discard;
+
+    // The analytic profile can extend onto a dry bank at grazing angles.
+    // Use the reconstructed surface height to keep the water off that bank.
+    if (hasScene && sceneGround > 0.5 && scenePos.y >= waterY) discard;
 
     // Hard cull over dry land: the water surface is keyed to the undisturbed
     // water level, so no translucent film bleeds onto the banks.  The
