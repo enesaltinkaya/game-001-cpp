@@ -221,10 +221,12 @@ void main() {
     // Keep water off dry banks while allowing a thin feathered waterline.
     if (hasScene && sceneGround > 0.5 && scenePos.y >= waterY + 0.02) discard;
 
-    // Feather the outer edge of the analytic channel smoothly over 0.35 m
-    // so the water blends into the damp bed instead of ending at a straight
-    // ribbon/polygon boundary.
-    float channelFade = smoothstep(-0.35, 0.0, analyticDepth);
+    // Feather the outer waterline smoothly so the shore blends into the
+    // damp bed.  Scene-resolved bed depth is authoritative for submerged
+    // ground; the analytic profile remains a fallback on distant ribbons.
+    float channelFade = sceneIsBed
+        ? smoothstep(-0.02, 0.06, realDepth)
+        : smoothstep(-0.35, 0.0, analyticDepth);
     if (channelFade <= 0.001) discard;
 
     // ── Organic shoreline ────────────────────────────────────────────────
@@ -235,7 +237,8 @@ void main() {
     float shoreNoise = snoise(vec2(inWorldPos.xz * 0.55)) * 0.14 +
                        snoise(vec2(inWorldPos.xz * 1.70 + 5.0)) * 0.06;
     float lineProx = 1.0 - smoothstep(0.35, 1.0, colorDepth);
-    float shoreDepth = mix(colorDepth, analyticDepth, 0.35) + shoreNoise * lineProx;
+    float coverageDepth = sceneIsBed ? realDepth : analyticDepth;
+    float shoreDepth = coverageDepth + shoreNoise * lineProx * (sceneIsBed ? 0.5 : 1.0);
     if (shoreDepth <= 0.0) discard;
 
     // ── Flow-advected ripples + wind chop ────────────────────────────────
@@ -279,7 +282,7 @@ void main() {
     // A small constant sky glaze keeps reflections readable at steep angles
     // while the Schlick term preserves strong grazing-angle mirroring.
     const float F0 = 0.02;
-    float fresnel = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0) + 0.045;
+    float fresnel = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0) * 0.85 + 0.045;
     fresnel = clamp(fresnel, 0.065, 0.98);
 
     // ── Sky reflection + sun glint ───────────────────────────────────────
@@ -370,7 +373,7 @@ void main() {
     // sediment scattering.  Extinction drives both the body colour and the
     // opacity: shallow water is clear, deep water is opaque.
     const vec3 ABSORB = vec3(0.32, 0.08, 0.04);  // 1/m
-    const float TURBIDITY = 0.68;                 // 1/m: flowing river with sediment
+    const float TURBIDITY = 0.50;                 // 1/m: flowing river with sediment
     float extinction = dot(ABSORB, vec3(0.2126, 0.7152, 0.0722)) + TURBIDITY;
     float bodyOpacity = 1.0 - exp(-extinction * colorDepth);
     float deepMix = 1.0 - exp(-0.45 * colorDepth);
@@ -434,7 +437,7 @@ void main() {
 
     // Fade to zero over a soft band at the waterline so the shore blends into
     // the damp bed instead of ending on the corridor grid's triangle edges.
-    float shoreFade = smoothstep(0.0, 0.18, shoreDepth) * channelFade;
+    float shoreFade = smoothstep(0.0, 0.12, shoreDepth) * channelFade;
     vec3 finalColor = mix(refractedScene, surfaceColor, shoreFade);
     finalColor = mix(finalColor, foamLit, foam * shoreFade);
 

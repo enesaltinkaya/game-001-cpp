@@ -151,12 +151,26 @@ void main() {
     float corridor = clamp(inWetness, 0.0, 1.0);
     // Confine the dark wet-bed shading to just below the waterline so the
     // coarse bank above it is never painted into dark triangular wedges.
-    float wet      = smoothstep(-0.05, 0.25, inWaterY - fragPos.y) * corridor;
+    float wet      = smoothstep(-0.35, 0.35, inWaterY - fragPos.y) * corridor;
 
     TerrainSurface surface = terrainSurface(fragPos, geometryNormal, gl_FrontFacing, corridor);
     vec3 baseColor         = surface.albedo;
     float roughness        = surface.roughness;
     vec3 N                 = surface.normal;
+
+    // Near-camera river bank damp fringe: at grazing angles the high-res
+    // corridor wet margin can be hidden behind the near bank rim, so darken
+    // the visible bank around the nearest river centerline; surfaceY.y is
+    // -1e5 when no river is near and surfaceY.zw is that centerline point.
+    float localWaterY = sceneBuffer.water.surfaceY.y;
+    if (localWaterY > -1000.0 &&
+        length(sceneBuffer.cameras[0].position.xyz - fragPos) < 90.0 &&
+        length(fragPos.xz - sceneBuffer.water.surfaceY.zw) < 25.0) {
+        float above     = localWaterY - fragPos.y;
+        float bankDamp  = smoothstep(-1.30, -0.20, above) *
+                          (1.0 - smoothstep(-0.20, 0.25, above)) * 0.85;
+        baseColor = mix(baseColor, baseColor * vec3(0.42, 0.37, 0.30), bankDamp);
+    }
 
     // A narrow riparian fringe keeps the river from looking like a canal cut
     // through uniform biome sand.  It is strongest just above the waterline

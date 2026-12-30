@@ -9,6 +9,7 @@
 #include "renderer/vulkan/pass/azgaar_river/VulkanAzgaarRiverPass.h"
 #include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
 #include "renderer/vulkan/pass/heightmap_terrain/VulkanHeightmapTerrainPass.h"
+#include "renderer/vulkan/resources/VulkanResourceManager.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -466,7 +467,7 @@ static u32 resampleRiver(const AzgaarWorld* world, const AzgaarRiver* r,
         // surface to the carve depth (minus a small freeboard) puts the
         // waterline near the channel edge while still following the bed
         // profile downstream.
-        float freeboard = 0.25f + 0.10f * carve;
+        float freeboard = 0.55f + 0.10f * carve;
         float waterDepth = carve - freeboard;
         if (waterDepth < AZGAAR_RIVER_WATER_DEPTH_MIN_M) waterDepth = AZGAAR_RIVER_WATER_DEPTH_MIN_M;
         if (waterDepth > AZGAAR_RIVER_WATER_DEPTH_MAX_M) waterDepth = AZGAAR_RIVER_WATER_DEPTH_MAX_M;
@@ -841,7 +842,7 @@ static void buildRiverBedRun(const AzgaarWorld* world, const AzgaarRiver* river,
                         : (groundAt ? groundAt(groundUserData, wx, wz)
                                     : riverBedFallbackHeight(world, wx, wz));
             float carveC = azgaarRiverCarveDepth(world, wx, wz);
-            float waterDepthC = carveC - (0.25f + 0.10f * carveC);
+            float waterDepthC = carveC - (0.55f + 0.10f * carveC);
             if (waterDepthC < AZGAAR_RIVER_WATER_DEPTH_MIN_M) waterDepthC = AZGAAR_RIVER_WATER_DEPTH_MIN_M;
             if (waterDepthC > AZGAAR_RIVER_WATER_DEPTH_MAX_M) waterDepthC = AZGAAR_RIVER_WATER_DEPTH_MAX_M;
             waterY = bedYC + waterDepthC;
@@ -1155,6 +1156,26 @@ void azgaarRiverBedUpdate(float anchorX, float anchorZ) {
                                                    static_cast<u32>(g_bedIdxCount));
     } else {
         engine::vulkanHeightmapTerrainClearRiverMesh();
+    }
+    // Publish the nearest river water surface height for shoreline damp
+    // shading on the coarse lattice (which can hide the corridor rim).
+    {
+        float best = 1e30f;
+        const RiverHashPoint* nearest = nullptr;
+        for (const RiverHashPoint& p : g_hashPts) {
+            float dx = p.wx - anchorX, dz = p.wz - anchorZ;
+            float d2 = dx * dx + dz * dz;
+            if (d2 < best) { best = d2; nearest = &p; }
+        }
+        engine::VulkanWaterData wd = engine::vulkanResourceGetWaterData();
+        if (nearest && sqrtf(best) < 120.0f) {
+            wd.surfaceY[1] = nearest->waterY;
+            wd.surfaceY[2] = nearest->wx;
+            wd.surfaceY[3] = nearest->wz;
+        } else {
+            wd.surfaceY[1] = -1e5f;
+        }
+        engine::vulkanResourceSetWaterParams(&wd);
     }
     if (getenv("ENGINE_RIVER_BED_DEBUG")) {
         utils::info("Azgaar river bed: %u verts, %u indices, built in %.1f ms",
