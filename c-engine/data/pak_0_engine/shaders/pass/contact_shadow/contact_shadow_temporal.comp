@@ -22,12 +22,29 @@ layout(push_constant) uniform PushConstants {
     uint  historyValid;
     float jitterDeltaX;
     float jitterDeltaY;
+    uint riverMaskIndex;
+    float riverMaskMinX;
+    float riverMaskMinZ;
+    float riverMaskSizeX;
+    float riverMaskSizeZ;
 } pc;
 
 float linearizeDepth(float d) {
     float N = sceneBuffer.cameras[0].zNear;
     float F = sceneBuffer.cameras[0].zFar;
     return (2.0 * N * F) / max((F - N) * d + N + F, 1e-7);
+}
+
+float riverMaskAt(ivec2 coord, float depth) {
+    if (pc.riverMaskIndex == 0xFFFFFFFFu || depth <= 0.0) return 0.0;
+    vec2 uv = (vec2(coord) + 0.5) / vec2(pc.width, pc.height);
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 world = sceneBuffer.cameras[0].invViewProjection * clip;
+    vec2 maskUV = (world.xz / world.w - vec2(pc.riverMaskMinX, pc.riverMaskMinZ)) /
+                  vec2(pc.riverMaskSizeX, pc.riverMaskSizeZ);
+    if (maskUV.x < 0.0 || maskUV.y < 0.0 || maskUV.x > 1.0 || maskUV.y > 1.0) return 0.0;
+    return texture(sampler2D(textures[nonuniformEXT(pc.riverMaskIndex)],
+                             samplers[SAMPLER_CLAMP_LINEAR]), maskUV).r;
 }
 
 vec3 loadNormal(ivec2 coord) {
@@ -48,6 +65,10 @@ void main() {
     float centerDepth = texelFetch(sampler2D(textures[nonuniformEXT(pc.depthIndex)],
                                              samplers[SAMPLER_NEAREST]),
                                    coord, 0).r;
+    if (centerDepth > 0.0 && riverMaskAt(coord, centerDepth) > 0.0) {
+        imageStore(storageImages[nonuniformEXT(pc.outputIndex)], coord, vec4(1.0));
+        return;
+    }
     if (centerDepth == 0.0 || pc.historyValid == 0u) {
         imageStore(storageImages[nonuniformEXT(pc.outputIndex)], coord, vec4(current, 0.0, 0.0, 1.0));
         return;

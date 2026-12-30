@@ -898,12 +898,10 @@ static void buildRiverBedRun(const AzgaarWorld* world, const AzgaarRiver* river,
             v->position[1] = y;
             v->position[2] = sz;
             v->normal[0] = 0.0f; v->normal[1] = 1.0f; v->normal[2] = 0.0f;
-            // Corridor material blend (fades to 0 at the outer margin and run
-            // ends) plus the ribbon water plane.  Keep the material corridor
-            // active on the dry bank too: the fragment shader resolves the
-            // wet fraction and riparian tint per pixel from waterY - fragY.
-            // `dig` above still uses chan, so the walkable geometry does not
-            // switch surfaces at the waterline.
+            // Corridor material blend (fades smoothly to 0 at the outer
+            // margin and run ends), plus the ribbon water plane.  Keep it
+            // independent of `chan` so the wet transition on the bank does
+            // not form a faceted cut through the corridor triangles.
             v->wetness = blend;
             v->waterY  = waterY;
         }
@@ -1162,6 +1160,34 @@ void azgaarRiverBedUpdate(float anchorX, float anchorZ) {
         utils::info("Azgaar river bed: %u verts, %u indices, built in %.1f ms",
                     static_cast<u32>(g_bedVertCount), static_cast<u32>(g_bedIdxCount),
                     utils::millies() - t0);
+    }
+    if (getenv("ENGINE_RIVER_DIAG")) {
+        float best = 1e30f;
+        const RiverHashPoint* nearest = nullptr;
+        for (const RiverHashPoint& p : g_hashPts) {
+            float dx = p.wx - anchorX, dz = p.wz - anchorZ;
+            float d2 = dx * dx + dz * dz;
+            if (d2 < best) { best = d2; nearest = &p; }
+        }
+        if (nearest) {
+            float wx = nearest->wx, wz = nearest->wz;
+            float exact = g_riverGroundAt ? g_riverGroundAt(g_riverGroundUserData, wx, wz) : 0.0f;
+            float coarse = ht ? engine::heightmapTerrainSamplePhysics(ht, wx, wz) : exact;
+            float renderY = ht ? engine::heightmapTerrainSample(ht, wx, wz) : exact;
+            utils::info("DIAG center=(%.3f,%.3f) dist=%.2f waterY=%.3f exactY=%.3f coarsePhysicsY=%.3f renderY=%.3f",
+                        wx, wz, sqrtf(best), nearest->waterY, exact, coarse, renderY);
+            float tx = nearest->tx, tz = nearest->tz;
+            float px = -tz, pz = tx;
+            for (int i = -12; i <= 12; i += 2) {
+                float d = static_cast<float>(i);
+                float sx = wx + px * d, sz = wz + pz * d;
+                float e = g_riverGroundAt ? g_riverGroundAt(g_riverGroundUserData, sx, sz) : 0.0f;
+                float c = ht ? engine::heightmapTerrainSample(ht, sx, sz) : e;
+                utils::info("DIAG across=%+5.1f exactY=%.3f renderY=%.3f (waterY-render=%.3f) carve=%.3f",
+                            d, e, c, nearest->waterY - c,
+                            azgaarRiverCarveDepth(g_riverWorld, sx, sz));
+            }
+        }
     }
 }
 

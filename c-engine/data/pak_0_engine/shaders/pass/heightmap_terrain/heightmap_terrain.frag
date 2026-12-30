@@ -149,10 +149,9 @@ void main() {
     // pixel from the fragment's world height so the wet shoreline is smooth
     // instead of following the corridor grid's triangle rows.
     float corridor = clamp(inWetness, 0.0, 1.0);
-    // Wider, softer damp band: the terrain surface is piecewise-linear on the
-    // corridor grid, so a narrow threshold shows the grid's triangle facets
-    // as hard wedges at close range.
-    float wet      = smoothstep(-0.75, 0.55, inWaterY - fragPos.y) * corridor;
+    // Confine the dark wet-bed shading to just below the waterline so the
+    // coarse bank above it is never painted into dark triangular wedges.
+    float wet      = smoothstep(-0.05, 0.25, inWaterY - fragPos.y) * corridor;
 
     TerrainSurface surface = terrainSurface(fragPos, geometryNormal, gl_FrontFacing, corridor);
     vec3 baseColor         = surface.albedo;
@@ -300,6 +299,10 @@ void main() {
     float contactShadow = sampleContactShadow();
     vec3 shadow         = shadowFull.rgb * contactShadow;
     float cascadeShadow = shadowFull.a;
+    // Corridor bed vertices sit below the coarse shadow caster; keep their
+    // self-shadow suppressed so wet bank margins do not turn into dark
+    // triangular patches (rock/tree shadows still land on the water surface).
+    if (pc.flags.x < 0.5) shadow = max(shadow, vec3(0.85));
 
     vec3 Lo = (kD * baseColor / PI + specular) * lightColor * NdotL * shadow;
 

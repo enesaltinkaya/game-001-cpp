@@ -48,6 +48,11 @@ layout(push_constant) uniform PushConstants {
     uint  depthImageIndex;     // bindless sampled depth
     uint  normalImageIndex;    // bindless sampled view normal (unused here)
     uint  outputImageIndex;    // bindless storage output
+    uint  riverMaskIndex;
+    float riverMaskMinX;
+    float riverMaskMinZ;
+    float riverMaskSizeX;
+    float riverMaskSizeZ;
 } pc;
 
 // ── LDS ─────────────────────────────────────────────────────────────────
@@ -64,6 +69,18 @@ float sampleDepthBorder(vec2 pixelXY) {
         sampler2D(textures[nonuniformEXT(pc.depthImageIndex)],
                   samplers[SAMPLER_CLAMP_NEAREST]),
         uv, 0.0).r;
+}
+
+float riverMaskAt(vec2 pixel, float depth) {
+    if (pc.riverMaskIndex == 0xFFFFFFFFu || depth <= 0.0) return 0.0;
+    vec2 uv = (pixel + 0.5) * pc.invDepthTextureSize;
+    vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
+    vec4 world = sceneBuffer.cameras[0].invViewProjection * clip;
+    vec2 maskUV = (world.xz / world.w - vec2(pc.riverMaskMinX, pc.riverMaskMinZ)) /
+                  vec2(pc.riverMaskSizeX, pc.riverMaskSizeZ);
+    if (maskUV.x < 0.0 || maskUV.y < 0.0 || maskUV.x > 1.0 || maskUV.y > 1.0) return 0.0;
+    return texture(sampler2D(textures[nonuniformEXT(pc.riverMaskIndex)],
+                             samplers[SAMPLER_CLAMP_LINEAR]), maskUV).r;
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -275,6 +292,8 @@ void main() {
         result = float(tid) / float(WAVE_SIZE);
     if (pc.debugOutputWaveIndex != 0)
         result = fract(float(gl_WorkGroupID.x) / float(WAVE_SIZE));
+
+    if (riverMaskAt(write_xy, sampling_depth[0]) > 0.0) result = 1.0;
 
     ivec2 writeCoord = ivec2(write_xy);
     ivec2 screenSize = ivec2(round(1.0 / pc.invDepthTextureSize));

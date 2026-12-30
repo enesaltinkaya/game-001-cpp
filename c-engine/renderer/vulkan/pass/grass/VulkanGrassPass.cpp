@@ -767,6 +767,15 @@ void vulkanGrassSetRiverMask(const u8* pixels, u32 width, u32 height,
     riverMaskSizeZ = maxZ - minZ;
 }
 
+u32 vulkanGrassGetRiverMask(float* minX, float* minZ, float* sizeX, float* sizeZ) {
+    if (!riverMaskImage.img) return 0xFFFFFFFFu;
+    if (minX) *minX = riverMaskMinX;
+    if (minZ) *minZ = riverMaskMinZ;
+    if (sizeX) *sizeX = riverMaskSizeX;
+    if (sizeZ) *sizeZ = riverMaskSizeZ;
+    return riverMaskIndex;
+}
+
 void vulkanGrassSetFieldCenter(const float* world) {
     if (!world) {
         fieldCenterValid = false;

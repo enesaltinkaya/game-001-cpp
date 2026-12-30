@@ -405,12 +405,14 @@ static void recreatePipelines(void) {
         .colorFormat2         = VK_FORMAT_R16G16_SNORM,
         .depthFormat          = VK_FORMAT_D32_SFLOAT);
 
-    // River corridor pipes use the same terrain shaders and vertex layout,
-    // but ALWAYS depth compare lets the deeper fine bed replace the coarse
-    // lattice inside the river footprint.  The prepass owns the depth write;
-    // the scene pipe only compares (ALWAYS, no write) so the prepass depth
-    // (corridor surface + nearer props/player) stays intact for the later
-    // scene passes and the azgaar_river manual depth test.
+    // River corridor pipes share the terrain shaders and vertex layout.
+    // LESS_OR_EQUAL lets the deeper fine bed replace the coarse lattice
+    // inside the river footprint while still depth-resolving overlapping
+    // corridor triangles: plain ALWAYS let later triangles overwrite nearer
+    // ones arbitrarily at grazing angles, producing sawtooth bank teeth.
+    // The prepass owns the depth write; the scene pipe only compares (no
+    // write) so the prepass depth stays intact for later scene passes and
+    // the azgaar_river manual depth test.
     riverScenePipe = vulkanCreatePipe(
         .name                 = "heightmap_river_bed_scene",
         .vs                   = "shaders/pass/heightmap_terrain/spv/heightmap_terrain.vert.spv",
@@ -425,7 +427,7 @@ static void recreatePipelines(void) {
         .colorFormat3         = VK_FORMAT_R8G8B8A8_UNORM,
         .colorFormat4         = VK_FORMAT_R16G16B16A16_SFLOAT,
         .depthFormat          = VK_FORMAT_D32_SFLOAT,
-        .depthCompareOp       = VK_COMPARE_OP_ALWAYS,
+        .depthCompareOp       = VK_COMPARE_OP_LESS_OR_EQUAL,
         .depthTestOnly        = 1,
         .noCull               = 1);
     riverPrepassPipe = vulkanCreatePipe(
@@ -440,7 +442,7 @@ static void recreatePipelines(void) {
         .colorFormat1         = VK_FORMAT_R16G16_SFLOAT,
         .colorFormat2         = VK_FORMAT_R16G16_SNORM,
         .depthFormat          = VK_FORMAT_D32_SFLOAT,
-        .depthCompareOp       = VK_COMPARE_OP_ALWAYS,
+        .depthCompareOp       = VK_COMPARE_OP_LESS_OR_EQUAL,
         .noCull               = 1);
 }
 
@@ -810,6 +812,7 @@ u32 heightmapTerrainSnapshotGpuTiles(HeightmapGpuTileInfo* out, u32 cap) {
 }
 
 static void heightmapPassDrawRiver(VulkanCommand* cmd, VulkanPipe* pipe) {
+    if (getenv("ENGINE_RIVER_BED_OFF")) return;
     if (!riverUploaded || !riverVbo.buf || !riverIbo.buf || riverIndexCount == 0u) return;
     if (!pipe || !pipe->pipe) return;
 

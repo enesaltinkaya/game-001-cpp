@@ -68,6 +68,9 @@ void vulkanGrassSetClearMask(const u8* pixels, u32 width, u32 height,
 // field, so blades do not grow through the river surface. NULL clears it.
 void vulkanGrassSetRiverMask(const u8* pixels, u32 width, u32 height,
                              float minX, float minZ, float maxX, float maxZ);
+// Read-only access for passes that need to suppress effects inside the river.
+// Returns 0xFFFFFFFFu when no mask is available.
+u32 vulkanGrassGetRiverMask(float* minX, float* minZ, float* sizeX, float* sizeZ);
 
 // Current grass field centre (world XZ). Returns false before the field has
 // been generated so callers can fall back to the camera position.

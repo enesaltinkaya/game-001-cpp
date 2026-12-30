@@ -119,14 +119,12 @@ float octaveFade(float lambda, float dpx, float dpy) {
     return smoothstep(2.0, 8.0, min(pxX, pxY));
 }
 
-// Flow-advected ripple height (arbitrary units).  `across` is the signed
-// distance across the channel, `along` the arc length along the flow, `t`
-// the time in seconds, `speed` the flow speed in m/s.  Each octave advects
-// at a slightly different speed (dispersion) so the pattern evolves as it
-// travels downstream instead of sliding rigidly.  The along-flow
-// wavelengths match the across-flow ones so transverse ripples (crests
-// perpendicular to the flow) are as strong as the longitudinal streaks —
-// they are what break up the sky reflection when looking along the river.
+// Flow-advected ripple height in metres.  Small physical amplitudes keep
+// the surface calm and believable instead of turning the river into a sheet
+// of corrugated noise.  Each octave advects at its own speed (dispersion),
+// and octaveFade drops wavelengths below ~2 screen pixels so distant water
+// never shimmers.  The along-flow wavelengths match the across-flow ones so
+// transverse ripples break up reflections when viewing along the river.
 float riverRipple(float across, float along, float t, float speed,
                   float dpx, float dpy) {
     float s1 = along - t * speed;
@@ -134,25 +132,19 @@ float riverRipple(float across, float along, float t, float speed,
     float s3 = along - t * speed * 1.70;
     float s4 = along - t * speed * 2.10;
     float h = 0.0;
-    // Stretch the first octave along the flow: long, soft streaks sit on
-    // top of shorter transverse ripples instead of reading as one repeated
-    // isotropic noise pattern.  The later octaves add capillary detail.
-    h += 0.46 * snoise(vec2(across * 0.22, s1 * 0.11)) * octaveFade(4.55, dpx, dpy);
-    h += 0.28 * snoise(vec2(across * 0.55 + 7.0, s2 * 0.32 - 3.0)) * octaveFade(1.82, dpx, dpy);
-    h += 0.16 * snoise(vec2(across * 1.10 + 13.0, s3 * 1.25 + 5.0)) * octaveFade(0.80, dpx, dpy);
-    h += 0.08 * snoise(vec2(across * 2.40 + 21.0, s4 * 2.80 - 7.0)) * octaveFade(0.36, dpx, dpy);
+    h += 0.030 * snoise(vec2(across * 0.18, s1 * 0.11)) * octaveFade(5.55, dpx, dpy);
+    h += 0.019 * snoise(vec2(across * 0.52 + 7.0, s2 * 0.30 - 3.0)) * octaveFade(2.00, dpx, dpy);
+    h += 0.012 * snoise(vec2(across * 1.05 + 13.0, s3 * 1.10 + 5.0)) * octaveFade(0.91, dpx, dpy);
+    h += 0.007 * snoise(vec2(across * 2.20 + 21.0, s4 * 2.40 - 7.0)) * octaveFade(0.45, dpx, dpy);
     return h;
 }
 
-// Wind-driven surface chop (world-anchored, slow drift).  Breaks up the
-// flow-aligned ripple pattern so the surface reads as water from every view
-// direction, not just downstream, and gives the sky reflection a moving
-// texture instead of a uniform sheet.
+// Wind-driven surface chop (world-anchored, slow drift), in metres.
 float windRipple(vec2 p, float t, float dpx, float dpy) {
     float h = 0.0;
-    h += 0.35 * snoise(p * 0.45 + vec2(t * 0.35, t * 0.22)) * octaveFade(2.22, dpx, dpy);
-    h += 0.20 * snoise(p * 1.10 + vec2(-t * 0.55, t * 0.45) + 17.0) * octaveFade(0.91, dpx, dpy);
-    h += 0.10 * snoise(p * 2.70 + vec2(t * 0.85, -t * 0.65) + 31.0) * octaveFade(0.37, dpx, dpy);
+    h += 0.018 * snoise(p * 0.38 + vec2(t * 0.28, t * 0.18)) * octaveFade(2.63, dpx, dpy);
+    h += 0.010 * snoise(p * 0.90 + vec2(-t * 0.42, t * 0.35) + 17.0) * octaveFade(1.11, dpx, dpy);
+    h += 0.006 * snoise(p * 2.10 + vec2(t * 0.65, -t * 0.50) + 31.0) * octaveFade(0.48, dpx, dpy);
     return h;
 }
 
@@ -211,8 +203,12 @@ void main() {
     float inner = clamp(hw * innerFrac, 0.0, hw);
     float carve = dep * (1.0 - smoothstep(inner, hw, abs(inCrossCoord)));
     float analyticDepth = carve - dep + inTargetDepth;
-
-    float colorDepth = max(analyticDepth, 0.0);
+    // Scene-resolved bed depth is authoritative where the high-resolution
+    // corridor mesh is visible; the analytic profile is only a fallback.
+    float realDepth = hasScene && sceneGround > 0.5
+        ? max(waterY - scenePos.y, 0.0)
+        : max(analyticDepth, 0.0);
+    float colorDepth = realDepth;
 
     bool sceneIsBed = hasScene && sceneGround > 0.5 && scenePos.y < waterY;
 
@@ -222,14 +218,14 @@ void main() {
     // occlude the ribbon normally.
     if (hasScene && !sceneIsBed && fragLinZ > sceneLinZ + 0.02) discard;
 
-    // The analytic profile can extend onto a dry bank at grazing angles.
-    // Use the reconstructed surface height to keep the water off that bank.
-    if (hasScene && sceneGround > 0.5 && scenePos.y >= waterY) discard;
+    // Keep water off dry banks while allowing a thin feathered waterline.
+    if (hasScene && sceneGround > 0.5 && scenePos.y >= waterY + 0.02) discard;
 
-    // Hard cull over dry land: the water surface is keyed to the undisturbed
-    // water level, so no translucent film bleeds onto the banks.  The
-    // shoreline is organic because the terrain is noisy.
-    if (colorDepth <= 0.0) discard;
+    // Feather the outer edge of the analytic channel smoothly over 0.35 m
+    // so the water blends into the damp bed instead of ending at a straight
+    // ribbon/polygon boundary.
+    float channelFade = smoothstep(-0.35, 0.0, analyticDepth);
+    if (channelFade <= 0.001) discard;
 
     // ── Organic shoreline ────────────────────────────────────────────────
     // Displace the waterline with static, world-anchored noise near the
@@ -239,7 +235,7 @@ void main() {
     float shoreNoise = snoise(vec2(inWorldPos.xz * 0.55)) * 0.14 +
                        snoise(vec2(inWorldPos.xz * 1.70 + 5.0)) * 0.06;
     float lineProx = 1.0 - smoothstep(0.35, 1.0, colorDepth);
-    float shoreDepth = colorDepth + shoreNoise * lineProx;
+    float shoreDepth = mix(colorDepth, analyticDepth, 0.35) + shoreNoise * lineProx;
     if (shoreDepth <= 0.0) discard;
 
     // ── Flow-advected ripples + wind chop ────────────────────────────────
@@ -268,8 +264,8 @@ void main() {
     vec2 gradXZ = vec2(hX - hC, hZ - hC) / eps;
 
     // Calm near the shoreline, rougher in fast/deep flow.
-    float normalStrength = (0.18 + 0.20 * inFlowFactor) *
-                           smoothstep(0.02, 0.35, colorDepth);
+    float normalStrength = (1.05 + 0.55 * inFlowFactor) *
+                           smoothstep(0.02, 0.40, colorDepth);
     if (sceneBuffer.water.enabled > 0.5) {
         normalStrength *= clamp(sceneBuffer.water.normalStrength, 0.5, 1.5);
     }
@@ -280,9 +276,11 @@ void main() {
     float NdotV = max(dot(N, V), 0.0);
 
     // ── Fresnel (Schlick, water F0 = 0.02) ───────────────────────────────
+    // A small constant sky glaze keeps reflections readable at steep angles
+    // while the Schlick term preserves strong grazing-angle mirroring.
     const float F0 = 0.02;
-    float fresnel = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
-    fresnel = clamp(fresnel, 0.0, 0.98);
+    float fresnel = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0) + 0.045;
+    fresnel = clamp(fresnel, 0.065, 0.98);
 
     // ── Sky reflection + sun glint ───────────────────────────────────────
     vec3 reflectDir = reflect(-V, N);
@@ -291,29 +289,29 @@ void main() {
     // a broad white wash around the sun.  The ripple-perturbed normal makes
     // the reflected elevation vary across the surface, breaking the sky
     // gradient into wavelets.
-    vec3 skyRefl = skyEvaluateDiffuse(reflectDir);
+    vec3 skyRefl = skyEvaluateDiffuse(reflectDir) * 0.85;
     // The procedural sky supplies the clear blue fallback, while the outdoor
     // IBL adds environmental colour variation to the reflected wavelets.
     // A small roughness-dependent LOD keeps the reflection soft and stable.
     if (sceneBuffer.ibl.enabled != 0u && sceneBuffer.ibl.prefilterMapIndex != 0u) {
-        float reflectionRoughness = clamp(0.08 + 0.10 * length(gradXZ) * normalStrength,
-                                          0.04, 0.32);
+        float reflectionRoughness = clamp(0.08 + 0.06 * length(gradXZ) * normalStrength,
+                                          0.04, 0.22);
         float envLod = reflectionRoughness * max(sceneBuffer.ibl.prefilterMapMaxLod, 1.0);
         vec3 envDir = normalize(mat3(sceneBuffer.ibl.envRotation) * reflectDir);
         vec3 envRefl = textureLod(
             samplerCube(cubeTextures[nonuniformEXT(sceneBuffer.ibl.prefilterMapIndex)],
                         samplers[SAMPLER_LINEAR]), envDir, envLod).rgb;
         envRefl *= sceneBuffer.ibl.specularIntensity;
-        skyRefl = mix(skyRefl, envRefl, 0.25);
+        skyRefl = mix(skyRefl, envRefl, 0.45);
     }
     // Below the horizon the reflection sees the opposite bank/vegetation, not
     // the sky dome's neutral ground colour.  Keep some IBL colour in this band
     // so the troughs read as soft bank reflections instead of dark patches.
     float belowHorizon = 1.0 - smoothstep(-0.35, 0.10, reflectDir.y);
-    skyRefl = mix(skyRefl, vec3(0.070, 0.095, 0.060), belowHorizon * 0.65);
+    skyRefl = mix(skyRefl, vec3(0.070, 0.095, 0.060), belowHorizon * 0.15);
     vec4 localReflection = riverSceneReflection(inWorldPos, reflectDir, skyRefl);
-    skyRefl = mix(skyRefl, localReflection.rgb, localReflection.a * 0.75);
-    vec3 reflectionTint = vec3(0.78, 0.90, 1.0);
+    skyRefl = mix(skyRefl, localReflection.rgb, localReflection.a * 0.85);
+    vec3 reflectionTint = vec3(0.78, 0.90, 0.96);
 
     vec3 sunDir = normalize(-sceneBuffer.directionalLight.direction.xyz);
     vec3 sunColor = sceneBuffer.directionalLight.color.rgb
@@ -326,13 +324,25 @@ void main() {
     // flat streak, and the Fresnel weight keeps it strong only at grazing
     // angles (where a real water surface mirrors the sun).
     float specPower = sceneBuffer.water.enabled > 0.5
-        ? clamp(sceneBuffer.water.sunSpecularPower, 128.0, 512.0) : 256.0;
+        ? clamp(sceneBuffer.water.sunSpecularPower, 96.0, 256.0) : 128.0;
     float specIntensity = sceneBuffer.water.enabled > 0.5
         ? sceneBuffer.water.sunSpecularIntensity : 0.75;
-    float spec = pow(NdotH, specPower) * specIntensity * 0.50;
-    vec3 sunSpecular = spec * sunColor * fresnel;
+    // Capillary facets catch the sun only near the camera and on wave
+    // crests; octaveFade keeps them from aliasing into noise at distance.
+    vec2 capillarySlope = vec2(
+        snoise(vec2(p.x * 8.50 + time * 0.55, p.y * 8.50 - time * speed * 1.40)),
+        snoise(vec2(p.x * 8.50 + 19.0 - time * speed * 1.20, p.y * 8.50 + 7.0))
+    ) * 0.45 * octaveFade(0.118, dpx, dpy);
+    vec3 specN = normalize(vec3(-(gradXZ.x * normalStrength + capillarySlope.x),
+                                1.0,
+                                -(gradXZ.y * normalStrength + capillarySlope.y)));
+    float NdotSpecH = max(dot(specN, H), 0.0);
+    float glintFresnel = mix(0.35, 1.0, fresnel);
+    float spec = pow(NdotSpecH, specPower) * specIntensity * 0.25 *
+                 smoothstep(-0.015, 0.025, hC);
+    vec3 sunSpecular = spec * sunColor * glintFresnel;
     // Broad sun sheen (a softer lobe under the tight glint).
-    sunSpecular += pow(NdotH, 16.0) * sunColor * 0.02 * fresnel;
+    sunSpecular += pow(NdotH, 24.0) * sunColor * 0.03 * glintFresnel;
     sunSpecular = min(sunSpecular, vec3(8.0));
 
     // ── Shadows ──────────────────────────────────────────────────────────
@@ -350,20 +360,20 @@ void main() {
     float bodyScale = mix(1.0, 0.08, night);
 
     vec3 shallowTint = sceneBuffer.water.enabled > 0.5
-        ? mix(sceneBuffer.water.shallowColor.rgb * 0.30, vec3(0.045, 0.115, 0.095), 0.75)
-        : vec3(0.045, 0.115, 0.095);
+        ? mix(sceneBuffer.water.shallowColor.rgb * 0.35, vec3(0.030, 0.075, 0.065), 0.65)
+        : vec3(0.030, 0.075, 0.065);
     vec3 deepTint = sceneBuffer.water.enabled > 0.5
-        ? mix(sceneBuffer.water.deepColor.rgb * 0.25, vec3(0.006, 0.035, 0.055), 0.75)
-        : vec3(0.006, 0.035, 0.055);
+        ? mix(sceneBuffer.water.deepColor.rgb * 0.25, vec3(0.008, 0.024, 0.032), 0.75)
+        : vec3(0.008, 0.024, 0.032);
 
     // Wavelength-dependent absorption (red is absorbed first) plus suspended
     // sediment scattering.  Extinction drives both the body colour and the
     // opacity: shallow water is clear, deep water is opaque.
     const vec3 ABSORB = vec3(0.32, 0.08, 0.04);  // 1/m
-    const float TURBIDITY = 0.40;                 // 1/m: clear shallow river water
+    const float TURBIDITY = 0.68;                 // 1/m: flowing river with sediment
     float extinction = dot(ABSORB, vec3(0.2126, 0.7152, 0.0722)) + TURBIDITY;
     float bodyOpacity = 1.0 - exp(-extinction * colorDepth);
-    float deepMix = 1.0 - exp(-0.30 * colorDepth);
+    float deepMix = 1.0 - exp(-0.45 * colorDepth);
     vec3 waterColor = mix(shallowTint, deepTint, deepMix);
 
     // Light the water body like the surrounding terrain: sun (shadowed) plus
@@ -385,47 +395,48 @@ void main() {
     streakNoise = 0.65 * streakNoise +
                   0.35 * (0.5 + 0.5 * snoise(vec2(across * 1.65 - 8.0,
                                                   along * 0.42 - time * speed * 1.8)));
-    float streak = smoothstep(0.58, 0.88, streakNoise);
-    float foamGate = smoothstep(0.18, 0.65, colorDepth) * (0.10 + 0.90 * inFlowFactor);
-    foam = clamp(streak * foamGate, 0.0, 1.0) * 0.24;
+    float streak = smoothstep(0.62, 0.90, streakNoise);
+    float foamGate = smoothstep(0.28, 0.80, colorDepth) * (0.03 + 0.32 * inFlowFactor);
+    foam = clamp(streak * foamGate, 0.0, 1.0) * 0.14;
+    float foamNoise = 0.5 + 0.5 * snoise(vec2(inWorldPos.xz * 2.40 +
+                                               vec2(time * 0.12, -time * 0.08)));
+    foamNoise = 0.60 * foamNoise +
+                0.40 * (0.5 + 0.5 * snoise(vec2(inWorldPos.xz * 5.50 -
+                                                 vec2(time * 0.20, 0.0))));
+    float shoreFoam = (1.0 - smoothstep(0.01, 0.16, shoreDepth)) *
+                      smoothstep(0.48, 0.88, foamNoise) * 0.22;
+    foam = clamp(foam + shoreFoam, 0.0, 0.45);
 
     vec3 foamColor = sceneBuffer.water.enabled > 0.5
         ? sceneBuffer.water.foamColor.rgb
         : vec3(0.85, 0.90, 0.92);
     vec3 foamLit = foamColor * bodyLight * bodyScale;
 
-    // ── Compose ──────────────────────────────────────────────────────────
-    vec3 color = mix(bodyColor, skyRefl * reflectionTint, fresnel);
-    color += sunSpecular;
-    // Point/spot light streaks: tight glint on the ripple-perturbed normal,
-    // using the same Forward+ light grid as terrain/scene.
-    color += evaluateForwardPlusLightsSpecular(inWorldPos, N, V, 96.0) * (1.0 - foam);
-    // Subtle ripple-driven shading modulation (breaks up the flat body).
-    color *= 1.0 - 0.06 * clamp(hC * 0.5 + 0.5, 0.0, 1.0);
-    color = mix(color, foamLit, foam);
-
-    // ── Alpha ────────────────────────────────────────────────────────────
-    // Body opacity grows with depth; Fresnel reflection is opaque at grazing
-    // angles.  Shallow water stays translucent so the wet gravel bed shows
-    // through, deep water turns opaque.  Fade to zero over a soft band at the
-    // waterline so the shore blends smoothly instead of ending on the
-    // corridor grid's triangle edges.
-    float shoreFade = smoothstep(0.0, 0.12, shoreDepth);
-    float alpha = clamp(bodyOpacity + fresnel * (1.0 - bodyOpacity), 0.0, 1.0);
-    alpha *= shoreFade;
-    alpha = max(alpha, foam * 0.9);
-
-    // Refract the opaque scene through the ripple gradient.  Composite in
-    // the shader and write alpha 1 so the bed is sampled once, rather than
-    // being blended a second time by the fixed-function pipeline.
+    // ── Composition ─────────────────────────────────────────────────────
     vec2 screenUV = (gl_FragCoord.xy + 0.5) / vec2(pc.width, pc.height);
-    vec2 refractionOffset = gradXZ * (0.0015 / max(colorDepth, 0.35));
+    vec2 refractionOffset = clamp(gradXZ * (0.0018 / max(colorDepth, 0.45)),
+                                  vec2(-0.008), vec2(0.008));
     vec2 refractionUV = clamp(screenUV + refractionOffset, vec2(0.001), vec2(0.999));
     vec3 refractedScene = texture(
         sampler2D(textures[nonuniformEXT(pc.sceneColorIndex)], samplers[SAMPLER_LINEAR]),
         refractionUV).rgb;
-    float compositeAlpha = clamp(alpha, 0.0, 1.0);
-    vec3 finalColor = color * compositeAlpha + refractedScene * (1.0 - compositeAlpha);
+    // Beer-Lambert attenuation of the bed before scattering is added back.
+    vec3 transmit = exp(-ABSORB * colorDepth * 1.5);
+    vec3 underwater = mix(refractedScene * transmit, bodyColor, bodyOpacity);
+
+    vec3 surfaceColor = underwater * (1.0 - fresnel) +
+                        skyRefl * reflectionTint * fresnel + sunSpecular;
+    // Point/spot light streaks: tight glint on the ripple-perturbed normal,
+    // using the same Forward+ light grid as terrain/scene.
+    surfaceColor += evaluateForwardPlusLightsSpecular(inWorldPos, N, V, 96.0) * (1.0 - foam);
+    // Subtle ripple-driven shading modulation (breaks up the flat body).
+    surfaceColor *= 0.94 + 0.12 * smoothstep(-0.02, 0.02, hC);
+
+    // Fade to zero over a soft band at the waterline so the shore blends into
+    // the damp bed instead of ending on the corridor grid's triangle edges.
+    float shoreFade = smoothstep(0.0, 0.18, shoreDepth) * channelFade;
+    vec3 finalColor = mix(refractedScene, surfaceColor, shoreFade);
+    finalColor = mix(finalColor, foamLit, foam * shoreFade);
 
     if (any(isnan(finalColor)) || any(isinf(finalColor))) finalColor = vec3(0.0);
     finalColor = clamp(finalColor, vec3(0.0), vec3(65504.0));

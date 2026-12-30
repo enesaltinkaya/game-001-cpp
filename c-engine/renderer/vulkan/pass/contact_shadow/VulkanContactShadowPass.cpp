@@ -14,6 +14,7 @@
 #include "renderer/vulkan/pipeline/VulkanPipe.h"
 #include "renderer/vulkan/resources/VulkanFrameResources.h"
 #include "renderer/vulkan/resources/VulkanResourceManager.h"
+#include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
 
 namespace engine {
 
@@ -46,6 +47,11 @@ typedef struct BendShadowPushConstants {
     u32 depthImageIndex;
     u32 normalImageIndex;
     u32 outputImageIndex;
+    u32 riverMaskIndex;
+    float riverMaskMinX;
+    float riverMaskMinZ;
+    float riverMaskSizeX;
+    float riverMaskSizeZ;
 } BendShadowPushConstants;
 
 typedef struct ContactShadowSpatialPushConstants {
@@ -57,6 +63,11 @@ typedef struct ContactShadowSpatialPushConstants {
     u32 height;
     float nearZ;
     float farZ;
+    u32 riverMaskIndex;
+    float riverMaskMinX;
+    float riverMaskMinZ;
+    float riverMaskSizeX;
+    float riverMaskSizeZ;
 } ContactShadowSpatialPushConstants;
 
 typedef struct ContactShadowTemporalPushConstants {
@@ -71,6 +82,11 @@ typedef struct ContactShadowTemporalPushConstants {
     u32 historyValid;
     float jitterDeltaX;
     float jitterDeltaY;
+    u32 riverMaskIndex;
+    float riverMaskMinX;
+    float riverMaskMinZ;
+    float riverMaskSizeX;
+    float riverMaskSizeZ;
 } ContactShadowTemporalPushConstants;
 
 /* ── State ───────────────────────────────────────────────────────── */
@@ -277,6 +293,13 @@ void VulkanContactShadowPass::update() {
 
     VulkanCommand* cmd = vulkan.currentCmd;
 
+    // The fine river corridor replaces coarse depth and creates false
+    // contact-shadow seams.  Reuse the grass river mask to keep those pixels lit.
+    u32 riverMaskIndex;
+    float riverMaskMinX, riverMaskMinZ, riverMaskSizeX, riverMaskSizeZ;
+    riverMaskIndex = vulkanGrassGetRiverMask(&riverMaskMinX, &riverMaskMinZ,
+                                              &riverMaskSizeX, &riverMaskSizeZ);
+
     /* ── 1. Bend Studio ray march via dispatch list ────────────── */
 
     vulkanTransition(cmd, depthImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
@@ -357,6 +380,11 @@ void VulkanContactShadowPass::update() {
     pc.depthImageIndex  = (u32)depthImg->sampledPoolIndex;
     pc.normalImageIndex = (u32)normalImg->sampledPoolIndex;
     pc.outputImageIndex = (u32)rawImage.storagePoolIndex;
+    pc.riverMaskIndex = riverMaskIndex;
+    pc.riverMaskMinX = riverMaskMinX;
+    pc.riverMaskMinZ = riverMaskMinZ;
+    pc.riverMaskSizeX = riverMaskSizeX;
+    pc.riverMaskSizeZ = riverMaskSizeZ;
 
     /* Issue one dispatch per entry in the list. */
     for (int i = 0; i < dispatchList.DispatchCount; i++) {
@@ -388,6 +416,11 @@ void VulkanContactShadowPass::update() {
         .height      = h,
         .nearZ       = camera->znear,
         .farZ        = camera->zfar,
+        .riverMaskIndex = riverMaskIndex,
+        .riverMaskMinX = riverMaskMinX,
+        .riverMaskMinZ = riverMaskMinZ,
+        .riverMaskSizeX = riverMaskSizeX,
+        .riverMaskSizeZ = riverMaskSizeZ,
     };
     vulkanPush(cmd, &spatialPipe, sizeof(spc), &spc);
     vulkanDispatch(cmd, &spatialPipe, groupsX, groupsY, 1);
@@ -425,6 +458,11 @@ void VulkanContactShadowPass::update() {
             .historyValid  = historyValid ? 1u : 0u,
             .jitterDeltaX  = jitterX - prevJitterX,
             .jitterDeltaY  = jitterY - prevJitterY,
+            .riverMaskIndex = riverMaskIndex,
+            .riverMaskMinX = riverMaskMinX,
+            .riverMaskMinZ = riverMaskMinZ,
+            .riverMaskSizeX = riverMaskSizeX,
+            .riverMaskSizeZ = riverMaskSizeZ,
         };
         vulkanPush(cmd, &temporalPipe, sizeof(tpc), &tpc);
         vulkanDispatch(cmd, &temporalPipe, groupsX, groupsY, 1);
