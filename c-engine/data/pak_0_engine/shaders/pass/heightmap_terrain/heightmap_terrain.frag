@@ -139,19 +139,6 @@ void main() {
     float roughness        = surface.roughness;
     vec3 N                 = surface.normal;
 
-    // Near-camera river bank damp fringe: darken the visible bank around the
-    // nearest river centerline; surfaceY.y is -1e5 when no river is near and
-    // surfaceY.zw is that centerline point.
-    float localWaterY = sceneBuffer.water.surfaceY.y;
-    if (localWaterY > -1000.0 &&
-        length(sceneBuffer.cameras[0].position.xyz - fragPos) < 90.0 &&
-        length(fragPos.xz - sceneBuffer.water.surfaceY.zw) < 25.0) {
-        float above     = localWaterY - fragPos.y;
-        float bankDamp  = smoothstep(-1.30, -0.20, above) *
-                          (1.0 - smoothstep(-0.20, 0.25, above)) * 0.85;
-        baseColor = mix(baseColor, baseColor * vec3(0.42, 0.37, 0.30), bankDamp);
-    }
-
     // Micro-band roughness: perturb the shading normal with the 4-16 m value
     // noise (finite differences, 0.5 m step).  Does not move geometry.
     //

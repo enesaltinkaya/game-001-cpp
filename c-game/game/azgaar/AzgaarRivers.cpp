@@ -51,10 +51,6 @@ struct RiverHashPoint {
 #define AZGAAR_RIVER_DECAL_MAX   2048u
 #define AZGAAR_RIVER_DECALS_ENABLED 0 // wet-strip decals disabled; analytic water covers the banks
 
-// Near-camera anchor update for the shoreline damp parameters published to
-// the heightmap terrain shader (surfaceY = nearest river point to the camera).
-#define AZGAAR_RIVER_SHORE_REBUILD_M    32.0f
-
 // Near-field river-channel mask sampled by the grass generator.  The
 // full-world vegetation clear mask texel is ~20 m, far coarser than a river,
 // so its bilinear feather leaves blades standing in the water.  This mask
@@ -88,10 +84,6 @@ static std::vector<RiverHashPoint> g_hashPts;
 static size_t g_hashCount, g_hashCap;
 static std::vector<RiverCenterlineCache> g_centerlines;
 static const AzgaarWorld* g_riverWorld = nullptr;
-static float (*g_riverGroundAt)(void*, float, float) = nullptr;
-static void* g_riverGroundUserData = nullptr;
-static bool   g_shoreAnchorValid = false;
-static float  g_shoreAnchorX = 0.0f, g_shoreAnchorZ = 0.0f;
 static std::vector<u8> g_grassMask;
 static bool   g_grassMaskValid = false;
 static float  g_grassMaskAnchorX = 0.0f, g_grassMaskAnchorZ = 0.0f;
@@ -249,10 +241,6 @@ void azgaarRiversClear(void) {
     g_hashCount = g_hashCap = 0;
     g_hashReady = false;
     g_riverWorld = nullptr;
-    g_riverGroundAt = nullptr;
-    g_riverGroundUserData = nullptr;
-    g_shoreAnchorValid = false;
-    g_shoreAnchorX = g_shoreAnchorZ = 0.0f;
     g_grassMask.clear();
     g_grassMaskValid = false;
     g_grassMaskAnchorX = g_grassMaskAnchorZ = 0.0f;
@@ -747,64 +735,6 @@ void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius)
     engine::vulkanGrassSetRiverMask(g_grassMask.data(), res, res, minX, minZ, maxX, maxZ);
 }
 
-void azgaarRiverBedUpdate(float anchorX, float anchorZ) {
-    if (!g_riverWorld || g_centerlines.empty()) return;
-    if (g_shoreAnchorValid) {
-        float dx = anchorX - g_shoreAnchorX;
-        float dz = anchorZ - g_shoreAnchorZ;
-        if (dx * dx + dz * dz <
-            AZGAAR_RIVER_SHORE_REBUILD_M * AZGAAR_RIVER_SHORE_REBUILD_M) {
-            return;
-        }
-    }
-    g_shoreAnchorX = anchorX;
-    g_shoreAnchorZ = anchorZ;
-    g_shoreAnchorValid = true;
-
-    // Publish the nearest river water surface height for the heightmap
-    // terrain's shoreline damp fringe (surfaceY.y/zw).  The water itself is
-    // rendered analytically by the river pass; no bed geometry is generated.
-    float best = 1e30f;
-    const RiverHashPoint* nearest = nullptr;
-    for (const RiverHashPoint& p : g_hashPts) {
-        float dx = p.wx - anchorX, dz = p.wz - anchorZ;
-        float d2 = dx * dx + dz * dz;
-        if (d2 < best) { best = d2; nearest = &p; }
-    }
-    engine::VulkanWaterData wd = engine::vulkanResourceGetWaterData();
-    if (nearest && sqrtf(best) < 120.0f) {
-        wd.surfaceY[1] = nearest->waterY;
-        wd.surfaceY[2] = nearest->wx;
-        wd.surfaceY[3] = nearest->wz;
-    } else {
-        wd.surfaceY[1] = -1e5f;
-    }
-    engine::vulkanResourceSetWaterParams(&wd);
-
-    if (getenv("ENGINE_RIVER_DIAG")) {
-        engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
-        if (nearest) {
-            float wx = nearest->wx, wz = nearest->wz;
-            float exact = g_riverGroundAt ? g_riverGroundAt(g_riverGroundUserData, wx, wz) : 0.0f;
-            float coarse = ht ? engine::heightmapTerrainSamplePhysics(ht, wx, wz) : exact;
-            float renderY = ht ? engine::heightmapTerrainSample(ht, wx, wz) : exact;
-            utils::info("DIAG center=(%.3f,%.3f) dist=%.2f waterY=%.3f exactY=%.3f coarsePhysicsY=%.3f renderY=%.3f",
-                        wx, wz, sqrtf(best), nearest->waterY, exact, coarse, renderY);
-            float tx = nearest->tx, tz = nearest->tz;
-            float px = -tz, pz = tx;
-            for (int i = -12; i <= 12; i += 2) {
-                float d = static_cast<float>(i);
-                float sx = wx + px * d, sz = wz + pz * d;
-                float e = g_riverGroundAt ? g_riverGroundAt(g_riverGroundUserData, sx, sz) : 0.0f;
-                float c = ht ? engine::heightmapTerrainSample(ht, sx, sz) : e;
-                utils::info("DIAG across=%+5.1f exactY=%.3f renderY=%.3f (waterY-render=%.3f) carve=%.3f",
-                            d, e, c, nearest->waterY - c,
-                            azgaarRiverCarveDepth(g_riverWorld, sx, sz));
-            }
-        }
-    }
-}
-
 // ── Build entry point ────────────────────────────────────────────────────
 void azgaarRiversInit(const AzgaarWorld* world,
                       float (*groundAt)(void* userData, float wx, float wz),
@@ -821,8 +751,6 @@ void azgaarRiversInit(const AzgaarWorld* world,
 
     azgaarRiversClear();
     g_riverWorld = world;
-    g_riverGroundAt = groundAt;
-    g_riverGroundUserData = groundUserData;
 
     double t0 = utils::millies();
 
@@ -985,14 +913,13 @@ void azgaarRiversInit(const AzgaarWorld* world,
         vulkanAzgaarRiverSetMesh(g_verts.data(), static_cast<u32>(g_vertCount), g_indices.data(), static_cast<u32>(g_idxCount));
     }
 
-    // Publish the shoreline damp parameters for the initial camera anchor.
+    // Publish the river-channel mask for the initial camera anchor.
     float anchorX = 0.0f, anchorZ = 0.0f;
     engine::Entity* camEntity = engine::cameraGetEntity();
     if (camEntity) {
         engine::Transform* t = getComponent(camEntity->scene, engine::Transform, camEntity->id);
         if (t) { anchorX = t->pos[0]; anchorZ = t->pos[2]; }
     }
-    azgaarRiverBedUpdate(anchorX, anchorZ);
     azgaarRiverGrassMaskUpdate(anchorX, anchorZ);
 
     utils::info("Azgaar rivers: %u rivers (%u with geometry), %u ribbon verts, %u indices, "

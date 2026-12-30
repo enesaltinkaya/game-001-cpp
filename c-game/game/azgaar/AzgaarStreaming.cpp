@@ -59,14 +59,10 @@ void AzgaarStreamingSystem::update() {
 
     if (!streamWorld) return;
 
-    // Refresh the near-camera river shoreline damp parameters.
-    // azgaarRiverBedUpdate is a no-op until the camera has moved
-    // AZGAAR_RIVER_SHORE_REBUILD_M, so this is cheap per frame.
     engine::Entity* camEntity = engine::cameraGetEntity();
     if (camEntity) {
         engine::Transform* t = getComponent(camEntity->scene, engine::Transform, camEntity->id);
         if (t) {
-            azgaarRiverBedUpdate(t->pos[0], t->pos[2]);
             // Re-centre the grass river-channel mask on the grass field (the
             // player), falling back to the camera before the field exists.
             float centerX = t->pos[0];
