@@ -199,10 +199,8 @@ void VulkanDepthPass::update() {
     vulkanViewport(cmd, 0, depthImage->extent.height, depthImage->extent.width, -((i32)depthImage->extent.height));
     vulkanScissor(cmd, 0, 0, depthImage->extent.width, depthImage->extent.height);
 
-    // Heightmap terrain (Azgaar world): draw the coarse lattice and the
-    // high-resolution river corridor BEFORE scene objects.  The corridor
-    // writes depth unconditionally (ALWAYS) to replace the coarse lattice,
-    // so drawing it first lets nearer scene props/player overwrite it.
+    // Heightmap terrain (Azgaar world): draw the terrain lattice BEFORE scene
+    // objects so nearer props/player depth-resolve over it.
     Entity* camEntity = cameraGetEntity();
     Camera* cam = camEntity ? getComponent(camEntity->scene, Camera, camEntity->id) : NULL;
     bool heightmapBackend = heightmapTerrainGetActive() != NULL;

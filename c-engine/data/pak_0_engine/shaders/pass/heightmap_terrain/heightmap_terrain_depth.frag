@@ -13,22 +13,17 @@
 
 layout(push_constant, std430) uniform HeightmapPC {
     vec4 tile;   // x = originX, y = originZ, z = sizeMeters, w = gridSegments
-    vec4 flags;  // x = heightScale (0 for river corridor), y = texDim, z/w unused
+    vec4 flags;  // x = heightScale, y = texDim, z/w unused
 } pc;
 
 layout(location = 0) in vec4 inClipCurrent;
 layout(location = 1) in vec3 inViewNormal;
 layout(location = 2) in vec4 inClipPrev;
-layout(location = 3) in float inWetness;
 
 layout(location = 0) out vec2 outVelocity;
 layout(location = 1) out vec2 outViewNormalXY;
 
 void main() {
-    // Match the scene pass: discard zero-blend river-corridor fragments so
-    // the prepass depth matches the coarse lattice wherever the corridor
-    // does not actually write color (avoids black depth cracks).
-    if (pc.flags.x < 0.5 && inWetness <= 0.001) discard;
     vec2 ndcCurrent  = inClipCurrent.xy / inClipCurrent.w;
     vec2 ndcPrev     = inClipPrev.xy    / inClipPrev.w;
     vec2 pixelVelocity = (ndcCurrent - ndcPrev) * (sceneBuffer.cameras[0].viewport * 0.5);

@@ -6,8 +6,8 @@
 
 // Geometry-band fBm: broad 128/64 m shapes.  The terrain lattice/physics
 // sample the height grid at ~8 m, so shorter wavelengths would alias; the
-// river-bed corridor mesh adds its own 32/16/8 m relief inside the carved
-// channel (see azgaarRiverBedDetail).
+// river bed adds its own 32/16/8 m relief inside the carved channel (see
+// azgaarRiverBedDetail), resolved by the analytic water depth profile.
 namespace game {
 enum {
     AZGAAR_HM_DETAIL_OCTAVES = 2,
@@ -62,8 +62,8 @@ static float azgaarHmDetail(const AzgaarHeightmapSource* src, float wx, float wz
 }
 
 // River-bed relief is deliberately separate from the large terrain detail
-// band.  The high-resolution river corridor mesh resolves the 32/16/8 m
-// undulations, while the fade keeps the channel banks clean.
+// band.  The channel undulations (32/16/8 m) feed the analytic water depth
+// profile, while the fade keeps the channel banks clean.
 static float azgaarRiverBedDetail(const AzgaarHeightmapSource* src,
                                   float wx, float wz, float carve) {
     if (carve <= 0.0f) return 0.0f;

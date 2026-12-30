@@ -347,8 +347,8 @@ float azgaarRiverWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
                              float frac);
 
 // Minimum carve width in metres.  The terrain lattice is ~8 m per cell, so
-// the high-resolution river corridor mesh (AzgaarRivers) resolves the 12 m
-// channel at ~1.5-2 m; the ribbon extends past the carve so the terrain
+// the analytic river channel profile in the azgaar_river shader resolves the
+// 12 m channel smoothly; the ribbon extends past the carve so the terrain
 // occludes its edge.
 #define AZGAAR_RIVER_MIN_CARVE_WIDTH_M 12.0f
 // Shared by the smoothed carve centerline and the water ribbon builder.

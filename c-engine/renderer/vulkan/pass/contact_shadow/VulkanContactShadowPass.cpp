@@ -293,8 +293,9 @@ void VulkanContactShadowPass::update() {
 
     VulkanCommand* cmd = vulkan.currentCmd;
 
-    // The fine river corridor replaces coarse depth and creates false
-    // contact-shadow seams.  Reuse the grass river mask to keep those pixels lit.
+    // The water ribbon uses the analytic river channel mask to avoid false
+    // contact-shadow seams over the water.  Reuse the grass river mask to
+    // keep those pixels lit.
     u32 riverMaskIndex;
     float riverMaskMinX, riverMaskMinZ, riverMaskSizeX, riverMaskSizeZ;
     riverMaskIndex = vulkanGrassGetRiverMask(&riverMaskMinX, &riverMaskMinZ,

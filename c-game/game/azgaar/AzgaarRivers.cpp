@@ -8,7 +8,6 @@
 #include "renderer/vulkan/scene/VulkanScene.h"
 #include "renderer/vulkan/pass/azgaar_river/VulkanAzgaarRiverPass.h"
 #include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
-#include "renderer/vulkan/pass/heightmap_terrain/VulkanHeightmapTerrainPass.h"
 #include "renderer/vulkan/resources/VulkanResourceManager.h"
 #include <math.h>
 #include <stdlib.h>
@@ -31,13 +30,13 @@ struct RiverHashPoint {
 // ── Azgaar rivers (workstream C) ────
 // Builds, from the parsed AzgaarWorld rivers (section 32 metadata + section
 // 5 SVG centerlines):
-//   • a thin animated ribbon mesh uploaded to the azgaar_river pass
+//   • a thin animated ribbon mesh uploaded to the azgaar_river pass; the
+//     water surface is rendered analytically from the carve profile (no
+//     geometry is dug below the walkable heightfield)
 //   • a river-point spatial hash (10 m buckets) shared with riparian (B) and
 //     bridges (E)
-//   • a high-resolution river-bed corridor mesh near the camera (rendered by
-//     the heightmap terrain pass) so the bed, banks and waterline are smooth
 //   • a dark wet-earth ground strip via GROUND_ONLY decals (disabled by
-//     default; the corridor mesh's wet material covers the banks)
+//     default; the analytic shoreline shading covers the banks)
 // All of it is gated by the ENGINE_AZGAAR_RIVERS_DISABLED kill switch.
 
 #define AZGAAR_RIVER_VERTS_PER_SAMPLE 2u   // left/right ribbon edges
@@ -50,26 +49,11 @@ struct RiverHashPoint {
 #define AZGAAR_RIVER_HASH_STRIDE 2u     // store every 2nd ribbon sample (~8 m)
 #define AZGAAR_RIVER_STRIP_SPACING_M 80.0f // wet decal spacing
 #define AZGAAR_RIVER_DECAL_MAX   2048u
-#define AZGAAR_RIVER_DECALS_ENABLED 0 // wet-strip decals disabled; corridor wet material covers the banks
+#define AZGAAR_RIVER_DECALS_ENABLED 0 // wet-strip decals disabled; analytic water covers the banks
 
-// High-resolution river-bed corridor (rendered by the heightmap terrain pass).
-// Built only for rivers within this radius of the camera, at ~1 m along the
-// flow and ~0.25 m across the channel.  The coarse terrain lattice stays at
-// 8 m; the corridor mesh replaces it inside the river footprint near the
-// camera, so the bed, banks and waterline are smooth without tessellating the
-// whole world.
-#define AZGAAR_RIVER_BED_RADIUS_M       120.0f
-#define AZGAAR_RIVER_BED_REBUILD_M      80.0f
-#define AZGAAR_RIVER_BED_LONG_SPACING_M 0.25f
-#define AZGAAR_RIVER_BED_CROSS_SPACING_M 0.25f
-#define AZGAAR_RIVER_BED_CROSS_MIN      8u
-#define AZGAAR_RIVER_BED_CROSS_MAX      256u
-// Corridor extends this far past the carved channel edge on each side.  Keep
-// it a small absolute margin: widening the corridor proportionally to the
-// channel (the old 20x half-width) pushed the column spacing out to several
-// metres, leaving the bank and waterline as large sawtooth triangles.
-#define AZGAAR_RIVER_BED_BANK_MARGIN_M  8.0f
-#define AZGAAR_RIVER_BED_END_FADE_ROWS  16u   // blend to coarse terrain at run ends
+// Near-camera anchor update for the shoreline damp parameters published to
+// the heightmap terrain shader (surfaceY = nearest river point to the camera).
+#define AZGAAR_RIVER_SHORE_REBUILD_M    32.0f
 
 // Near-field river-channel mask sampled by the grass generator.  The
 // full-world vegetation clear mask texel is ~20 m, far coarser than a river,
@@ -86,12 +70,10 @@ struct RiverHashPoint {
 // World-space centerline cache, built once at init.  The river centerline is
 // already resampled at 4 m spacing by azgaarRiverSmoothCenterline; keeping
 // world XZ + cumulative arc length here avoids re-converting all points on
-// every ribbon resample and every near-camera bed rebuild.
+// every ribbon resample and every near-camera anchor update.
 struct RiverCenterlineCache {
     std::vector<float> wx, wz, cum;
-    // Water surface sampled along the ribbon (arc length -> surface height),
-    // so the river-bed corridor's wet material follows the exact water plane
-    // the ribbon renders instead of re-deriving it from the local bed.
+    // Water surface sampled along the ribbon (arc length -> surface height).
     std::vector<float> waterS, waterY;
     float totalLen = 0.0f;
     float minX = 0.0f, maxX = 0.0f, minZ = 0.0f, maxZ = 0.0f;
@@ -102,18 +84,14 @@ static std::vector<engine::SceneVertex> g_verts;
 static size_t g_vertCount, g_vertCap;
 static std::vector<u32> g_indices;
 static size_t g_idxCount, g_idxCap;
-static std::vector<engine::HeightmapRiverVertex> g_bedVerts;
-static std::vector<u32> g_bedIndices;
-static size_t g_bedVertCount, g_bedIdxCount;
 static std::vector<RiverHashPoint> g_hashPts;
 static size_t g_hashCount, g_hashCap;
 static std::vector<RiverCenterlineCache> g_centerlines;
 static const AzgaarWorld* g_riverWorld = nullptr;
 static float (*g_riverGroundAt)(void*, float, float) = nullptr;
 static void* g_riverGroundUserData = nullptr;
-static bool   g_bedAnchorValid = false;
-static bool   g_bedBuiltWithHt = false;
-static float  g_bedAnchorX = 0.0f, g_bedAnchorZ = 0.0f;
+static bool   g_shoreAnchorValid = false;
+static float  g_shoreAnchorX = 0.0f, g_shoreAnchorZ = 0.0f;
 static std::vector<u8> g_grassMask;
 static bool   g_grassMaskValid = false;
 static float  g_grassMaskAnchorX = 0.0f, g_grassMaskAnchorZ = 0.0f;
@@ -154,8 +132,7 @@ struct RiverSample {
 
 // Miter-limited offset for the water ribbon.  A plain perpendicular offset
 // folds the left/right edges through each other at sharp bends; those folded
-// quads overlap and alpha-blend into pale triangular wedges.  The bed corridor
-// already uses this join, so the water and terrain share the same bend shape.
+// quads overlap and alpha-blend into pale triangular wedges.
 static void riverRibbonMiterAt(const RiverSample* samples, u32 k, u32 n,
                                float* outX, float* outZ) {
     const RiverSample* s = &samples[k];
@@ -260,27 +237,22 @@ static void decalRemoveAll(void) {
 
 void azgaarRiversClear(void) {
     engine::vulkanAzgaarRiverClear();
-    engine::vulkanHeightmapTerrainClearRiverMesh();
     engine::vulkanGrassSetRiverMask(nullptr, 0u, 0u, 0.0f, 0.0f, 1.0f, 1.0f);
     decalRemoveAll();
     g_hashPts.clear();
     freeHashStructs();
     g_verts.clear();
     g_indices.clear();
-    g_bedVerts.clear();
-    g_bedIndices.clear();
     g_centerlines.clear();
     g_vertCount = g_vertCap = 0;
     g_idxCount = g_idxCap = 0;
-    g_bedVertCount = g_bedIdxCount = 0;
     g_hashCount = g_hashCap = 0;
     g_hashReady = false;
     g_riverWorld = nullptr;
     g_riverGroundAt = nullptr;
     g_riverGroundUserData = nullptr;
-    g_bedAnchorValid = false;
-    g_bedBuiltWithHt = false;
-    g_bedAnchorX = g_bedAnchorZ = 0.0f;
+    g_shoreAnchorValid = false;
+    g_shoreAnchorX = g_shoreAnchorZ = 0.0f;
     g_grassMask.clear();
     g_grassMaskValid = false;
     g_grassMaskAnchorX = g_grassMaskAnchorZ = 0.0f;
@@ -321,8 +293,7 @@ static u32 azgaarRiverSampleCount(float totalLen) {
 
 // ── World-space centerline cache ────────────────────────────────────────
 // Convert every river's map-pixel centerline to world XZ once and store the
-// cumulative arc length.  Used by the ribbon resample and the near-camera
-// river-bed corridor builder.
+// cumulative arc length.  Used by the ribbon resample.
 static void buildCenterlineCache(const AzgaarWorld* world) {
     g_centerlines.clear();
     if (!world) return;
@@ -363,7 +334,7 @@ static void buildCenterlineCache(const AzgaarWorld* world) {
 static float riverBedFallbackHeight(const AzgaarWorld* world, float wx, float wz);
 
 // World-anchored bank-width modulation shared by the carve index and the
-// ribbon/corridor builders so the channel edge is identical everywhere.
+// ribbon builder so the channel edge is identical everywhere.
 static inline float riverBankNoiseAt(float wx, float wz) {
     return sinf(wx * 0.17f + wz * 0.11f) * 0.60f +
            sinf(wx * 0.043f - wz * 0.071f) * 0.40f;
@@ -669,321 +640,11 @@ u32 azgaarRiversInRect(float minX, float minZ, float maxX, float maxZ,
     return written;
 }
 
-// ── High-resolution river-bed corridor (near camera) ─────────────────────
-// The coarse heightmap terrain lattice is 8 m; the corridor mesh samples the
-// exact heightAt (analytic carve + 32/16/8 m bed relief) at ~0.25 m along the
-// flow and ~0.25 m across the channel (capped at 256 columns for wide
-// rivers) and blends the outer margin / run ends back to the coarse terrain
-// height so it joins the lattice seamlessly.  The grid must be isotropic and
-// sub-metre both ways: a coarser along-flow row spacing makes the waterline
-// contour (and the wet bank band) a polyline whose segments project as large
-// triangular wedges at the close camera distances the corridor serves.  Only
-// rivers within AZGAAR_RIVER_BED_RADIUS_M of the camera are built, so the
-// mesh stays small and is rebuilt only when the camera moves.
-
-static inline float riverBedSmoothstep(float edge0, float edge1, float x) {
-    float t = (x - edge0) / (edge1 - edge0);
-    if (t < 0.0f) t = 0.0f;
-    if (t > 1.0f) t = 1.0f;
-    return t * t * (3.0f - 2.0f * t);
-}
-
-static void riverCenterlineSample(const RiverCenterlineCache& c, float s,
-                                  float* outX, float* outZ) {
-    u32 n = static_cast<u32>(c.wx.size());
-    if (n == 0u) { *outX = 0.0f; *outZ = 0.0f; return; }
-    if (n == 1u || s <= 0.0f) { *outX = c.wx[0]; *outZ = c.wz[0]; return; }
-    if (s >= c.totalLen) { *outX = c.wx[n - 1u]; *outZ = c.wz[n - 1u]; return; }
-    u32 lo = 0u, hi = n - 1u;
-    while (lo + 1u < hi) {
-        u32 mid = (lo + hi) >> 1;
-        if (c.cum[mid] <= s) lo = mid;
-        else hi = mid;
-    }
-    float segLen = c.cum[lo + 1u] - c.cum[lo];
-    float t = segLen > 1e-8f ? (s - c.cum[lo]) / segLen : 0.0f;
-    u32 i0 = lo > 0u ? lo - 1u : 0u;
-    u32 i1 = lo;
-    u32 i2 = lo + 1u;
-    u32 i3 = i2 + 1u < n ? i2 + 1u : i2;
-    auto cr = [](float p0, float p1, float p2, float p3, float t) {
-        float t2 = t * t;
-        float t3 = t2 * t;
-        return 0.5f * (2.0f * p1 + (-p0 + p2) * t +
-                       (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
-                       (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * t3);
-    };
-    *outX = cr(c.wx[i0], c.wx[i1], c.wx[i2], c.wx[i3], t);
-    *outZ = cr(c.wz[i0], c.wz[i1], c.wz[i2], c.wz[i3], t);
-}
-
-// Water surface height at arc length s, matching the flat ribbon quads
-// (linear interpolation between the ribbon's resampled samples).
-static float riverWaterYAt(const RiverCenterlineCache& c, float s) {
-    u32 n = static_cast<u32>(c.waterY.size());
-    if (n == 0u) return 0.0f;
-    if (n == 1u || s <= c.waterS[0]) return c.waterY[0];
-    if (s >= c.waterS[n - 1u]) return c.waterY[n - 1u];
-    u32 lo = 0u, hi = n - 1u;
-    while (lo + 1u < hi) {
-        u32 mid = (lo + hi) >> 1;
-        if (c.waterS[mid] <= s) lo = mid;
-        else hi = mid;
-    }
-    float segLen = c.waterS[lo + 1u] - c.waterS[lo];
-    float t = segLen > 1e-8f ? (s - c.waterS[lo]) / segLen : 0.0f;
-    return c.waterY[lo] + (c.waterY[lo + 1u] - c.waterY[lo]) * t;
-}
-
-static void riverCoarseNormalAt(const engine::HeightmapTerrain* ht, float wx, float wz,
-                                float* outX, float* outY, float* outZ) {
-    // Match latticeBuildCorners: one lattice cell on each side (span 2 cells)
-    // sampled from the exact coarse lattice surface, so the corridor's outer
-    // normal equals the rendered/physics terrain normal at the seam.
-    const float e = ht->tileSizeMeters / static_cast<float>(HEIGHTMAP_TEX - 1);
-    float hL = engine::heightmapTerrainSamplePhysics(ht, wx - e, wz);
-    float hR = engine::heightmapTerrainSamplePhysics(ht, wx + e, wz);
-    float hD = engine::heightmapTerrainSamplePhysics(ht, wx, wz - e);
-    float hU = engine::heightmapTerrainSamplePhysics(ht, wx, wz + e);
-    float gx = (hL - hR) / (2.0f * e);
-    float gz = (hD - hU) / (2.0f * e);
-    float inv = 1.0f / sqrtf(gx * gx + 1.0f + gz * gz);
-    *outX = gx * inv; *outY = inv; *outZ = gz * inv;
-}
-
 static float riverBedFallbackHeight(const AzgaarWorld* world, float wx, float wz) {
     float mapX = static_cast<float>(world->widthPx) * 0.5f - wx / world->metersPerPixel;
     float mapY = static_cast<float>(world->heightPx) * 0.5f - wz / world->metersPerPixel;
     return azgaarHeightToMeters(world, azgaarDirectHeight(world, mapX, mapY)) -
            azgaarRiverCarveDepth(world, wx, wz);
-}
-
-static void buildRiverBedRun(const AzgaarWorld* world, const AzgaarRiver* river,
-                             const RiverCenterlineCache& c,
-                             u32 runStart, u32 runEnd,
-                             engine::HeightmapTerrain* ht,
-                             float (*groundAt)(void*, float, float),
-                             void* groundUserData) {
-    float s0 = c.cum[runStart];
-    float s1 = c.cum[runEnd - 1u];
-    if (s1 - s0 < AZGAAR_RIVER_BED_LONG_SPACING_M) return;
-
-    // Fixed cross-section resolution for the whole run (a regular quad grid).
-    float maxCarveW = 0.0f;
-    for (u32 i = runStart; i < runEnd; ++i) {
-        float frac = c.totalLen > 1e-6f ? c.cum[i] / c.totalLen : 0.0f;
-        float w = azgaarRiverCarveWidthMeters(world, river, frac);
-        if (w > maxCarveW) maxCarveW = w;
-    }
-    if (maxCarveW < 1.0f) return;
-    // Corridor half-width = carve edge (channel half-width * 1.1 bank noise)
-    // plus a fixed outer margin, keeping the column spacing sub-metre so the
-    // bank and waterline are smooth.
-    float corridorHalfW = maxCarveW * 0.55f + AZGAAR_RIVER_BED_BANK_MARGIN_M;
-    float corridorW     = corridorHalfW * 2.0f;
-    u32 crossSegs = static_cast<u32>(ceilf(corridorW / AZGAAR_RIVER_BED_CROSS_SPACING_M));
-    if (crossSegs < AZGAAR_RIVER_BED_CROSS_MIN) crossSegs = AZGAAR_RIVER_BED_CROSS_MIN;
-    if (crossSegs > AZGAAR_RIVER_BED_CROSS_MAX) crossSegs = AZGAAR_RIVER_BED_CROSS_MAX;
-    u32 cols = crossSegs + 1u;
-    u32 rows = static_cast<u32>(ceilf((s1 - s0) / AZGAAR_RIVER_BED_LONG_SPACING_M)) + 1u;
-    if (rows < 2u) return;
-
-    size_t vBase = g_bedVertCount;
-    size_t iBase = g_bedIdxCount;
-    size_t vertNeed = static_cast<size_t>(rows) * cols;
-    size_t idxNeed = static_cast<size_t>(rows - 1u) * crossSegs * 6u;
-    g_bedVerts.resize(vBase + vertNeed);
-    g_bedIndices.resize(iBase + idxNeed);
-    std::vector<float> rowColStep(rows, 0.0f);
-
-    for (u32 row = 0; row < rows; ++row) {
-        float s = s0 + static_cast<float>(row) * AZGAAR_RIVER_BED_LONG_SPACING_M;
-        if (s > s1) s = s1;
-        float wx, wz;
-        riverCenterlineSample(c, s, &wx, &wz);
-        float wxA, wzA, wxB, wzB;
-        riverCenterlineSample(c, fmaxf(s - 1.0f, 0.0f), &wxA, &wzA);
-        riverCenterlineSample(c, fminf(s + 1.0f, c.totalLen), &wxB, &wzB);
-        // Miter-limited offset: average the perpendiculars of the incoming
-        // and outgoing segment tangents, then scale the offset by the miter
-        // length.  A plain perpendicular offset folds the wide corridor
-        // grid over itself at sharp centerline bends, which produced sharp
-        // triangular "wedges" on the bank.  The miter join keeps the offset
-        // grid continuous; the 0.3 dot clamp limits the miter length at
-        // very sharp turns.
-        float t0x = wx - wxA, t0z = wz - wzA;
-        float t0l = sqrtf(t0x * t0x + t0z * t0z);
-        if (t0l > 1e-6f) { t0x /= t0l; t0z /= t0l; } else { t0x = 1.0f; t0z = 0.0f; }
-        float t1x = wxB - wx, t1z = wzB - wz;
-        float t1l = sqrtf(t1x * t1x + t1z * t1z);
-        if (t1l > 1e-6f) { t1x /= t1l; t1z /= t1l; } else { t1x = t0x; t1z = t0z; }
-        float p0x = -t0z, p0z = t0x;
-        float p1x = -t1z, p1z = t1x;
-        float mx = p0x + p1x, mz = p0z + p1z;
-        float ml = sqrtf(mx * mx + mz * mz);
-        if (ml > 1e-6f) { mx /= ml; mz /= ml; } else { mx = p0x; mz = p0z; }
-        float mdot = mx * p0x + mz * p0z;
-        float miterScale = 1.0f / fmaxf(mdot, 0.3f);
-
-        float frac = c.totalLen > 1e-6f ? s / c.totalLen : 0.0f;
-        float carveW = azgaarRiverCarveWidthMeters(world, river, frac);
-        float bankNoiseCenter = riverBankNoiseAt(wx, wz);
-        // Carved channel edge (half-width) including the bank noise, plus the
-        // fixed outer margin the corridor fades to the coarse lattice over.
-        float hwRow = carveW * 0.5f * (1.0f + 0.10f * bankNoiseCenter);
-        if (hwRow < 0.5f) hwRow = 0.5f;
-        float halfW = hwRow + AZGAAR_RIVER_BED_BANK_MARGIN_M;
-        float px = mx * miterScale, pz = mz * miterScale;
-        // Match the ribbon's water plane exactly so the wet substrate band
-        // tracks the rendered waterline instead of drifting from it.
-        float waterY = riverWaterYAt(c, s);
-        if (c.waterY.empty()) {
-            float bedYC = ht ? engine::heightmapTerrainSample(ht, wx, wz)
-                        : (groundAt ? groundAt(groundUserData, wx, wz)
-                                    : riverBedFallbackHeight(world, wx, wz));
-            float carveC = azgaarRiverCarveDepth(world, wx, wz);
-            float waterDepthC = carveC - (0.55f + 0.10f * carveC);
-            if (waterDepthC < AZGAAR_RIVER_WATER_DEPTH_MIN_M) waterDepthC = AZGAAR_RIVER_WATER_DEPTH_MIN_M;
-            if (waterDepthC > AZGAAR_RIVER_WATER_DEPTH_MAX_M) waterDepthC = AZGAAR_RIVER_WATER_DEPTH_MAX_M;
-            waterY = bedYC + waterDepthC;
-        }
-        u32 rowDist = row < rows - 1u - row ? row : rows - 1u - row;
-        float endBlend = static_cast<float>(rowDist) /
-                         static_cast<float>(AZGAAR_RIVER_BED_END_FADE_ROWS);
-        if (endBlend > 1.0f) endBlend = 1.0f;
-        float colStep = halfW * 2.0f / static_cast<float>(crossSegs);
-        rowColStep[row] = colStep;
-
-        for (u32 col = 0; col < cols; ++col) {
-            float acrossT = static_cast<float>(col) / static_cast<float>(crossSegs);
-            float across = (acrossT * 2.0f - 1.0f) * halfW;
-            float sx = wx + px * across;
-            float sz = wz + pz * across;
-
-            // Blend the height to the coarse lattice over the outer margin so
-            // the corridor joins the 8 m lattice without a step, and fade the
-            // corridor weight to 0 there (the coarse lattice takes over).
-            u32 edge = col < crossSegs - col ? col : crossSegs - col;
-            float edgeDist  = static_cast<float>(edge) * colStep;
-            float edgeBlend = riverBedSmoothstep(0.0f, AZGAAR_RIVER_BED_BANK_MARGIN_M, edgeDist);
-            float blend     = edgeBlend * endBlend;
-
-            // The walkable surface is the coarse physics lattice; the corridor
-            // samples the analytic heightAt (the carved channel incl. its
-            // banks) and only ever digs BELOW the coarse surface, so it can
-            // never occlude the walkable surface or the player.  Gate the dig
-            // and the corridor weight on the COARSE water depth.  Where the
-            // coarse bank is above the water, leave it in charge instead of
-            // switching between the coarse and analytic surfaces at the
-            // waterline; that switch is what produced triangular wedges at
-            // grazing angles.  Deeper water hides the fine bed detail.
-            float coarseY = ht ? engine::heightmapTerrainSamplePhysics(ht, sx, sz) : 0.0f;
-            float exactY  = groundAt ? groundAt(groundUserData, sx, sz)
-                           : (ht ? engine::heightmapTerrainSample(ht, sx, sz)
-                                 : riverBedFallbackHeight(world, sx, sz));
-            if (!ht) coarseY = exactY;
-
-            float chan = ht ? riverBedSmoothstep(0.35f, 0.85f, waterY - coarseY) : 1.0f;
-            float dig = blend * chan;
-            float y   = coarseY;
-            if (exactY < coarseY) {
-                y = coarseY + (exactY - coarseY) * dig;
-            }
-            // Sit a hair below the coarse lattice so the corridor covers it
-            // without z-fighting or occluding the walkable surface.
-            float cover = coarseY - 0.01f * (1.0f - dig);
-            if (y > cover) y = cover;
-
-            engine::HeightmapRiverVertex* v = &g_bedVerts[vBase + static_cast<size_t>(row) * cols + col];
-            v->position[0] = sx;
-            v->position[1] = y;
-            v->position[2] = sz;
-            v->normal[0] = 0.0f; v->normal[1] = 1.0f; v->normal[2] = 0.0f;
-            // Corridor material blend (fades smoothly to 0 at the outer
-            // margin and run ends), plus the ribbon water plane.  Keep it
-            // independent of `chan` so the wet transition on the bank does
-            // not form a faceted cut through the corridor triangles.
-            v->wetness = blend;
-            v->waterY  = waterY;
-        }
-    }
-
-    // Smooth normals from the corridor grid.  Outer columns and run ends are
-    // blended toward the coarse terrain normal so the seam with the 8 m
-    // lattice does not show a shading step.
-    for (u32 row = 0; row < rows; ++row) {
-        u32 prevRow = row > 0u ? row - 1u : 0u;
-        u32 nextRow = row + 1u < rows ? row + 1u : row;
-        u32 rowDist = row < rows - 1u - row ? row : rows - 1u - row;
-        float endBlend = static_cast<float>(rowDist) /
-                         static_cast<float>(AZGAAR_RIVER_BED_END_FADE_ROWS);
-        if (endBlend > 1.0f) endBlend = 1.0f;
-        float colStep = rowColStep[row];
-        for (u32 col = 0; col < cols; ++col) {
-            u32 left = col > 0u ? col - 1u : 0u;
-            u32 right = col + 1u < cols ? col + 1u : col;
-            const engine::HeightmapRiverVertex* acrossA =
-                &g_bedVerts[vBase + static_cast<size_t>(row) * cols + left];
-            const engine::HeightmapRiverVertex* acrossB =
-                &g_bedVerts[vBase + static_cast<size_t>(row) * cols + right];
-            const engine::HeightmapRiverVertex* alongA =
-                &g_bedVerts[vBase + static_cast<size_t>(prevRow) * cols + col];
-            const engine::HeightmapRiverVertex* alongB =
-                &g_bedVerts[vBase + static_cast<size_t>(nextRow) * cols + col];
-            float ax = acrossB->position[0] - acrossA->position[0];
-            float ay = acrossB->position[1] - acrossA->position[1];
-            float az = acrossB->position[2] - acrossA->position[2];
-            float bx = alongB->position[0] - alongA->position[0];
-            float by = alongB->position[1] - alongA->position[1];
-            float bz = alongB->position[2] - alongA->position[2];
-            float nx = ay * bz - az * by;
-            float ny = az * bx - ax * bz;
-            float nz = ax * by - ay * bx;
-            float inv = 1.0f / sqrtf(nx * nx + ny * ny + nz * nz + 1e-20f);
-            nx *= inv; ny *= inv; nz *= inv;
-            if (ny < 0.0f) { nx = -nx; ny = -ny; nz = -nz; }
-
-            engine::HeightmapRiverVertex* v =
-                &g_bedVerts[vBase + static_cast<size_t>(row) * cols + col];
-            // Blend the smooth corridor normal toward the coarse lattice
-            // normal at the outer margin and run ends so the seam with the
-            // lattice has no shading step.
-            u32 edge = col < crossSegs - col ? col : crossSegs - col;
-            float edgeBlend = riverBedSmoothstep(0.0f, AZGAAR_RIVER_BED_BANK_MARGIN_M,
-                                                 static_cast<float>(edge) * colStep);
-            float blend = edgeBlend * endBlend;
-            if (blend < 0.999f && ht) {
-                float cnx, cny, cnz;
-                riverCoarseNormalAt(ht, v->position[0], v->position[2], &cnx, &cny, &cnz);
-                nx = cnx + (nx - cnx) * blend;
-                ny = cny + (ny - cny) * blend;
-                nz = cnz + (nz - cnz) * blend;
-                float nlen = sqrtf(nx * nx + ny * ny + nz * nz + 1e-20f);
-                nx /= nlen; ny /= nlen; nz /= nlen;
-            }
-            v->normal[0] = nx; v->normal[1] = ny; v->normal[2] = nz;
-        }
-    }
-
-    for (u32 row = 0; row + 1u < rows; ++row) {
-        for (u32 col = 0; col < crossSegs; ++col) {
-            u32 a = static_cast<u32>(vBase + static_cast<size_t>(row) * cols + col);
-            u32 b = a + 1u;
-            u32 cIdx = a + cols;
-            u32 d = cIdx + 1u;
-            // Front-facing winding from above (same orientation as the coarse
-            // lattice), so gl_FrontFacing and shading match the surrounding
-            // terrain at the corridor seam.
-            g_bedIndices[iBase++] = a;
-            g_bedIndices[iBase++] = d;
-            g_bedIndices[iBase++] = cIdx;
-            g_bedIndices[iBase++] = a;
-            g_bedIndices[iBase++] = b;
-            g_bedIndices[iBase++] = d;
-        }
-    }
-    g_bedVertCount = vBase + vertNeed;
-    g_bedIdxCount = iBase;
 }
 
 // Rasterize the carved river channel footprint into the near-field mask the
@@ -1088,108 +749,40 @@ void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius)
 
 void azgaarRiverBedUpdate(float anchorX, float anchorZ) {
     if (!g_riverWorld || g_centerlines.empty()) return;
-    bool needRebuild = !g_bedAnchorValid;
-    // During world load the heightmap terrain is not active yet, so the
-    // first corridor uses the exact heightAt for both edges and normals.
-    // Rebuild once as soon as the coarse lattice is available so the outer
-    // columns and normals blend to it seamlessly.
-    if (engine::heightmapTerrainGetActive() != nullptr && !g_bedBuiltWithHt) needRebuild = true;
-    if (!needRebuild) {
-        float dx = anchorX - g_bedAnchorX;
-        float dz = anchorZ - g_bedAnchorZ;
-        needRebuild = dx * dx + dz * dz >=
-                      AZGAAR_RIVER_BED_REBUILD_M * AZGAAR_RIVER_BED_REBUILD_M;
-    }
-    if (!needRebuild) return;
-
-    double t0 = utils::millies();
-    g_bedVerts.clear();
-    g_bedIndices.clear();
-    g_bedVertCount = g_bedIdxCount = 0;
-
-    engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
-    const float radius2 = AZGAAR_RIVER_BED_RADIUS_M * AZGAAR_RIVER_BED_RADIUS_M;
-    const AzgaarWorld* world = g_riverWorld;
-    for (u32 r = 0; r < world->riverCount; ++r) {
-        const AzgaarRiver* river = &world->rivers[r];
-        const RiverCenterlineCache& c = g_centerlines[r];
-        if (c.wx.size() < 2u) continue;
-        // Bounding-box reject before walking the centerline.
-        float bx = fmaxf(fmaxf(c.minX - anchorX, anchorX - c.maxX), 0.0f);
-        float bz = fmaxf(fmaxf(c.minZ - anchorZ, anchorZ - c.maxZ), 0.0f);
-        if (bx * bx + bz * bz > radius2) continue;
-
-        u32 n = static_cast<u32>(c.wx.size());
-        u32 i = 0u;
-        while (i < n) {
-            while (i < n) {
-                float dx = c.wx[i] - anchorX;
-                float dz = c.wz[i] - anchorZ;
-                if (dx * dx + dz * dz <= radius2) break;
-                ++i;
-            }
-            if (i >= n) break;
-            u32 runStart = i;
-            while (i < n) {
-                float dx = c.wx[i] - anchorX;
-                float dz = c.wz[i] - anchorZ;
-                if (dx * dx + dz * dz > radius2) break;
-                ++i;
-            }
-            u32 runEnd = i;
-            if (runEnd - runStart >= 2u) {
-                buildRiverBedRun(world, river, c, runStart, runEnd, ht,
-                                 g_riverGroundAt, g_riverGroundUserData);
-            }
+    if (g_shoreAnchorValid) {
+        float dx = anchorX - g_shoreAnchorX;
+        float dz = anchorZ - g_shoreAnchorZ;
+        if (dx * dx + dz * dz <
+            AZGAAR_RIVER_SHORE_REBUILD_M * AZGAAR_RIVER_SHORE_REBUILD_M) {
+            return;
         }
     }
+    g_shoreAnchorX = anchorX;
+    g_shoreAnchorZ = anchorZ;
+    g_shoreAnchorValid = true;
 
-    g_bedAnchorX = anchorX;
-    g_bedAnchorZ = anchorZ;
-    g_bedAnchorValid = true;
-    g_bedBuiltWithHt = (ht != nullptr);
-
-    if (g_bedVertCount && g_bedIdxCount) {
-        engine::vulkanHeightmapTerrainSetRiverMesh(g_bedVerts.data(),
-                                                   static_cast<u32>(g_bedVertCount),
-                                                   g_bedIndices.data(),
-                                                   static_cast<u32>(g_bedIdxCount));
+    // Publish the nearest river water surface height for the heightmap
+    // terrain's shoreline damp fringe (surfaceY.y/zw).  The water itself is
+    // rendered analytically by the river pass; no bed geometry is generated.
+    float best = 1e30f;
+    const RiverHashPoint* nearest = nullptr;
+    for (const RiverHashPoint& p : g_hashPts) {
+        float dx = p.wx - anchorX, dz = p.wz - anchorZ;
+        float d2 = dx * dx + dz * dz;
+        if (d2 < best) { best = d2; nearest = &p; }
+    }
+    engine::VulkanWaterData wd = engine::vulkanResourceGetWaterData();
+    if (nearest && sqrtf(best) < 120.0f) {
+        wd.surfaceY[1] = nearest->waterY;
+        wd.surfaceY[2] = nearest->wx;
+        wd.surfaceY[3] = nearest->wz;
     } else {
-        engine::vulkanHeightmapTerrainClearRiverMesh();
+        wd.surfaceY[1] = -1e5f;
     }
-    // Publish the nearest river water surface height for shoreline damp
-    // shading on the coarse lattice (which can hide the corridor rim).
-    {
-        float best = 1e30f;
-        const RiverHashPoint* nearest = nullptr;
-        for (const RiverHashPoint& p : g_hashPts) {
-            float dx = p.wx - anchorX, dz = p.wz - anchorZ;
-            float d2 = dx * dx + dz * dz;
-            if (d2 < best) { best = d2; nearest = &p; }
-        }
-        engine::VulkanWaterData wd = engine::vulkanResourceGetWaterData();
-        if (nearest && sqrtf(best) < 120.0f) {
-            wd.surfaceY[1] = nearest->waterY;
-            wd.surfaceY[2] = nearest->wx;
-            wd.surfaceY[3] = nearest->wz;
-        } else {
-            wd.surfaceY[1] = -1e5f;
-        }
-        engine::vulkanResourceSetWaterParams(&wd);
-    }
-    if (getenv("ENGINE_RIVER_BED_DEBUG")) {
-        utils::info("Azgaar river bed: %u verts, %u indices, built in %.1f ms",
-                    static_cast<u32>(g_bedVertCount), static_cast<u32>(g_bedIdxCount),
-                    utils::millies() - t0);
-    }
+    engine::vulkanResourceSetWaterParams(&wd);
+
     if (getenv("ENGINE_RIVER_DIAG")) {
-        float best = 1e30f;
-        const RiverHashPoint* nearest = nullptr;
-        for (const RiverHashPoint& p : g_hashPts) {
-            float dx = p.wx - anchorX, dz = p.wz - anchorZ;
-            float d2 = dx * dx + dz * dz;
-            if (d2 < best) { best = d2; nearest = &p; }
-        }
+        engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
         if (nearest) {
             float wx = nearest->wx, wz = nearest->wz;
             float exact = g_riverGroundAt ? g_riverGroundAt(g_riverGroundUserData, wx, wz) : 0.0f;
@@ -1263,8 +856,6 @@ void azgaarRiversInit(const AzgaarWorld* world,
     growVerts(static_cast<size_t>(totalVerts));
     growIndices(idxNeed);
     growHash(static_cast<size_t>(totalHashPts));
-    g_bedVerts.clear();
-    g_bedIndices.clear();
 
     u32 riverWithGeom = 0;
     for (u32 i = 0; i < world->riverCount; ++i) {
@@ -1279,8 +870,7 @@ void azgaarRiversInit(const AzgaarWorld* world,
         u32 n = resampleRiver(world, r, &g_centerlines[i], smp.data(), samples, groundAt, groundUserData);
         if (n < 2u) continue;
 
-        // Publish the ribbon's water surface (arc length -> height) so the
-        // river-bed corridor's wet band follows the rendered waterline.
+        // Publish the ribbon's water surface (arc length -> height).
         {
             RiverCenterlineCache& cc = g_centerlines[i];
             cc.waterS.resize(n);
@@ -1395,12 +985,7 @@ void azgaarRiversInit(const AzgaarWorld* world,
         vulkanAzgaarRiverSetMesh(g_verts.data(), static_cast<u32>(g_vertCount), g_indices.data(), static_cast<u32>(g_idxCount));
     }
 
-    // Build the near-camera high-resolution river-bed corridor.  The
-    // heightmap terrain is not active yet during loading, so this build uses
-    // the exact heightAt for the outer blend as well; the outer columns are
-    // outside the carved channel where the terrain is smooth, so the seam
-    // against the later 8 m lattice is negligible.  azgaarRiverBedUpdate
-    // rebuilds when the camera moves.
+    // Publish the shoreline damp parameters for the initial camera anchor.
     float anchorX = 0.0f, anchorZ = 0.0f;
     engine::Entity* camEntity = engine::cameraGetEntity();
     if (camEntity) {

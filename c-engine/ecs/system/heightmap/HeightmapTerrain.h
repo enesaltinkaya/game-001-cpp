@@ -36,8 +36,9 @@
 // identical border columns (watertight) and the grid matches a texel-centre
 // texture addressed as uv = (local/size) * (TEX-1)/TEX + 0.5/TEX.
 // The render lattice and physics grid use the same 256 samples (~8 m cells),
-// so the walked surface matches the rendered terrain.  River channels get a
-// separate high-resolution corridor mesh near the camera (see AzgaarRivers).
+// so the walked surface matches the rendered terrain.  River channels are
+// carved in the HeightmapSource and the water surface is rendered analytically
+// by the azgaar_river pass (no separate bed mesh).
 #define HEIGHTMAP_TEX           512
 #define HEIGHTMAP_PHYSICS_PSN   256
 

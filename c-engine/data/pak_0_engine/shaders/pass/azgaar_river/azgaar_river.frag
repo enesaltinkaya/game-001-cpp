@@ -19,11 +19,12 @@
 //   • organic noise-displaced shoreline, plus flow foam streaks in faster
 //     water
 //
-// The ribbon is a flat water plane in the carved channel.  The scene depth
-// buffer gives the real water depth (bed height) and the shoreline; the
-// analytic channel profile remains a fallback on the coarse distant lattice.
-// The water is hard-culled where the terrain is at or above the water surface,
-// so no translucent film is painted over dry banks.
+// The ribbon is a flat water plane in the carved channel.  Coverage and
+// absorption use the analytic channel profile (mirroring
+// azgaarRiverCarveDepth), so the shoreline stays smooth even though the
+// rendered bed is the coarse 8 m terrain lattice.  The pre-river scene copy
+// supplies the refracted bed colour; its depth buffer depth-occludes the
+// ribbon outside the channel.
 
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec3 inNormal;
@@ -203,30 +204,43 @@ void main() {
     float inner = clamp(hw * innerFrac, 0.0, hw);
     float carve = dep * (1.0 - smoothstep(inner, hw, abs(inCrossCoord)));
     float analyticDepth = carve - dep + inTargetDepth;
-    // Scene-resolved bed depth is authoritative where the high-resolution
-    // corridor mesh is visible; the analytic profile is only a fallback.
-    float realDepth = hasScene && sceneGround > 0.5
-        ? max(waterY - scenePos.y, 0.0)
-        : max(analyticDepth, 0.0);
-    float colorDepth = realDepth;
-
+    // Scene-resolved bed classification: true only where the visible
+    // terrain is actually below the water plane.
     bool sceneIsBed = hasScene && sceneGround > 0.5 && scenePos.y < waterY;
 
+    // The analytic carve profile is authoritative for the water footprint:
+    // the rendered terrain is the coarse 8 m lattice, which cannot resolve
+    // the carved channel, so the coarse surface can sit above the water plane
+    // inside the analytic channel.  Coverage and absorption follow the
+    // analytic profile; the scene colour only supplies the bed colour.
+    float colorDepth = max(analyticDepth, 0.0);
+
+    vec2 flowXZ  = normalize(inFlowDir.xz);
+    vec2 crossXZ = vec2(-flowXZ.y, flowXZ.x);
+
+    // A dry coarse-lattice fragment inside this river cross-section is the
+    // coarse bank poking through the analytic channel, not an occluder:
+    // overpaint it so the water surface stays smooth.  Ground outside the
+    // channel (banks, terrain between camera and river) and all non-ground
+    // geometry still depth-occlude the ribbon normally.
+    bool sceneIsChannelGround = false;
+    if (hasScene && sceneGround > 0.5 && !sceneIsBed) {
+        vec2 centerXZ = inWorldPos.xz - crossXZ * inCrossCoord;
+        vec2 d = scenePos.xz - centerXZ;
+        float sceneAcross = abs(dot(d, crossXZ));
+        float sceneAlong  = abs(dot(d, flowXZ));
+        sceneIsChannelGround = sceneAcross <= hw + 1.0 && sceneAlong <= 12.0;
+    }
+
     // ── Occlusion ────────────────────────────────────────────────────────
-    // Only submerged ground is a bed: coarse or fine terrain triangles there
-    // must not cut the water into sand bars.  Dry ground and the player still
-    // occlude the ribbon normally.
-    if (hasScene && !sceneIsBed && fragLinZ > sceneLinZ + 0.02) discard;
+    // Only submerged ground and the coarse channel ground inside the
+    // analytic footprint may be overpainted by the ribbon.  Props, the
+    // player and dry banks occlude it normally.
+    if (hasScene && !sceneIsBed && !sceneIsChannelGround && fragLinZ > sceneLinZ + 0.02) discard;
 
-    // Keep water off dry banks while allowing a thin feathered waterline.
-    if (hasScene && sceneGround > 0.5 && scenePos.y >= waterY + 0.02) discard;
-
-    // Feather the outer waterline smoothly so the shore blends into the
-    // damp bed.  Scene-resolved bed depth is authoritative for submerged
-    // ground; the analytic profile remains a fallback on distant ribbons.
-    float channelFade = sceneIsBed
-        ? smoothstep(-0.02, 0.06, realDepth)
-        : smoothstep(-0.35, 0.0, analyticDepth);
+    // Feather the outer waterline smoothly from the analytic channel profile
+    // so the shore does not follow the coarse lattice triangles.
+    float channelFade = smoothstep(-0.35, 0.0, analyticDepth);
     if (channelFade <= 0.001) discard;
 
     // ── Organic shoreline ────────────────────────────────────────────────
@@ -237,13 +251,10 @@ void main() {
     float shoreNoise = snoise(vec2(inWorldPos.xz * 0.55)) * 0.14 +
                        snoise(vec2(inWorldPos.xz * 1.70 + 5.0)) * 0.06;
     float lineProx = 1.0 - smoothstep(0.35, 1.0, colorDepth);
-    float coverageDepth = sceneIsBed ? realDepth : analyticDepth;
-    float shoreDepth = coverageDepth + shoreNoise * lineProx * (sceneIsBed ? 0.5 : 1.0);
+    float shoreDepth = colorDepth + shoreNoise * lineProx;
     if (shoreDepth <= 0.0) discard;
 
     // ── Flow-advected ripples + wind chop ────────────────────────────────
-    vec2 flowXZ  = normalize(inFlowDir.xz);
-    vec2 crossXZ = vec2(-flowXZ.y, flowXZ.x);
     vec3 T = vec3(flowXZ.x, 0.0, flowXZ.y);
     vec3 B = vec3(crossXZ.x, 0.0, crossXZ.y);
 
@@ -420,6 +431,11 @@ void main() {
     vec2 refractionOffset = clamp(gradXZ * (0.0018 / max(colorDepth, 0.45)),
                                   vec2(-0.008), vec2(0.008));
     vec2 refractionUV = clamp(screenUV + refractionOffset, vec2(0.001), vec2(0.999));
+    // The bed colour always comes from the visible scene: where the coarse
+    // terrain sits above the water plane inside the analytic channel it is
+    // still the ground under the water plane, so sampling it keeps the
+    // overpainted channel continuous with the submerged bed instead of
+    // cutting along the coarse lattice triangles.
     vec3 refractedScene = texture(
         sampler2D(textures[nonuniformEXT(pc.sceneColorIndex)], samplers[SAMPLER_LINEAR]),
         refractionUV).rgb;
@@ -436,7 +452,7 @@ void main() {
     surfaceColor *= 0.94 + 0.12 * smoothstep(-0.02, 0.02, hC);
 
     // Fade to zero over a soft band at the waterline so the shore blends into
-    // the damp bed instead of ending on the corridor grid's triangle edges.
+    // the damp bed instead of ending on a hard ribbon boundary.
     float shoreFade = smoothstep(0.0, 0.12, shoreDepth) * channelFade;
     vec3 finalColor = mix(refractedScene, surfaceColor, shoreFade);
     finalColor = mix(finalColor, foamLit, foam * shoreFade);

@@ -29,10 +29,9 @@ void azgaarRiversInit(const AzgaarWorld* world,
                       float (*groundAt)(void* userData, float wx, float wz) = nullptr,
                       void* groundUserData = nullptr);
 
-// Rebuild the high-resolution river-bed corridor around (anchorX, anchorZ)
-// when the camera has moved far enough (or when the heightmap terrain first
-// becomes active).  Called from the streaming system each frame; cheap when
-// the anchor has not moved.
+// Refresh the shoreline damp parameters (nearest river point to the camera)
+// published to the heightmap terrain shader.  Called from the streaming
+// system each frame; cheap when the anchor has not moved.
 void azgaarRiverBedUpdate(float anchorX, float anchorZ);
 
 // Rebuild the high-resolution river-channel mask sampled by the grass pass

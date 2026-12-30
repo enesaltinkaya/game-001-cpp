@@ -16,8 +16,6 @@
 
 layout(location = 0) in vec3 inNormal;
 layout(location = 1) in vec3 inWorldPos;
-layout(location = 2) in float inWetness;
-layout(location = 3) in float inWaterY;
 
 layout(location = 0) out vec4 outColor;     // scene color (HDR, R16G16B16A16)
 layout(location = 1) out vec2 outNormal;    // oct-encoded world normal (R16G16)
@@ -35,8 +33,7 @@ layout(push_constant, std430) uniform HeightmapPC {
 } pc;
 
 // set1/binding0 is the tile's R32F height texture (bound for the coarse
-// lattice pipes; nothing in this shader samples it any more — the river
-// corridor mesh replaces the coarse lattice inside the channel).
+// lattice pipes; nothing in this shader samples it any more).
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
@@ -129,12 +126,6 @@ float turfGrainFaded(vec2 p, float dpx, float dpy) {
 }
 
 void main() {
-    // River-corridor pipe marks itself via pc.flags.x == 0 (heightScale is
-    // unused by this shader).  At the outer margin and run ends its blend
-    // fades to 0: discard those fragments so the coarse lattice underneath
-    // stays visible with no z-fighting or shading seam.
-    if (pc.flags.x < 0.5 && inWetness <= 0.001) discard;
-
     vec3 geometryNormal = normalize(inNormal);
     if (!gl_FrontFacing) geometryNormal = -geometryNormal;
 
@@ -143,25 +134,14 @@ void main() {
     vec3 V = normalize(sceneBuffer.cameras[0].position.xyz - fragPos);
 
     // Ground material: the shared surface chain (see terrain_surface.shader).
-    // River-corridor vertices carry the corridor blend in wetness (0 on the
-    // plain terrain lattice, fading to 0 at the outer seam and run ends) and
-    // the river's water surface height; resolve the submerged fraction per
-    // pixel from the fragment's world height so the wet shoreline is smooth
-    // instead of following the corridor grid's triangle rows.
-    float corridor = clamp(inWetness, 0.0, 1.0);
-    // Confine the dark wet-bed shading to just below the waterline so the
-    // coarse bank above it is never painted into dark triangular wedges.
-    float wet      = smoothstep(-0.35, 0.35, inWaterY - fragPos.y) * corridor;
-
-    TerrainSurface surface = terrainSurface(fragPos, geometryNormal, gl_FrontFacing, corridor);
+    TerrainSurface surface = terrainSurface(fragPos, geometryNormal, gl_FrontFacing, 0.0);
     vec3 baseColor         = surface.albedo;
     float roughness        = surface.roughness;
     vec3 N                 = surface.normal;
 
-    // Near-camera river bank damp fringe: at grazing angles the high-res
-    // corridor wet margin can be hidden behind the near bank rim, so darken
-    // the visible bank around the nearest river centerline; surfaceY.y is
-    // -1e5 when no river is near and surfaceY.zw is that centerline point.
+    // Near-camera river bank damp fringe: darken the visible bank around the
+    // nearest river centerline; surfaceY.y is -1e5 when no river is near and
+    // surfaceY.zw is that centerline point.
     float localWaterY = sceneBuffer.water.surfaceY.y;
     if (localWaterY > -1000.0 &&
         length(sceneBuffer.cameras[0].position.xyz - fragPos) < 90.0 &&
@@ -170,47 +150,6 @@ void main() {
         float bankDamp  = smoothstep(-1.30, -0.20, above) *
                           (1.0 - smoothstep(-0.20, 0.25, above)) * 0.85;
         baseColor = mix(baseColor, baseColor * vec3(0.42, 0.37, 0.30), bankDamp);
-    }
-
-    // A narrow riparian fringe keeps the river from looking like a canal cut
-    // through uniform biome sand.  It is strongest just above the waterline
-    // and fades into the ordinary bank material a few metres inland.
-    float bankHeight = fragPos.y - inWaterY;
-    float riparian = corridor * smoothstep(-0.05, 0.35, bankHeight) *
-                     (1.0 - smoothstep(1.4, 3.8, bankHeight));
-    if (riparian > 0.001) {
-        float bankNoise = 0.5 + 0.5 * terrainMicroNoise(fragPos.xz / 2.7 + 12.4);
-        vec3 riparianColor = mix(vec3(0.10, 0.14, 0.055),
-                                 baseColor * vec3(0.58, 0.82, 0.42), 0.62);
-        riparianColor *= 0.82 + 0.30 * bankNoise;
-        baseColor = mix(baseColor, riparianColor, riparian * 0.58);
-        roughness = mix(roughness, 0.82, riparian * 0.45);
-        surface.grassMask = max(surface.grassMask, riparian * 0.65);
-    }
-
-    // River-bed corridor material: wet gravel/sand.  wet is 1 on the carved
-    // channel bed and fades to 0 on the banks.  Keep the geometry normal (no
-    // grass normal bump) and darken the albedo so the bed reads as wet river
-    // substrate through the translucent water.  Two pebble scales provide
-    // close-up gravel grain without adding another texture or draw pass.
-    if (wet > 0.001) {
-        vec2 bedUV = fragPos.xz * (TERRAIN_GRASS_TILE * 2.5);
-        vec3 gravel = sceneBuffer.terrain.sandAlbedoIndex != 0u
-            ? texture(sampler2D(textures[nonuniformEXT(sceneBuffer.terrain.sandAlbedoIndex)],
-                                samplers[SAMPLER_LINEAR]), bedUV).rgb
-            : TERRAIN_FALLBACK_SAND_COLOR;
-        float pebbleFine = terrainMicroNoise(fragPos.xz / 0.38 + 19.1);
-        float pebbleMid  = terrainMicroNoise(fragPos.xz / 1.15 + 5.3);
-        float pebble = 0.5 + 0.5 * (0.55 * pebbleFine + 0.45 * pebbleMid);
-        vec3 wetColor = mix(gravel * vec3(0.38, 0.34, 0.27), vec3(0.09, 0.08, 0.06), 0.55);
-        wetColor *= 0.72 + 0.48 * pebble;
-        wetColor = mix(wetColor, wetColor * vec3(0.72, 0.80, 0.68),
-                       smoothstep(0.10, 0.80, pebbleMid) * 0.25);
-        baseColor = mix(baseColor, wetColor, wet * 0.90);
-        roughness = mix(roughness, 0.24 + 0.16 * pebble, wet * 0.90);
-        N = terrainSafeNormalize(mix(N, geometryNormal, wet * 0.90), geometryNormal);
-        N = terrainSafeNormalize(N + vec3(pebbleFine, 0.0, pebbleMid) * (0.10 * wet),
-                                 geometryNormal);
     }
 
     // Micro-band roughness: perturb the shading normal with the 4-16 m value
@@ -313,10 +252,6 @@ void main() {
     float contactShadow = sampleContactShadow();
     vec3 shadow         = shadowFull.rgb * contactShadow;
     float cascadeShadow = shadowFull.a;
-    // Corridor bed vertices sit below the coarse shadow caster; keep their
-    // self-shadow suppressed so wet bank margins do not turn into dark
-    // triangular patches (rock/tree shadows still land on the water surface).
-    if (pc.flags.x < 0.5) shadow = max(shadow, vec3(0.85));
 
     vec3 Lo = (kD * baseColor / PI + specular) * lightColor * NdotL * shadow;
 
@@ -406,11 +341,6 @@ void main() {
     }
 
     if (pc.flags.z != 0.0) color = vec3(1.0, 0.0, 0.0);
-    if (pc.flags.z != 0.0) {
-        // Debug: corridor wetness ramp (red = wet, green = dry).
-        outColor = vec4(clamp(inWetness, 0.0, 1.0), clamp(1.0 - inWetness, 0.0, 1.0), 0.0, 1.0);
-        return;
-    }
 
     if (any(isnan(color)) || any(isinf(color))) color = vec3(0.0);
     color = clamp(color, vec3(0.0), vec3(65504.0));

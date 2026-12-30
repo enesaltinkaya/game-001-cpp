@@ -739,8 +739,7 @@ float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz) {
         // Rounded channel: a broad flat-ish bed with a gentler bank
         // transition than the old 18%-of-half-width wall.  Wider rivers get
         // a proportionally wider bank slope.  The 8 m terrain grid resolves
-        // the banks, and the high-resolution river corridor mesh resolves the
-        // bed shape at sub-metre spacing near the camera.
+        // the banks; the water pass renders the channel profile analytically.
         float innerFrac = 0.55f + 0.10f * fminf(w / 40.0f, 1.0f) + 0.06f * bankNoise;
         float inner = hw * innerFrac;
         if (inner < 0.0f) inner = 0.0f;

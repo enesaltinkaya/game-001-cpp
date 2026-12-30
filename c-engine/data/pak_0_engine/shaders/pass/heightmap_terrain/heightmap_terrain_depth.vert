@@ -24,13 +24,10 @@ layout(push_constant, std430) uniform HeightmapPC {
 
 layout(location = 0) in vec3 inPos;
 layout(location = 1) in vec3 inNormal;
-layout(location = 2) in float inWetness;
-layout(location = 3) in float inWaterY;
 
 layout(location = 0) out vec4 outClipCurrent;
 layout(location = 1) out vec3 outViewNormal;
 layout(location = 2) out vec4 outClipPrev;
-layout(location = 3) out float outWetness;
 
 void main() {
     vec4 worldPos4 = vec4(inPos, 1.0);
@@ -38,5 +35,4 @@ void main() {
     outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitter * worldPos4;
     outClipPrev    = sceneBuffer.cameras[0].prevViewProjectionNoJitter * worldPos4;
     outViewNormal  = normalize((sceneBuffer.cameras[0].view * vec4(inNormal, 0.0)).xyz);
-    outWetness     = inWetness;
 }

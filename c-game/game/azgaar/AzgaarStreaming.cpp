@@ -59,9 +59,9 @@ void AzgaarStreamingSystem::update() {
 
     if (!streamWorld) return;
 
-    // Keep the near-camera high-resolution river-bed corridor centred on the
-    // active camera.  azgaarRiverBedUpdate is a no-op until the camera has
-    // moved AZGAAR_RIVER_BED_REBUILD_M, so this is cheap per frame.
+    // Refresh the near-camera river shoreline damp parameters.
+    // azgaarRiverBedUpdate is a no-op until the camera has moved
+    // AZGAAR_RIVER_SHORE_REBUILD_M, so this is cheap per frame.
     engine::Entity* camEntity = engine::cameraGetEntity();
     if (camEntity) {
         engine::Transform* t = getComponent(camEntity->scene, engine::Transform, camEntity->id);
