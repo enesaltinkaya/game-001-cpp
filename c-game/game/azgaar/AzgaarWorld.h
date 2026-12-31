@@ -20,17 +20,6 @@ struct AzgaarCell {
     float prec;     // 0..100
     float coast;    // cell units, see above
     u32   feature;  // waterbody / landmass id
-    std::vector<u32>  vertices;
-    u32               vertexCount;
-    std::vector<u32>  neighbors;
-    u32               neighborCount;
-};
-
-struct AzgaarVertex {
-    float x;
-    float y;
-    u32*  cells;
-    u32   cellCount;
 };
 
 struct AzgaarCellGrid {
@@ -221,7 +210,6 @@ struct AzgaarMarker {
 struct AzgaarWorld {
     utils::String jsonData;
     std::vector<AzgaarCell>   cells;
-    std::vector<AzgaarVertex> vertices;
     AzgaarCellGrid            cellGrid;
     std::vector<float>        heightGrid;
     u32    heightGridWidth;
@@ -267,8 +255,6 @@ struct AzgaarWorld {
     // the height settings and shared by all natural-height samples.
     float heightCoastBaseMeters;
     u32    cellCount;
-    u32    gridVertexCount;
-    u32    vertexCount;
     std::vector<AzgaarSettlement> settlements; // section 15 (workstream D)
     u32    settlementCount;
     u32    routeCount;

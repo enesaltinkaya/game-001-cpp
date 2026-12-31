@@ -1,5 +1,4 @@
 #include "azgaar/AzgaarWorld.h"
-#include "azgaar/Delaunator.h"
 #include <jansson.h>
 #include <math.h>
 #include <ctype.h>
@@ -1561,11 +1560,8 @@ void azgaarWorldSampleZone(const AzgaarWorld* world,
 // ===================== .map (native Azgaar save) loading =====================
 //
 // Azgaar's native ".map" save is a text format: pipe-delimited lines joined by
-// CRLF.  Crucially, the grid stores the point positions and per-cell scalar
-// arrays (height, biome, ...) but NOT the Voronoi vertices / cell adjacency -
-// FMG recomputes those on load from a Delaunay triangulation of the points.
-// We do the same here so a .map yields the same AzgaarWorld structure as the
-// JSON export path above.
+// CRLF. The loader retains the point positions and scalar arrays needed by the
+// heightmap/climate grids and the nearest-cell spatial index.
 
 // Returns a pointer (within `data`) and length of the k-th CRLF-delimited line.
 static const char* azgaarMapSection(const char* data, u32 size, u32 index, u32* outLen) {
@@ -1904,206 +1900,6 @@ std::vector<u8> azgaarWorldPackBiomeColorTexture(const AzgaarWorld* world, u32* 
     if (outWidth) *outWidth = w;
     if (outHeight) *outHeight = h;
     return px;
-}
-
-// Next half-edge inside the same triangle (delaunator convention).
-[[maybe_unused]]
-static inline u32 delHalfNext(u32 e) {
-    return e % 3u == 2u ? e - 2u : e + 1u;
-}
-
-// Voronoi vertex = Delaunay triangle circumcenter (matches voronoi.ts).
-[[maybe_unused]]
-static void voronoiCircumcenter(double ax,
-                                double ay,
-                                double bx,
-                                double by,
-                                double cx,
-                                double cy,
-                                double* outX,
-                                double* outY) {
-    double dx = bx - ax, dy = by - ay;
-    double ex = cx - ax, ey = cy - ay;
-    double bl    = dx * dx + dy * dy;
-    double cl    = ex * ex + ey * ey;
-    double denom = dx * ey - dy * ex;
-    if (fabs(denom) < DBL_MIN) {
-        *outX = ax;
-        *outY = ay;
-        return;
-    }
-    double d = 0.5 / denom;
-    *outX    = ax + (ey * bl - dy * cl) * d;
-    *outY    = ay + (dx * cl - ex * bl) * d;
-}
-
-// Reconstruct the Voronoi mesh from the already-loaded grid points:
-//   - world->cells[p].vertices[]   ordered ring of Voronoi-vertex indices
-//                                  around cell p (the cell polygon)
-//   - world->cells[p].neighbors[]  adjacent cell indices
-//   - world->vertices[t]           circumcenter of Delaunay triangle t,
-//                                  with .cells[] = the 3 cells meeting there
-//
-// Cell positions/heights are already filled by the caller and are preserved —
-// only adjacency + Voronoi vertices are derived here.  This is what the
-// flat-cell terrain renderer walks to emit one watertight polygon per cell.
-// ── Voronoi by half-plane intersection ─────────────────────────────────
-// The previous implementation derived cells from the in-tree Delaunator
-// port, but that port produces invalid (non-Delaunay) triangles for this
-// point set, which made cell polygons span huge distances and overlap each
-// other.  Instead we compute each cell's polygon directly: a Voronoi cell is
-// the set of points closer to its site than to any other site, i.e. the
-// intersection of half-planes bounded by the perpendicular bisectors with
-// its neighbours.  This is exact, non-overlapping by construction, and needs
-// only the (already correct) spatial hash to enumerate each cell's nearby
-// sites — no Delaunay at all.
-//
-// For each cell p we start from a box around its site and Sutherland–Hodgman
-// clip it against every neighbour site within a few buckets.  The resulting
-// polygon vertices are stored in world->vertices (one contiguous run per
-// cell; not shared between cells) and referenced by cell->vertices[], which
-// is exactly what the flat-cell terrain renderer consumes.
-
-struct VoroPt {
-    float x, y;
-};
-
-#define VORO_MAX_VERTS 64u
-
-// Clip polygon (in-place) to the half-plane of points closer to site S than
-// to site Q: keep points X where dot(X - mid, Q - S) <= 0, mid = (S+Q)/2.
-static u32 voroClipByBisector(VoroPt* poly, u32 n, float sx, float sy, float qx, float qy) {
-    if (n == 0u) return 0u;
-    float mx = (sx + qx) * 0.5f;
-    float my = (sy + qy) * 0.5f;
-    float nx = qx - sx;
-    float ny = qy - sy;
-    VoroPt out[VORO_MAX_VERTS + 1u];
-    u32 m = 0u;
-    for (u32 i = 0u; i < n; i++) {
-        VoroPt a = poly[i];
-        VoroPt b = poly[(i + 1u) % n];
-        float da = (a.x - mx) * nx + (a.y - my) * ny;
-        float db = (b.x - mx) * nx + (b.y - my) * ny;
-        bool aIn = da <= 0.0f;
-        bool bIn = db <= 0.0f;
-        if (aIn) {
-            if (m < (VORO_MAX_VERTS + 1u)) out[m++] = a;
-            if (!bIn) {
-                float t   = da / (da - db);
-                VoroPt ip = {a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)};
-                if (m < (VORO_MAX_VERTS + 1u)) out[m++] = ip;
-            }
-        } else if (bIn) {
-            float t   = da / (da - db);
-            VoroPt ip = {a.x + t * (b.x - a.x), a.y + t * (b.y - a.y)};
-            if (m < (VORO_MAX_VERTS + 1u)) out[m++] = ip;
-        }
-    }
-    if (m > VORO_MAX_VERTS) m = VORO_MAX_VERTS;
-    for (u32 i = 0u; i < m; i++) poly[i] = out[i];
-    return m;
-}
-
-struct AzgaarVoronoiJob {
-    AzgaarWorld* world;
-    std::vector<std::vector<VoroPt>>* cellPoly;
-    u32 begin;
-    u32 end;
-};
-
-static void azgaarVoronoiJobFn(void* userData) {
-    AzgaarVoronoiJob* job = static_cast<AzgaarVoronoiJob*>(userData);
-    AzgaarWorld* world    = job->world;
-    const AzgaarCellGrid* g = &world->cellGrid;
-    const float spacing     = g->bucketSize;
-    // Start box half-extent: a few spacings — large enough to contain the cell
-    // after clipping, small enough to stay cheap.
-    const float boxR = spacing * 3.0f;
-    // Neighbour search radius in buckets. 3 buckets (~3 spacings) is plenty:
-    // a cell's true Voronoi neighbours are within ~1 spacing.
-    const i32 bucketRadius = 3;
-
-    for (u32 p = job->begin; p < job->end; p++) {
-        float sx = world->cells[p].x;
-        float sy = world->cells[p].y;
-        i32 bcx  = static_cast<i32>(sx * g->invBucketSize);
-        i32 bcy  = static_cast<i32>(sy * g->invBucketSize);
-
-        VoroPt poly[VORO_MAX_VERTS];
-        u32 n   = 4u;
-        poly[0] = VoroPt{sx - boxR, sy - boxR};
-        poly[1] = VoroPt{sx + boxR, sy - boxR};
-        poly[2] = VoroPt{sx + boxR, sy + boxR};
-        poly[3] = VoroPt{sx - boxR, sy + boxR};
-
-        for (i32 dy = -bucketRadius; dy <= bucketRadius; dy++) {
-            for (i32 dx = -bucketRadius; dx <= bucketRadius; dx++) {
-                i32 bx = bcx + dx, by = bcy + dy;
-                if (bx < 0 || bx >= static_cast<i32>(g->cols) || by < 0 || by >= static_cast<i32>(g->rows)) continue;
-                u32 b = static_cast<u32>(by) * g->cols + static_cast<u32>(bx);
-                u32 s = g->bucketStart[b];
-                u32 e = (b + 1u < (g->cols * g->rows)) ? g->bucketStart[b + 1u] : world->cellCount;
-                for (u32 k = s; k < e; k++) {
-                    u32 q = g->bucketCells[k];
-                    if (q == p) continue;
-                    n = voroClipByBisector(poly, n, sx, sy, world->cells[q].x, world->cells[q].y);
-                    if (n == 0u) break;
-                }
-                if (n == 0u) break;
-            }
-            if (n == 0u) break;
-        }
-
-        if (n < 3u) continue;  // degenerate / fully clipped (shouldn't happen)
-        for (u32 k = 0u; k < n; k++) (*job->cellPoly)[p].push_back(poly[k]);
-        world->cells[p].neighborCount = 0u;  // neighbours unused by the plate renderer
-    }
-}
-
-static bool azgaarWorldBuildVoronoi(AzgaarWorld* world) {
-    if (world->cells.empty() || world->cellCount == 0u) return false;
-    if (world->cellGrid.bucketSize <= 0.0f) return false;  // needs buildCellGrid first
-
-    // First pass: compute each cell's polygon vertex count so we can allocate
-    // a contiguous world->vertices run per cell. Each job owns a disjoint
-    // range of cells and writes only that range's polygon/metadata.
-    std::vector<std::vector<VoroPt>> cellPoly(world->cellCount);
-    const u32 jobCount = std::min(world->cellCount, static_cast<u32>(std::max(1, utils::numberOfCores() - 1)));
-    std::vector<AzgaarVoronoiJob> jobs(jobCount);
-    for (u32 j = 0u; j < jobCount; ++j) {
-        jobs[j] = {.world = world,
-                   .cellPoly = &cellPoly,
-                   .begin = static_cast<u32>((static_cast<size_t>(world->cellCount) * j) / jobCount),
-                   .end = static_cast<u32>((static_cast<size_t>(world->cellCount) * (j + 1u)) / jobCount)};
-        utils::threadPoolAddWork(nullptr, azgaarVoronoiJobFn, &jobs[j]);
-    }
-    utils::threadPoolWait(nullptr);
-
-    // Commit: give each cell a contiguous run of world->vertices and an index
-    // list (cell->vertices[]) pointing into it.  Vertices are NOT shared
-    // between cells (half-plane polygons meet at shared edges but emit their
-    // own copies), which is exactly what the per-plate renderer expects.
-    u32 totalVerts = 0u;
-    for (u32 p = 0u; p < world->cellCount; p++) totalVerts += static_cast<i32>(cellPoly[p].size());
-    world->gridVertexCount = totalVerts;
-    world->vertices.resize(totalVerts ? totalVerts : 1u);
-
-    u32 cursor = 0u;
-    for (u32 p = 0u; p < world->cellCount; p++) {
-        u32 vc = static_cast<i32>(cellPoly[p].size());
-        if (vc == 0u) continue;
-        world->cells[p].vertexCount = vc;
-        world->cells[p].vertices.resize(vc);
-        for (u32 k = 0u; k < vc; k++) {
-            world->vertices[cursor]     = AzgaarVertex{};
-            world->vertices[cursor].x   = cellPoly[p][k].x;
-            world->vertices[cursor].y   = cellPoly[p][k].y;
-            world->cells[p].vertices[k] = cursor;
-            cursor++;
-        }
-    }
-    return true;
 }
 
 // Generic separable-Gaussian low-pass over a float grid (clamped edges).
@@ -2587,8 +2383,7 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     }
 
     // Allocate cells and fill their positions + heights (biome is not stored
-    // per grid cell in .map).  The Voronoi mesh (cell polygons + shared
-    // vertices) is derived from the positions below.
+    // per grid cell in .map).
     world->cellCount = pointCount;
     world->cells.resize(pointCount);
 
@@ -2699,16 +2494,8 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     }
     json_decref(grid);
 
-    // Build the spatial hash of cell sites first — the Voronoi builder uses
-    // it to find each cell's neighbours for half-plane intersection.
+    // Build the spatial hash used by nearest-cell height/climate sampling.
     buildCellGrid(world);
-
-    // Derive each cell's Voronoi polygon by half-plane intersection against
-    // its nearby sites (exact, non-overlapping by construction).  The polygon
-    // vertices are stored in world->vertices and referenced by cell->vertices.
-    if (!azgaarWorldBuildVoronoi(world)) {
-        utils::warn("Azgaar .map Voronoi build failed; terrain will be empty");
-    }
 
     // Height grid — rasterize each cell into a full-resolution grid at map pixel
     // dimensions (e.g. 1920x993).  For each pixel, find the nearest cell using
@@ -2881,7 +2668,7 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
 
     utils::info(
         "Azgaar .map loaded: %s %.0fx%.0f px, %.3f %s/px (%.1f m/px), height=%s exponent=%.2f, "
-        "cells=%u vertices=%u routes=%u rivers=%u settlements=%u",
+        "cells=%u routes=%u rivers=%u settlements=%u",
         world->mapName,
         world->widthPx,
         world->heightPx,
@@ -2891,7 +2678,6 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
         world->heightUnit,
         world->heightExponent,
         world->cellCount,
-        world->gridVertexCount,
         world->routeCount,
         world->riverCount,
         world->settlementCount);
@@ -2908,7 +2694,6 @@ void azgaarWorldDestroy(AzgaarWorld* world) {
         utils::stringDestroy(&world->jsonData);
     }
     world->cells.clear();
-    world->vertices.clear();
     world->cellGrid = AzgaarCellGrid{};
     world->heightGrid.clear();
     world->biomeColorGrid.clear();

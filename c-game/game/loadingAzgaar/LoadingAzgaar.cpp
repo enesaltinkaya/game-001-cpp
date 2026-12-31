@@ -107,6 +107,7 @@ static bool riverPublished = false;
 static bool terrainEffectsInitialized = false;
 
 static void azgaarRiverBuildJoin(void);
+static void azgaarRiverBuildStart(void);
 
 static void loadingAzgaarRefreshText(void) {
     snprintf(stageTextBuf, sizeof(stageTextBuf), "%s", stageTexts[loadStage]);
@@ -456,6 +457,10 @@ static void loadingAzgaarStartLoad(void* _) {
     // plateau) so buildings sit flush with the rendered terrain.
     azgaarSettlementsInit(&azgaarWorld, azgaarHeightmapSrc.vtable.heightAt, &azgaarHeightmapSrc);
 
+    // The river worker only reads the finalized world and height source. Start
+    // it now so climate uploads and road setup overlap its resampling work.
+    azgaarRiverBuildStart();
+
     // Climate textures + terrain climate state (biome tint / snow / beach)
     // before any terrain tile renders.
     azgaarClimateUpload(&azgaarWorld);
@@ -496,6 +501,10 @@ static void loadingAzgaarStartLoad(void* _) {
     loadSpawnZ        = spawnZ;
     loadCenterTileX   = centerTileX;
     loadCenterTileZ   = centerTileZ;
+
+    // Queue the initial window now; its dedicated builder runs while road
+    // decals and the animation/player scenes finish loading.
+    engine::heightmapTerrainUpdateWindow(&loadHeightmap, spawnX, spawnZ);
     azgaarRoadDecalsBuild(&azgaarWorld);
 
     loadStage = AZGAAR_LOAD_STAGE_TERRAIN;
@@ -628,7 +637,6 @@ void LoadingAzgaarSystem::update() {
         // point. Generation queues the center tile first, so the center being
         // ready is the earliest useful gate.
         engine::heightmapTerrainUpdateWindow(&loadHeightmap, loadSpawnX, loadSpawnZ);
-        if (!riverBuildStarted && !riverPublished) azgaarRiverBuildStart();
 
         engine::HeightmapTile* centerTile = engine::heightmapTerrainGetTile(&loadHeightmap, loadCenterTileX, loadCenterTileZ);
         if (centerTile && centerTile->state == engine::HEIGHTMAP_TILE_READY) {
