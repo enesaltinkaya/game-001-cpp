@@ -9,6 +9,7 @@
 #include "renderer/vulkan/pass/azgaar_river/VulkanAzgaarRiverPass.h"
 #include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
 #include "renderer/vulkan/resources/VulkanResourceManager.h"
+#include "thread/Thread.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -505,6 +506,27 @@ static u32 resampleRiver(const AzgaarWorld* world, const AzgaarRiver* r,
     return nSamples;
 }
 
+struct RiverResampleJob {
+    const AzgaarWorld* world;
+    const AzgaarRiver* river;
+    const RiverCenterlineCache* centerline;
+    std::vector<RiverSample>* samples;
+    u32* sampleCount;
+    float (*groundAt)(void* userData, float wx, float wz);
+    void* groundUserData;
+};
+
+static void runRiverResampleJob(void* userData) {
+    RiverResampleJob* job = static_cast<RiverResampleJob*>(userData);
+    *job->sampleCount = resampleRiver(job->world,
+                                      job->river,
+                                      job->centerline,
+                                      job->samples->data(),
+                                      static_cast<u32>(job->samples->size()),
+                                      job->groundAt,
+                                      job->groundUserData);
+}
+
 // ── Spatial hash build (10 m buckets, sparse) ──────────────────────────
 // Compute each point's bucket key once, dedup into g_bucketKeys, count per
 // distinct bucket, prefix-sum for g_bucketStart, and scatter g_hashPts into
@@ -782,6 +804,35 @@ void azgaarRiversInit(const AzgaarWorld* world,
     growIndices(idxNeed);
     growHash(static_cast<size_t>(totalHashPts));
 
+    // Each river is independent and only reads the immutable world/source
+    // data. Resample them concurrently, then assemble the buffers below in
+    // river order so the generated mesh and hash remain deterministic.
+    std::vector<std::vector<RiverSample>> riverSamples(world->riverCount);
+    std::vector<u32> resampledCounts(world->riverCount, 0u);
+    std::vector<RiverResampleJob> resampleJobs;
+    resampleJobs.reserve(world->riverCount);
+    for (u32 i = 0; i < world->riverCount; ++i) {
+        const AzgaarRiver* r = &world->rivers[i];
+        u32 samples = sampleCounts[i];
+        if (r->pointCount < 2u || samples < 2u) continue;
+        riverSamples[i].resize(samples);
+        resampleJobs.push_back(RiverResampleJob{
+            .world = world,
+            .river = r,
+            .centerline = &g_centerlines[i],
+            .samples = &riverSamples[i],
+            .sampleCount = &resampledCounts[i],
+            .groundAt = groundAt,
+            .groundUserData = groundUserData,
+        });
+    }
+    if (!resampleJobs.empty()) {
+        for (RiverResampleJob& job : resampleJobs) {
+            utils::threadPoolAddWork(nullptr, runRiverResampleJob, &job);
+        }
+        utils::threadPoolWait(nullptr);
+    }
+
     u32 riverWithGeom = 0;
     for (u32 i = 0; i < world->riverCount; ++i) {
         const AzgaarRiver* r = &world->rivers[i];
@@ -791,8 +842,8 @@ void azgaarRiversInit(const AzgaarWorld* world,
 
         float flowFactor = maxDischarge > 0.0f ? r->discharge / maxDischarge : 0.0f;
 
-        std::vector<RiverSample> smp(samples);
-        u32 n = resampleRiver(world, r, &g_centerlines[i], smp.data(), samples, groundAt, groundUserData);
+        RiverSample* smp = riverSamples[i].data();
+        u32 n = resampledCounts[i];
         if (n < 2u) continue;
 
         // Publish the ribbon's water surface (arc length -> height).
@@ -815,7 +866,7 @@ void azgaarRiversInit(const AzgaarWorld* world,
             RiverSample* s = &smp[k];
             // Miter-limited perpendicular offset; see riverRibbonMiterAt.
             float px, pz;
-            riverRibbonMiterAt(smp.data(), k, n, &px, &pz);
+            riverRibbonMiterAt(smp, k, n, &px, &pz);
             float halfW = s->ribbonWidthM * 0.5f;
             // The ribbon carries the channel cross-section parameters the
             // fragment shader needs to rebuild a smooth depth profile far
