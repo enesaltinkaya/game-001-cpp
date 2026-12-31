@@ -67,6 +67,18 @@ vec4 proceduralRoad(vec2 uv, vec2 uvScale) {
     return vec4(1.0, 1.0, 1.0, edge * broken);
 }
 
+// R is the river ribbon/channel coverage in the shared near-field mask.
+float roadRiverCoverage(vec2 worldXZ) {
+    uint maskIndex = sceneBuffer.riverWetness.maskIndex;
+    if (maskIndex == 0xFFFFFFFFu) return 0.0;
+    vec4 bounds = sceneBuffer.riverWetness.bounds;
+    if (bounds.z <= 0.0 || bounds.w <= 0.0) return 0.0;
+    vec2 uv = (worldXZ - bounds.xy) / bounds.zw;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 0.0;
+    return texture(sampler2D(textures[nonuniformEXT(maskIndex)],
+                             samplers[SAMPLER_CLAMP_LINEAR]), uv).r;
+}
+
 mat3 roadTangentFrame(vec3 geomNormal, mat4 model) {
     vec3 N = normalize(geomNormal);
     vec3 T = mat3(model) * vec3(1.0, 0.0, 0.0);
@@ -193,6 +205,10 @@ void main() {
         if (clipXZ.y + eps < d.params3.x * clipXZ.x + d.params3.y) discard;
         if (clipXZ.y - eps > d.params3.z * clipXZ.x + d.params3.w) discard;
     }
+
+    // The road layer is composited over the scene, so depth testing alone
+    // cannot keep it out of the river (or off a bridge deck).
+    if (roadDecal && roadRiverCoverage(worldPos.xz) > 0.5) discard;
 
     vec3 worldN = vec3(0.0, 1.0, 0.0);
     if (pc.normalsIndex != 0xffffffffu) {

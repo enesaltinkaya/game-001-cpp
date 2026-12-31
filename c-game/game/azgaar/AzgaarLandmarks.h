@@ -14,8 +14,8 @@
  *   - ruins: a small deterministic cluster of half-buried broken columns
  *     and arches,
  *   - mines: timber headframe + rock pile,
- *   - bridges: one plank-bridge instance spanning the river at the marker
- *     cell (span from the river hash; requires rivers to be enabled),
+ *   - bridges: authored marker bridges plus automatic plank bridges at
+ *     route/river centerline intersections (requires rivers to be enabled),
  *   - hot-springs / water-sources: small round pool decals (steam skipped),
  *   - sacred-forests: no mesh — a 300 m vegetation density x3 disc queried
  *     by the props scatter via azgaarLandmarksForestBoost.
@@ -28,8 +28,8 @@
  * so regeneration after streaming is bit-identical.
  */
 
-// Generate the landmark instances for the whole map (filters world->markers
-// by kind) and upload them to the pass' landmark slot.  Must run AFTER
+// Generate authored landmark instances and automatic route/river bridges for
+// the whole map, then upload them to the pass' landmark slot.  Must run AFTER
 // azgaarRiversInit (bridges query the river hash).  `groundAt` is the
 // heightmap source' exact heightAt callback (same contract as
 // azgaarSettlementsInit).  No-op when disabled or markerless.

@@ -1,9 +1,11 @@
 #include "azgaar/AzgaarLandmarks.h"
 #include "azgaar/AzgaarProps.h"
+#include "azgaar/AzgaarRoadCorridor.h"
 #include "azgaar/AzgaarRivers.h"
 #include "azgaar/AzgaarWorld.h"
 #include "renderer/decal/Decal.h"
 #include "renderer/vulkan/pass/azgaar_props/VulkanAzgaarPropsPass.h"
+#include <algorithm>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,7 +13,7 @@
 /*
  * AzgaarLandmarks (workstream E)
  * -----------------------------------------------------------------
- * One pass over world->markers at load: each modelled kind becomes
+ * Landmark and route-crossing pass at load: each modelled marker kind becomes
  * deterministic props (seeded by map name + marker id) uploaded to the
  * azgaar_props pass' landmark slot; hot-springs/water-sources become pool
  * decals; sacred-forests publish 300 m density discs for the scatter's
@@ -96,6 +98,172 @@ static void landPush(engine::PropInstance* temp, u32 cap, u32* w,
 
 static float landGroundY(float (*groundAt)(void*, float, float), void* ud, float wx, float wz) {
     return groundAt ? groundAt(ud, wx, wz) : 0.0f;
+}
+
+// Automatic bridges are derived from the same world-space river centerlines
+// used to carve the terrain.  The carve index already has a spatial grid, so
+// route queries only inspect river segments in cells touched by the route.
+#define LAND_BRIDGE_CROSSING_DEDUP_M 12.0f
+#define LAND_BRIDGE_AUTHORED_DEDUP_M 60.0f
+#define LAND_BRIDGE_BANK_MARGIN_M    12.0f
+
+struct LandBridgeCrossing {
+    float x, z;
+    float dirX, dirZ;  // unit route direction; the deck follows local +Z
+    float span;
+};
+
+static bool landSegmentIntersection(float ax, float az, float bx, float bz,
+                                    float cx, float cz, float dx, float dz,
+                                    float* outX, float* outZ, float* outU) {
+    float rx = bx - ax, rz = bz - az;
+    float sx = dx - cx, sz = dz - cz;
+    float denom = rx * sz - rz * sx;
+    if (fabsf(denom) < 1e-6f) return false;  // parallel or degenerate
+
+    float qx = cx - ax, qz = cz - az;
+    float t = (qx * sz - qz * sx) / denom;
+    float u = (qx * rz - qz * rx) / denom;
+    if (t < 0.0f || t > 1.0f || u < 0.0f || u > 1.0f) return false;
+
+    *outX = ax + rx * t;
+    *outZ = az + rz * t;
+    *outU = u;
+    return true;
+}
+
+static void landFindBridgeCrossings(const AzgaarWorld* world,
+                                    std::vector<LandBridgeCrossing>* out) {
+    out->clear();
+    if (!world || world->routes.empty()) return;
+
+    const AzgaarRiverCarveIndex& idx = world->riverCarve;
+    if (idx.segs.empty() || idx.cellSegs.empty() || idx.cellStart.empty() ||
+        idx.cellSize <= 0.0f || idx.cellsX == 0u || idx.cellsZ == 0u) return;
+
+    std::vector<u32> seen(idx.segs.size(), 0u);
+    u32 stamp = 0u;
+    std::vector<float> wx, wz;
+
+    for (u32 r = 0; r < world->routeCount; ++r) {
+        const AzgaarRoute* route = &world->routes[r];
+        if (route->group == AZGAAR_ROUTE_SEAROUTE || route->pointCount < 2u) continue;
+        u32 n = route->pointCount;
+        if (route->points.size() < n) continue;
+
+        wx.resize(n);
+        wz.resize(n);
+        for (u32 p = 0; p < n; ++p) {
+            azgaarMapToWorld(world, route->points[p].x, route->points[p].y, &wx[p], &wz[p]);
+        }
+
+        for (u32 i = 0; i + 1u < n; ++i) {
+            float ax = wx[i], az = wz[i];
+            float bx = wx[i + 1u], bz = wz[i + 1u];
+            float rx = bx - ax, rz = bz - az;
+            float len = sqrtf(rx * rx + rz * rz);
+            if (len < 1e-4f) continue;
+
+            float minX = fminf(ax, bx), maxX = fmaxf(ax, bx);
+            float minZ = fminf(az, bz), maxZ = fmaxf(az, bz);
+            i32 x0 = static_cast<i32>(floorf((minX - idx.minX) / idx.cellSize));
+            i32 x1 = static_cast<i32>(floorf((maxX - idx.minX) / idx.cellSize));
+            i32 z0 = static_cast<i32>(floorf((minZ - idx.minZ) / idx.cellSize));
+            i32 z1 = static_cast<i32>(floorf((maxZ - idx.minZ) / idx.cellSize));
+            if (x1 < 0 || z1 < 0 || x0 >= static_cast<i32>(idx.cellsX) ||
+                z0 >= static_cast<i32>(idx.cellsZ)) continue;
+            if (x0 < 0) x0 = 0;
+            if (z0 < 0) z0 = 0;
+            if (x1 >= static_cast<i32>(idx.cellsX)) x1 = static_cast<i32>(idx.cellsX) - 1;
+            if (z1 >= static_cast<i32>(idx.cellsZ)) z1 = static_cast<i32>(idx.cellsZ) - 1;
+
+            ++stamp;
+            if (stamp == 0u) {
+                std::fill(seen.begin(), seen.end(), 0u);
+                stamp = 1u;
+            }
+
+            for (i32 z = z0; z <= z1; ++z) {
+                for (i32 x = x0; x <= x1; ++x) {
+                    size_t cell = static_cast<size_t>(z) * idx.cellsX + static_cast<size_t>(x);
+                    u32 begin = idx.cellStart[cell];
+                    u32 end = idx.cellStart[cell + 1u];
+                    for (u32 k = begin; k < end; ++k) {
+                        u32 segmentIndex = idx.cellSegs[k];
+                        if (seen[segmentIndex] == stamp) continue;
+                        seen[segmentIndex] = stamp;
+
+                        const AzgaarRiverCarveSeg& s = idx.segs[segmentIndex];
+                        float xHit, zHit, u;
+                        if (!landSegmentIntersection(ax, az, bx, bz,
+                                                     s.ax, s.az, s.bx, s.bz,
+                                                     &xHit, &zHit, &u)) continue;
+
+                        float width = s.widthA + (s.widthB - s.widthA) * u;
+                        float span = width + 8.0f;
+                        if (span < 8.0f) span = 8.0f;
+                        if (span > 48.0f) span = 48.0f;
+                        LandBridgeCrossing crossing = {
+                            xHit, zHit, rx / len, rz / len, span,
+                        };
+                        out->push_back(crossing);
+                    }
+                }
+            }
+        }
+    }
+
+    // A crossing at a shared route/river vertex can be found from both
+    // adjoining segments.  Sort by X and remove only nearby duplicates; the
+    // reverse scan is bounded by the dedup radius in X.
+    std::sort(out->begin(), out->end(), [](const LandBridgeCrossing& a, const LandBridgeCrossing& b) {
+        if (a.x != b.x) return a.x < b.x;
+        return a.z < b.z;
+    });
+    std::vector<LandBridgeCrossing> unique;
+    unique.reserve(out->size());
+    const float dedup2 = LAND_BRIDGE_CROSSING_DEDUP_M * LAND_BRIDGE_CROSSING_DEDUP_M;
+    for (const LandBridgeCrossing& c : *out) {
+        bool duplicate = false;
+        for (auto it = unique.rbegin();
+             it != unique.rend() && c.x - it->x <= LAND_BRIDGE_CROSSING_DEDUP_M; ++it) {
+            float dx = c.x - it->x, dz = c.z - it->z;
+            if (dx * dx + dz * dz < dedup2) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) unique.push_back(c);
+    }
+    out->swap(unique);
+}
+
+static void landPushBridge(engine::PropInstance* temp, u32 cap, u32* w,
+                           float x, float y, float z, float yaw, float span, u32 seed) {
+    float jit = landClamp01Jit(seed, 1, 0.90f, 1.10f);
+    landPush(temp, cap, w, x, y, z, yaw, span, AZGAAR_PROP_BRIDGE,
+             0.42f * jit, 0.31f * jit, 0.19f * jit);
+}
+
+static void landGenCrossingBridge(const AzgaarWorld* world, const LandBridgeCrossing& c, u32 seed,
+                                  float (*groundAt)(void*, float, float), void* ud,
+                                  engine::PropInstance* temp, u32 cap, u32* w) {
+    // Sample both sides along the route, outside the carved channel, so the
+    // deck joins the banks instead of sitting on the river bed.
+    float reach = c.span * 0.5f + LAND_BRIDGE_BANK_MARGIN_M;
+    float bankAX = c.x - c.dirX * reach, bankAZ = c.z - c.dirZ * reach;
+    float bankBX = c.x + c.dirX * reach, bankBZ = c.z + c.dirZ * reach;
+    float bankAY = landGroundY(groundAt, ud, bankAX, bankAZ);
+    float bankBY = landGroundY(groundAt, ud, bankBX, bankBZ);
+    float naturalY = landGroundY(groundAt, ud, c.x, c.z);
+    float y = fmaxf(naturalY, fmaxf(bankAY, bankBY));
+
+    float roadY;
+    if (azgaarRoadCorridorSample(c.x, c.z, naturalY, &roadY)) y = fmaxf(y, roadY);
+    y = fmaxf(y, azgaarSeaLevelMeters(world)) + 0.35f;
+
+    landPushBridge(temp, cap, w, c.x, y, c.z,
+                   atan2f(c.dirX, c.dirZ), c.span, seed);
 }
 
 // ── Per-kind generation ────────────────────────────────────────────────────
@@ -238,12 +406,10 @@ static void landGenBridge(const AzgaarWorld* world, const AzgaarMarker* m, u32 s
     float seaY = azgaarSeaLevelMeters(world);
     float gy   = landGroundY(groundAt, ud, hits[nearest].wx, hits[nearest].wz);
     float y    = (gy > seaY ? gy : seaY) + 0.35f; // deck clears the banks/water
-    float jit  = landClamp01Jit(seed, 1, 0.90f, 1.10f);
     // Deck is authored along local +Z; rotate the flow yaw by 90° so the
     // deck spans PERPENDICULAR to the river, not along it.
-    landPush(temp, cap, w, hits[nearest].wx, y, hits[nearest].wz,
-             atan2f(-dirZ, dirX), span, AZGAAR_PROP_BRIDGE,
-             0.42f * jit, 0.31f * jit, 0.19f * jit);
+    landPushBridge(temp, cap, w, hits[nearest].wx, y, hits[nearest].wz,
+                   atan2f(-dirZ, dirX), span, seed);
 }
 
 // Hot-spring / water-source: a small round pool decal (steam is skipped in
@@ -285,10 +451,14 @@ void azgaarLandmarksInit(const AzgaarWorld* world,
     g_world    = world;
     g_mapSeed  = landMapSeed(world->mapName);
     g_disabled = getenv("ENGINE_AZGAAR_LANDMARKS_DISABLED") != nullptr;
-    if (g_disabled || world->markerCount == 0 || world->markers.empty()) return;
+    if (g_disabled) return;
 
-    // Budget the temp buffer exactly: worst case per marker kind.
-    u32 cap = 0;
+    std::vector<LandBridgeCrossing> crossings;
+    landFindBridgeCrossings(world, &crossings);
+
+    // Budget the temp buffer exactly: worst case per marker kind, plus one
+    // upper-bound slot for each automatically detected crossing.
+    u32 cap = static_cast<u32>(crossings.size());
     for (u32 i = 0; i < world->markerCount; i++) {
         switch (world->markers[i].kind) {
         case AZGAAR_MARKER_VOLCANO: cap += 1; break;
@@ -349,6 +519,27 @@ void azgaarLandmarksInit(const AzgaarWorld* world,
         default: break;
         }
     }
+    const u32 authoredWrite = write;
+    u32 autoBridges = 0;
+    for (u32 i = 0; i < static_cast<u32>(crossings.size()); ++i) {
+        const LandBridgeCrossing& c = crossings[i];
+        bool duplicate = false;
+        for (u32 j = 0; j < authoredWrite; ++j) {
+            if (temp[j].species != AZGAAR_PROP_BRIDGE) continue;
+            float dx = temp[j].pos[0] - c.x;
+            float dz = temp[j].pos[2] - c.z;
+            if (dx * dx + dz * dz < LAND_BRIDGE_AUTHORED_DEDUP_M * LAND_BRIDGE_AUTHORED_DEDUP_M) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+
+        u32 seed = g_mapSeed ^ (i + 1u) * 374761393u;
+        u32 before = write;
+        landGenCrossingBridge(world, c, seed, groundAt, groundUserData, temp.data(), cap, &write);
+        if (write != before) autoBridges++;
+    }
     g_instanceCount = write;
 
     // Group the unsorted instances by species, then upload to the pass.
@@ -390,14 +581,18 @@ void azgaarLandmarksInit(const AzgaarWorld* world,
     }
 
     utils::info("azgaarLandmarks: %u instances in %u species ranges "
-         "(volcanoes=%u lighthouses=%u ruins=%u mines=%u bridges=%u pool-decals=%u sacred-forests=%u)",
+         "(volcanoes=%u lighthouses=%u ruins=%u mines=%u bridges=%u auto-bridges=%u pool-decals=%u sacred-forests=%u)",
          g_instanceCount, g_rangeCount, volcanoes, lighthouses, ruins, mines, bridges,
-         pools, sacred);
+         autoBridges, pools, sacred);
     // TEMP DEBUG: dump the marquee landmark transforms for screenshot setup.
+    // Keep the bridge dump bounded now that crossings can add many instances.
+    u32 debugBridgeCount = 0;
     for (u32 i = 0; i < g_instanceCount; i++) {
         u32 sp = g_instances[i].species;
-        if (sp == AZGAAR_PROP_VOLCANO || sp == AZGAAR_PROP_LIGHTHOUSE ||
-            sp == AZGAAR_PROP_BRIDGE) {
+        bool isBridge = sp == AZGAAR_PROP_BRIDGE;
+        if (isBridge && debugBridgeCount >= 8u) continue;
+        if (isBridge) debugBridgeCount++;
+        if (sp == AZGAAR_PROP_VOLCANO || sp == AZGAAR_PROP_LIGHTHOUSE || isBridge) {
             utils::info("TEMP landmark species=%u pos=(%.1f, %.1f, %.1f) yaw=%.1f scale=%.1f",
                  sp, g_instances[i].pos[0], g_instances[i].pos[1], g_instances[i].pos[2],
                  static_cast<double>(g_instances[i].yaw), g_instances[i].scale);
