@@ -260,7 +260,7 @@ static void landGenCrossingBridge(const AzgaarWorld* world, const LandBridgeCros
 
     float roadY;
     if (azgaarRoadCorridorSample(c.x, c.z, naturalY, &roadY)) y = fmaxf(y, roadY);
-    y = fmaxf(y, azgaarSeaLevelMeters(world)) + 0.35f;
+    y = fmaxf(y, azgaarSeaLevelMeters(world));
 
     landPushBridge(temp, cap, w, c.x, y, c.z,
                    atan2f(c.dirX, c.dirZ), c.span, seed);
@@ -404,8 +404,18 @@ static void landGenBridge(const AzgaarWorld* world, const AzgaarMarker* m, u32 s
     if (span > 48.0f) span = 48.0f;
 
     float seaY = azgaarSeaLevelMeters(world);
-    float gy   = landGroundY(groundAt, ud, hits[nearest].wx, hits[nearest].wz);
-    float y    = (gy > seaY ? gy : seaY) + 0.35f; // deck clears the banks/water
+    // Sample the two banks along the deck direction, not the carved river bed.
+    // This keeps the low approach ends close to the ground on both sides.
+    float reach  = span * 0.5f + LAND_BRIDGE_BANK_MARGIN_M;
+    float deckX  = -dirZ;
+    float deckZ  = dirX;
+    float bankAY = landGroundY(groundAt, ud,
+                               hits[nearest].wx - deckX * reach,
+                               hits[nearest].wz - deckZ * reach);
+    float bankBY = landGroundY(groundAt, ud,
+                               hits[nearest].wx + deckX * reach,
+                               hits[nearest].wz + deckZ * reach);
+    float y = fmaxf(fmaxf(bankAY, bankBY), seaY);
     // Deck is authored along local +Z; rotate the flow yaw by 90° so the
     // deck spans PERPENDICULAR to the river, not along it.
     landPushBridge(temp, cap, w, hits[nearest].wx, y, hits[nearest].wz,

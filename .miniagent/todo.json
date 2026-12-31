@@ -4,20 +4,20 @@
       "name": "Inspect",
       "tasks": [
         {
-          "content": "Capture and inspect the current bridge view",
+          "content": "Capture and inspect the current bridge rendering",
           "status": "completed"
         },
         {
-          "content": "Trace the bridge geometry, materials, and placement",
+          "content": "Trace bridge visual and physics/collision code",
           "status": "completed"
         }
       ]
     },
     {
-      "name": "Improve",
+      "name": "Fix",
       "tasks": [
         {
-          "content": "Make a focused realism improvement to the bridge",
+          "content": "Make the bridge more realistic and jumpable",
           "status": "completed"
         }
       ]
@@ -26,11 +26,11 @@
       "name": "Verify",
       "tasks": [
         {
-          "content": "Build and capture the updated bridge view",
+          "content": "Build and run targeted verification",
           "status": "completed"
         },
         {
-          "content": "Restore any changed player transform and summarize results",
+          "content": "Inspect the updated bridge and restore any moved player location",
           "status": "completed"
         }
       ]

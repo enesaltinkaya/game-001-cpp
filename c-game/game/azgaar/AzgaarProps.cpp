@@ -977,6 +977,18 @@ namespace game {
 #define BRIDGE_SEG     12
 #define BRIDGE_PLANKS  24
 
+    static constexpr u32 kBridgeColliderSegments = BRIDGE_SEG;
+    static constexpr float kBridgeHalfWidth      = 0.07f;
+    static constexpr float kBridgeThickness      = 0.009f;
+
+    // The centre rises gently while both approaches curve down into the
+    // terrain, so the timber deck meets the ground without stone abutments.
+    static float bridgeDeckY(float z) {
+        float q = 2.0f * z;
+        float q2 = q * q;
+        return 0.04f * (1.0f - q2) - 0.06f * q2 * q2;
+    }
+
     static void mbSetBridgeColorSince(MeshBuilder* mb,
                                       u32 start,
                                       const float color[3],
@@ -1064,16 +1076,13 @@ namespace game {
         mbSetBridgeColorSince(mb, start, color, texId);
     }
 
-    static void buildBridge(MeshBuilder* mb, u32 woodTex, u32 stoneTex) {
-        const float HW = 0.07f;   // deck half-width (fraction of span)
-        const float TH = 0.009f;  // deck thickness
-        const float RL = 0.072f;  // railing height (about 0.9 m on a 13 m span)
+    static void buildBridge(MeshBuilder* mb, u32 woodTex) {
+        const float HW = kBridgeHalfWidth;
+        const float TH = kBridgeThickness;
+        const float RL = 0.060f;  // railing height (about 0.8 m on a 13 m span)
         float yv[BRIDGE_SEG + 1];
         float zv[BRIDGE_SEG + 1];
-        auto deckY = [](float z) {
-            float q = 2.0f * z;
-            return 0.03f + 0.06f * (1.0f - q * q);
-        };
+        auto deckY = [](float z) { return bridgeDeckY(z); };
         for (u32 k = 0; k <= BRIDGE_SEG; k++) {
             zv[k] = static_cast<float>(k) / static_cast<float>(BRIDGE_SEG) - 0.5f;
             yv[k] = deckY(zv[k]);
@@ -1083,7 +1092,6 @@ namespace game {
         const float darkTimber[3]  = {0.16f, 0.085f, 0.035f};
         const float railTimber[3]  = {0.24f, 0.125f, 0.050f};
         const float pileTimber[3]  = {0.19f, 0.10f, 0.045f};
-        const float stone[3]       = {0.30f, 0.31f, 0.29f};
         const u32 pileStations[3]  = {3, 6, 9};
 
         // Individual planks with narrow gaps and deterministic tone variation.
@@ -1198,31 +1206,6 @@ namespace game {
             }
         }
 
-        // Stacked stone courses avoid a single featureless abutment block.
-        for (u32 end = 0; end < 2; end++) {
-            u32 k = end == 0 ? 0 : BRIDGE_SEG;
-            float z = zv[k] + (end == 0 ? 0.018f : -0.018f);
-            float top = yv[k] - TH;
-            float base = -0.18f;
-            const u32 courses = 3;
-            float courseH = (top - base) / static_cast<float>(courses);
-            for (u32 course = 0; course < courses; course++) {
-                float cbase = base + static_cast<float>(course) * courseH;
-                float ctop = cbase + courseH;
-                float shade = 0.90f + 0.06f * static_cast<float>((end + course) % 3u);
-                const float color[3] = {stone[0] * shade, stone[1] * shade, stone[2] * shade};
-                mbBridgeBox(mb,
-                            0.0f,
-                            (cbase + ctop) * 0.5f,
-                            z + ((course & 1u) ? 0.0015f : -0.0015f),
-                            HW * 1.12f,
-                            courseH * 0.5f,
-                            0.022f,
-                            0.0f,
-                            color,
-                            stoneTex);
-            }
-        }
     }
 
 #undef BRIDGE_PLANKS
@@ -1393,14 +1376,11 @@ namespace game {
         return texture && texture->id >= 0 ? static_cast<u32>(texture->id) : NO_PROPS_TEX;
     }
 
-    // Small deterministic grayscale maps keep the bridge's authored part
-    // colours while adding wood grain and stone mottling through the normal
-    // textured-prop path.  The maps multiply the vertex colour, so they also
-    // provide a graceful fallback when texture creation is unavailable.
-    static void createBridgeTextures(u32* outWood, u32* outStone) {
+    // A small deterministic grayscale map adds wood grain while preserving
+    // the bridge's authored part colours through the textured-prop path.
+    static void createBridgeTexture(u32* outWood) {
         const u32 size = 128;
         std::vector<u8> wood(static_cast<size_t>(size) * size * 4u);
-        std::vector<u8> stone(static_cast<size_t>(size) * size * 4u);
         const float invSize = 1.0f / static_cast<float>(size - 1);
         auto hash = [](u32 x, u32 y, u32 seed) {
             u32 h = x * 374761393u + y * 668265263u + seed * 1442695041u;
@@ -1427,31 +1407,19 @@ namespace game {
             float v = static_cast<float>(y) * invSize;
             for (u32 x = 0; x < size; x++) {
                 float u = static_cast<float>(x) * invSize;
-                // High frequency across the board, low frequency along it:
-                // elongated grain rather than a regular sine stripe pattern.
+                // Elongated grain rather than a regular sine stripe pattern.
                 float grain = noise(u * 36.0f, v * 3.0f, 0x42u);
                 float fine = noise(u * 90.0f, v * 11.0f, 0x43u);
                 float woodShade = fminf(0.76f + 0.18f * grain + 0.06f * fine, 1.0f);
-                float coarse = noise(u * 7.0f, v * 7.0f, 0x52u);
-                float medium = noise(u * 19.0f, v * 19.0f, 0x53u);
-                float stoneFine = noise(u * 47.0f, v * 47.0f, 0x54u);
-                float stoneShade = fminf(
-                    0.72f + 0.18f * coarse + 0.08f * medium + 0.04f * stoneFine, 1.0f);
                 size_t i = (static_cast<size_t>(y) * size + x) * 4u;
                 u8 woodValue = static_cast<u8>(woodShade * 255.0f);
-                u8 stoneValue = static_cast<u8>(stoneShade * 255.0f);
                 wood[i] = woodValue;
                 wood[i + 1] = woodValue;
                 wood[i + 2] = woodValue;
                 wood[i + 3] = 255;
-                stone[i] = stoneValue;
-                stone[i + 1] = stoneValue;
-                stone[i + 2] = stoneValue;
-                stone[i + 3] = 255;
             }
         }
         *outWood = createGeneratedTexture("bridge", 0, "wood", size, size, wood);
-        *outStone = createGeneratedTexture("bridge", 0, "stone", size, size, stone);
     }
 
     // ── Variant disk cache ─────────────────────────────────────────────────────
@@ -1997,10 +1965,8 @@ namespace game {
         std::vector<PropGeneratedVariant> generated;
         generatePropVariants(generated);
         u32 bridgeWoodTex = NO_PROPS_TEX;
-        u32 bridgeStoneTex = NO_PROPS_TEX;
-        createBridgeTextures(&bridgeWoodTex, &bridgeStoneTex);
-        g_runtimeTextured[AZGAAR_PROP_BRIDGE] =
-            bridgeWoodTex != NO_PROPS_TEX || bridgeStoneTex != NO_PROPS_TEX;
+        createBridgeTexture(&bridgeWoodTex);
+        g_runtimeTextured[AZGAAR_PROP_BRIDGE] = bridgeWoodTex != NO_PROPS_TEX;
 
         MeshBuilder builders[AZGAAR_PROP_COUNT][kMaxVariants];
         for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
@@ -2056,7 +2022,7 @@ namespace game {
         buildRuinColumn(&builders[AZGAAR_PROP_RUIN_COLUMN][0]);
         buildRuinArch(&builders[AZGAAR_PROP_RUIN_ARCH][0]);
         buildMineFrame(&builders[AZGAAR_PROP_MINE_FRAME][0]);
-        buildBridge(&builders[AZGAAR_PROP_BRIDGE][0], bridgeWoodTex, bridgeStoneTex);
+        buildBridge(&builders[AZGAAR_PROP_BRIDGE][0], bridgeWoodTex);
 
         // [TEMP DEBUG]
         if (getenv("ENGINE_AZGAAR_PROPS_DUMP")) {
@@ -3395,6 +3361,148 @@ namespace game {
                                       engine::PHYSICS_PROP_USER_DATA);
     }
 
+    // Landmark bridges live in the whole-map render set, not in the per-tile
+    // scatter set.  Keep a compact, X-sorted collider index for just those
+    // instances; nearby bridges get oriented deck boxes streamed like the
+    // vegetation proxies instead of allocating collision for the whole map.
+    struct PropsBridgeCollider {
+        engine::PropInstance instance;
+        std::array<JoltBody*, kBridgeColliderSegments> bodies = {};
+        bool active = false;
+    };
+
+    static std::vector<PropsBridgeCollider> g_bridgeColliders = {};
+    static std::vector<PropsBridgeCollider*> g_activeBridgeColliders = {};
+
+    static void propsBridgeReleaseBody(JoltBody* body) {
+        if (!body) return;
+        if (engine::physicsSystemJoltActive())
+            joltBodyDestroy(body);
+        else
+            g_pendingBodyDestroy.push_back(body);
+    }
+
+    static void propsBridgeRelease(PropsBridgeCollider& c) {
+        for (JoltBody* body : c.bodies) propsBridgeReleaseBody(body);
+        c.bodies.fill(nullptr);
+        c.active = false;
+    }
+
+    static void propsBridgeCollidersClear(void) {
+        for (PropsBridgeCollider& c : g_bridgeColliders) propsBridgeRelease(c);
+        g_bridgeColliders.clear();
+        g_activeBridgeColliders.clear();
+    }
+
+    static void propsBridgeCollidersBuild(const engine::PropInstance* instances, u32 count) {
+        propsBridgeCollidersClear();
+        for (u32 i = 0; i < count; ++i) {
+            if (instances[i].species != AZGAAR_PROP_BRIDGE) continue;
+            PropsBridgeCollider c = {};
+            c.instance = instances[i];
+            g_bridgeColliders.push_back(c);
+        }
+        std::sort(g_bridgeColliders.begin(), g_bridgeColliders.end(),
+                  [](const PropsBridgeCollider& a, const PropsBridgeCollider& b) {
+                      if (a.instance.pos[0] != b.instance.pos[0])
+                          return a.instance.pos[0] < b.instance.pos[0];
+                      return a.instance.pos[2] < b.instance.pos[2];
+                  });
+    }
+
+    // One continuous box per deck segment.  The small length overlap hides
+    // seams between the angled boxes; the top follows the rendered planks.
+    static JoltBody* propsBridgeCreateBody(const engine::PropInstance& inst, u32 segment) {
+        if (inst.scale <= 0.0f) return nullptr;
+        const float z0 = static_cast<float>(segment) /
+                             static_cast<float>(kBridgeColliderSegments) - 0.5f;
+        const float z1 = static_cast<float>(segment + 1u) /
+                             static_cast<float>(kBridgeColliderSegments) - 0.5f;
+        const float y0 = bridgeDeckY(z0) - kBridgeThickness * 0.5f;
+        const float y1 = bridgeDeckY(z1) - kBridgeThickness * 0.5f;
+        const float dz = z1 - z0;
+        const float dy = y1 - y0;
+        const float length = sqrtf(dz * dz + dy * dy);
+        const float angle = -atanf(dy / dz);
+        const float cy = cosf(inst.yaw);
+        const float sy = sinf(inst.yaw);
+        const float lz = (z0 + z1) * 0.5f;
+        const float ly = (y0 + y1) * 0.5f;
+        float pos[3] = {inst.pos[0] + sy * lz * inst.scale,
+                        inst.pos[1] + ly * inst.scale,
+                        inst.pos[2] + cy * lz * inst.scale};
+        float halfExtents[3] = {kBridgeHalfWidth * inst.scale,
+                                kBridgeThickness * inst.scale * 0.5f,
+                                length * inst.scale * 0.51f};
+        const float sp = sinf(angle * 0.5f);
+        const float cp = cosf(angle * 0.5f);
+        // R_y(yaw) * R_x(pitch), matching the props vertex transform.
+        float rot[4] = {cy * sp, sy * cp, -sy * sp, cy * cp};
+        return joltCreateBoxShape(halfExtents,
+                                  pos,
+                                  rot,
+                                  JOLT_MOTION_STATIC,
+                                  0.0f,
+                                  0.6f,
+                                  0.0f,
+                                  engine::PHYSICS_PROP_USER_DATA);
+    }
+
+    static u32 propsBridgeCollidersSync(float playerX,
+                                        float playerZ,
+                                        float radius,
+                                        float radiusHyst,
+                                        u32* budget) {
+        const float radiusSq = radius * radius;
+        const float hystSq = radiusHyst * radiusHyst;
+
+        // Only the small active list is scanned for departure; the sorted
+        // index below finds new bridges without scanning the whole map.
+        for (auto it = g_activeBridgeColliders.begin();
+             it != g_activeBridgeColliders.end();) {
+            PropsBridgeCollider* c = *it;
+            const float dx = c->instance.pos[0] - playerX;
+            const float dz = c->instance.pos[2] - playerZ;
+            if (dx * dx + dz * dz > hystSq) {
+                propsBridgeRelease(*c);
+                it = g_activeBridgeColliders.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        u32 created = 0;
+        const float minX = playerX - radius;
+        const float maxX = playerX + radius;
+        auto first = std::lower_bound(
+            g_bridgeColliders.begin(), g_bridgeColliders.end(), minX,
+            [](const PropsBridgeCollider& c, float x) {
+                return c.instance.pos[0] < x;
+            });
+        auto last = std::upper_bound(
+            g_bridgeColliders.begin(), g_bridgeColliders.end(), maxX,
+            [](float x, const PropsBridgeCollider& c) {
+                return x < c.instance.pos[0];
+            });
+        for (auto it = first;
+             it != last && *budget >= kBridgeColliderSegments;
+             ++it) {
+            if (it->active) continue;
+            const float dx = it->instance.pos[0] - playerX;
+            const float dz = it->instance.pos[2] - playerZ;
+            if (dx * dx + dz * dz > radiusSq) continue;
+            for (u32 s = 0; s < kBridgeColliderSegments; ++s) {
+                JoltBody* body = propsBridgeCreateBody(it->instance, s);
+                it->bodies[s] = body;
+                if (body) created++;
+            }
+            it->active = true;
+            g_activeBridgeColliders.push_back(&*it);
+            *budget -= kBridgeColliderSegments;
+        }
+        return created;
+    }
+
     static void propsColliderDrainPending(void) {
         std::vector<JoltBody*> pending;
         utils::threadLock(&g_stateLock);
@@ -3481,6 +3589,11 @@ namespace game {
 
         u32 budget           = kPropColliderBodiesPerFrame;
         u32 createdThisFrame = 0;
+        createdThisFrame += propsBridgeCollidersSync(playerPos[0],
+                                                     playerPos[2],
+                                                     radius,
+                                                     radiusHyst,
+                                                     &budget);
         for (u32 ci = 0; ci < candCount; ci++) {
             PropsTileState* t = cands[ci].tile;
             if (!t->collidersBuilt) propsColliderBuildTile(t);
@@ -4505,6 +4618,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         gs->inUse          = true;
         gs->needsCull      = true;
         gs->culling        = false;
+        if (landmarks) propsBridgeCollidersBuild(instances, instanceCount);
         utils::threadUnlock(&g_stateLock);
         if (landmarks) {
             engine::vulkanAzgaarPropsSetLandmarks(instances,
@@ -4526,6 +4640,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
     void azgaarPropsClearGlobal(bool landmarks) {
         PropsGlobalSet* gs = landmarks ? &g_landmarkSet : &g_globalSet;
         utils::threadLock(&g_stateLock);
+        if (landmarks) propsBridgeCollidersClear();
         bool wasInUse = gs->inUse;
         if (wasInUse) {
             *gs = PropsGlobalSet{};
@@ -5892,6 +6007,11 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
     void azgaarPropsInit(const AzgaarWorld* world) {
         if (!world) return;
         azgaarPropsDestroy();  // idempotent
+        // Landmarks are registered during world load, before props init.  The
+        // cleanup above owns their collision bodies, so rebuild the index from
+        // the still-live global render set.
+        propsBridgeCollidersBuild(g_landmarkSet.instances.data(),
+                                  g_landmarkSet.instanceCount);
 
         g_world         = world;
         g_propsDebug    = getenv("ENGINE_AZGAAR_PROPS_DEBUG") != nullptr;
@@ -6214,6 +6334,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             utils::threadPoolWait(g_pool);
         }
         utils::threadLock(&g_stateLock);
+        propsBridgeCollidersClear();
         for (u32 i = 0; i < g_tiles.size(); i++) {
             if (g_tiles[i].inUse || !g_tiles[i].colliderBodies.empty()) {
                 propsTileDrop(&g_tiles[i]);
