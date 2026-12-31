@@ -34,8 +34,11 @@ layout(location = 7) out float outCarveW;
 layout(location = 8) out float outCurvature;
 
 void main() {
-    gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(inPosition, 1.0);
-    outWorldPos = inPosition;
+    // Match the terrain's anchored clip-space path to avoid losing precision
+    // when river vertices are far from the world origin.
+    vec3 relPos = worldToAnchor(inPosition);
+    gl_Position = sceneBuffer.cameras[0].viewProjectionRender * vec4(relPos, 1.0);
+    outWorldPos = anchorToWorld(relPos);
     // The ribbon is a flat water plane; the fragment shader perturbs the
     // shading normal with the ripple field.
     outNormal   = vec3(0.0, 1.0, 0.0);

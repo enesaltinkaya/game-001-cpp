@@ -77,7 +77,13 @@ vec3 sceneWorldPosAt(ivec2 pixel) {
     vec3 viewPos = vec3((ndc.x + pc.projM20) * linZ / pc.projM00,
                         (ndc.y + pc.projM21) * linZ / pc.projM11,
                         -linZ);
-    return (sceneBuffer.cameras[0].invView * vec4(viewPos, 1.0)).xyz;
+    vec3 worldFromView = (sceneBuffer.cameras[0].invView * vec4(viewPos, 1.0)).xyz;
+    vec3 anchor = sceneBuffer.cameras[0].worldAnchor.xyz +
+                  sceneBuffer.cameras[0].worldAnchorResidual.xyz;
+    if (length(anchor) > 0.0) {
+        return anchorToWorld(worldFromView - sceneBuffer.cameras[0].position.xyz);
+    }
+    return worldFromView;
 }
 
 // Reconstruct the visible scene position, including the player and props.
@@ -101,7 +107,7 @@ vec4 riverSceneReflection(vec3 worldPos, vec3 reflectDir, vec3 fallback) {
     const float distances[3] = float[3](4.0, 12.0, 30.0);
     for (int i = 0; i < 3; ++i) {
         vec3 p = worldPos + reflectDir * distances[i];
-        vec4 clip = sceneBuffer.cameras[0].viewProjection * vec4(p, 1.0);
+        vec4 clip = sceneBuffer.cameras[0].viewProjectionRender * vec4(worldToAnchor(p), 1.0);
         if (clip.w <= 0.0) continue;
         vec2 ndc = clip.xy / clip.w;
         vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
@@ -112,7 +118,7 @@ vec4 riverSceneReflection(vec3 worldPos, vec3 reflectDir, vec3 fallback) {
         float sceneD = texelFetch(sampler2D(textures[nonuniformEXT(pc.depthIndex)],
                                             samplers[SAMPLER_NEAREST]), pixel, 0).r;
         if (sceneD <= 0.000001) continue;
-        float pointLinZ = -(sceneBuffer.cameras[0].view * vec4(p, 1.0)).z;
+        float pointLinZ = clip.w;
         if (linearizeDepth(sceneD) > pointLinZ + 0.25) continue;
         if (sceneWorldPosAt(pixel).y <= worldPos.y) continue;
 
@@ -188,8 +194,8 @@ void main() {
     float sceneD = texelFetch(sampler2D(textures[nonuniformEXT(pc.depthIndex)],
                                         samplers[SAMPLER_NEAREST]),
                               ivec2(gl_FragCoord.xy), 0).r;
-    vec3 fragView = (sceneBuffer.cameras[0].view * vec4(inWorldPos, 1.0)).xyz;
-    float fragLinZ  = -fragView.z;
+    float fragLinZ = (sceneBuffer.cameras[0].viewProjectionRender *
+                      vec4(worldToAnchor(inWorldPos), 1.0)).w;
     float sceneLinZ = linearizeDepth(sceneD);
     float waterY = inWorldPos.y;
 

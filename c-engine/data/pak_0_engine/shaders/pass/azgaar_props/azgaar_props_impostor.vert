@@ -44,9 +44,10 @@ layout(location = 14) flat out float outDistanceOpacity;
 void main() {
     ImpostorCardGeom g = impostorCardGeometry(inPos, inYaw, inScale, inPhase);
 
-    gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(g.worldPos, 1.0);
+    vec3 relPos = worldToAnchor(g.worldPos);
+    gl_Position = sceneBuffer.cameras[0].viewProjectionRender * vec4(relPos, 1.0);
 
-    outWorldPos   = g.worldPos;
+    outWorldPos   = anchorToWorld(relPos);
     outNormal     = g.tileDir;   // unused: the card fragment reads the atlas normal
     outColor      = inColor;
     outUV         = g.uv;

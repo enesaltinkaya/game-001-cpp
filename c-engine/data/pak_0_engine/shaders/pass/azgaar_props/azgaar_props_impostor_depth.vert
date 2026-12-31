@@ -45,10 +45,11 @@ void main() {
                                                    float(sceneBuffer.prevTime) / 1000.0,
                                                    visScale);
 
-    gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(g.worldPos, 1.0);
-
-    outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitter * vec4(g.worldPos, 1.0);
-    outClipPrev    = sceneBuffer.cameras[0].prevViewProjectionNoJitter * vec4(gp.worldPos, 1.0);
+    vec3 relPos  = worldToAnchor(g.worldPos);
+    vec3 relPrev = prevWorldToAnchor(gp.worldPos);
+    gl_Position    = sceneBuffer.cameras[0].viewProjectionRender * vec4(relPos, 1.0);
+    outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitterRender * vec4(relPos, 1.0);
+    outClipPrev    = sceneBuffer.cameras[0].prevViewProjectionNoJitterRender * vec4(relPrev, 1.0);
 
     outUV              = g.uv;
     outLodRange        = g.lodRange;

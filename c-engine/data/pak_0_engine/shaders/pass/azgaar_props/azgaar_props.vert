@@ -124,9 +124,10 @@ void main() {
     vec2  pDir   = (inPos.xz - player.xz) / max(pDist, 1e-3);
     worldPos.xz += pDir * pAmp;
 
-    gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(worldPos, 1.0);
+    vec3 relPos = worldToAnchor(worldPos);
+    gl_Position = sceneBuffer.cameras[0].viewProjectionRender * vec4(relPos, 1.0);
 
-    outWorldPos = worldPos;
+    outWorldPos = anchorToWorld(relPos);
     outNormal   = normalize(nrm);
     outColor    = inColor;
     outUV       = inUV;

@@ -111,11 +111,11 @@ void main() {
     worldPosCur.xz  += pDir * pAmp;
     worldPosPrev.xz += pDir * pAmp;
 
-    vec4 worldPos4     = vec4(worldPosCur, 1.0);
-    vec4 prevWorldPos4 = vec4(worldPosPrev, 1.0);
-    gl_Position    = sceneBuffer.cameras[0].viewProjection * worldPos4;
-    outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitter * worldPos4;
-    outClipPrev    = sceneBuffer.cameras[0].prevViewProjectionNoJitter * prevWorldPos4;
+    vec3 relPosCur  = worldToAnchor(worldPosCur);
+    vec3 relPosPrev = prevWorldToAnchor(worldPosPrev);
+    gl_Position    = sceneBuffer.cameras[0].viewProjectionRender * vec4(relPosCur, 1.0);
+    outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitterRender * vec4(relPosCur, 1.0);
+    outClipPrev    = sceneBuffer.cameras[0].prevViewProjectionNoJitterRender * vec4(relPosPrev, 1.0);
     outViewNormal  = normalize((sceneBuffer.cameras[0].view * vec4(nrm, 0.0)).xyz);
 
     // Routed to the fragment so it can apply the SAME alpha discard as the
