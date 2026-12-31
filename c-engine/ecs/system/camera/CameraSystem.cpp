@@ -83,21 +83,23 @@ void CameraSystem::postUpdate() {
     perspective(cameraEntity);
     rendererSetCamera(camera);
 
-    /* ENGINE_AUTO_RUN: the test moves the player (and with it the camera
-     * transform it derives); saving would clobber the parked camera row. */
-    static char autoRunTest  = 0;
-    static char autoRunInit  = 0;
-    if (!autoRunInit) {
-        autoRunInit           = 1;
+    /* ENGINE_AUTO_RUN and ENGINE_TAA_GHOST_MOUSE_LOOK move the camera during
+     * tests; saving would clobber the parked camera row. */
+    static char motionTest     = 0;
+    static char motionTestInit = 0;
+    if (!motionTestInit) {
+        motionTestInit = 1;
         const char* autoRunEnv = getenv("ENGINE_AUTO_RUN");
-        if (autoRunEnv && *autoRunEnv && atoi(autoRunEnv)) autoRunTest = 1;
+        if (autoRunEnv && *autoRunEnv && atoi(autoRunEnv)) motionTest = 1;
+        const char* mouseLookEnv = getenv("ENGINE_TAA_GHOST_MOUSE_LOOK");
+        if (mouseLookEnv && *mouseLookEnv && atoi(mouseLookEnv)) motionTest = 1;
     }
 
     static double lastSave;
     double now = utils::millies();
     if (now > lastSave + 1000) {
         lastSave = now;
-        if (!autoRunTest) {
+        if (!motionTest) {
             Transform* transform = getComponent(scene, Transform, cameraEntity);
             transformDbSave("camera", transform);
         }

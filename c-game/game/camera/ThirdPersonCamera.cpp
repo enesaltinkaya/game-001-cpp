@@ -15,7 +15,7 @@
 namespace game {
 static float tpCameraDistance    = 10.0f;  // default orbit distance (m)
 static float tpCameraSensitivity = 0.15f;
-static float tpPitchMin          = -20.0f * GLM_PIf / 180.0f;
+static float tpPitchMin          = -25.0f * GLM_PIf / 180.0f;
 static float tpPitchMax          = 60.0f * GLM_PIf / 180.0f;
 static float tpLookAtHeight      = 1.1f;  // camera look-at ~chest height
 /* DoF focus height above the feet: the player transform sits at the feet, so

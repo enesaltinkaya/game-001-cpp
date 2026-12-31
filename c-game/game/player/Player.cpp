@@ -339,7 +339,7 @@ namespace game {
     }
 
     static float cameraSensitivity = 0.15f;
-    static float pitchMin          = -20.0f * GLM_PIf / 180.0f;
+    static float pitchMin          = 00.0f * GLM_PIf / 180.0f;
     static float pitchMax          = 60.0f * GLM_PIf / 180.0f;
 
     // ── Player capsule dimensions (meters) ──────────────────────────────────────
@@ -1583,13 +1583,54 @@ namespace game {
         playerFootsteps(playerEntity, moving && !player->isCasting && !player->isJumping);
     }
 
+    static bool playerMouseLookTestEnabled(void) {
+        static int enabled = -1;
+        if (enabled < 0) {
+            const char* env = getenv("ENGINE_TAA_GHOST_MOUSE_LOOK");
+            enabled         = env && *env && atoi(env) ? 1 : 0;
+        }
+        return enabled != 0;
+    }
+
+    static void playerMouseLookTestInput(Player* player) {
+        if (!playerMouseLookTestEnabled()) return;
+
+        static float direction    = 0.0f;
+        static bool directionInit = false;
+        if (!directionInit) {
+            directionInit = true;
+            const float pitchMid = (pitchMin + pitchMax) * 0.5f;
+            // Start toward the available range; pushing into an already-clamped
+            // limit would otherwise look like a several-second startup delay.
+            direction = player->cameraPitch >= pitchMid ? -1.0f : 1.0f;
+        }
+
+        const float limitEpsilon = 0.0001f;
+        if ((direction < 0.0f && player->cameraPitch <= pitchMin + limitEpsilon) ||
+            (direction > 0.0f && player->cameraPitch >= pitchMax - limitEpsilon)) {
+            // Reverse on the frame the limit is reached instead of waiting for
+            // another phase while the input pushes into the clamp.
+            direction = -direction;
+        }
+        const float pitchRate = direction * glm_rad(30.0f);
+
+        // Feed the same input as a held left-button vertical drag. The normal
+        // mouse-look code then moves the orbit camera around the player.
+        playerInput.leftMouse  = true;
+        playerInput.rightMouse = false;
+        playerInput.mouseDx    = 0.0f;
+        playerInput.mouseDy    = pitchRate / cameraSensitivity;
+    }
+
     // Full movement + orbit camera (used when CAM_MODE_ORBIT is active)
     static void playerMovement(void) {
-        // Run movement (handles WASD, physics, animation, etc.)
-        playerMovementTopDownOnly();
-
         Player* player = getComponent(playerScene, Player, playerEntityId);
         if (!player) return;
+
+        playerMouseLookTestInput(player);
+
+        // Run movement (handles WASD, physics, animation, etc.)
+        playerMovementTopDownOnly();
 
         // Update moveYaw: sync to cameraYaw only when right-click is held.
         if (playerInput.rightMouse) {
@@ -1753,10 +1794,9 @@ namespace game {
         if (now > lastSave + 1000) {
             lastSave = now;
 
-            /* engineAutoRun(): the player runs around during the test; saving
-             * its transform (and the camera state derived from it) would clobber
-             * the parked setup. */
-            if (engineAutoRun()) {
+            /* engineAutoRun() and the mouse-look test move the camera during
+             * testing; saving would clobber the parked setup. */
+            if (engineAutoRun() || playerMouseLookTestEnabled()) {
                 return;
             }
 

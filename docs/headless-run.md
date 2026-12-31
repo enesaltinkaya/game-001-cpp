@@ -45,6 +45,19 @@ TERM=xterm ENGINE_FLY_TEST_MS=3500 ENGINE_AZGAAR_PROPS_DEBUG=1 \
 
 It does nothing when unset; real input still wins over it.
 
+## Scripted mouse look
+
+With the orbit camera active, `ENGINE_TAA_GHOST_MOUSE_LOOK=1` feeds synthetic
+vertical mouse deltas through the normal left-button drag path. This reproduces
+holding mouse button 1 and moving the mouse up/down, including the camera's
+orbit around the player and its normal pitch limits. Parked transform saves are
+suppressed while the test is active.
+
+```bash
+TERM=xterm ENGINE_TAA_GHOST_MOUSE_LOOK=1 \
+  ./scripts/run.sh play hidden log 8000
+```
+
 ## What still works while hidden
 
 - The full Vulkan chain: swapchain, every pass, TAA/FSR, and
