@@ -1,4 +1,5 @@
 #include "azgaar/AzgaarWorld.h"
+#include "azgaar/AzgaarSettlements.h"
 #include <jansson.h>
 #include <math.h>
 #include <ctype.h>
@@ -567,7 +568,28 @@ static inline float azgaarRiverSmoothstep(float edge0, float edge1, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-void azgaarRiverCarveBuild(AzgaarWorld* world) {
+static inline void azgaarRiverBankProfile(float w, float bankNoise,
+                                           float* outHw, float* outDep, float* outInner) {
+    // Bank falloff is at least 8 m (>= 2 heightmap texels on the 4 m lattice),
+    // so the carved trough resolves smoothly instead of stepping across cells.
+    float hw = w * 0.5f * (1.0f + 0.10f * bankNoise);
+    if (hw < 10.0f) hw = 10.0f;
+    float dep = 0.9f + 0.04f * w;
+    if (dep < 0.9f) dep = 0.9f;
+    if (dep > 2.6f) dep = 2.6f;
+    dep *= 1.0f + 0.06f * bankNoise;
+    float falloff = 8.0f + 0.10f * w;
+    float inner = hw - falloff;
+    if (inner < 0.0f) inner = 0.0f;
+    if (inner > hw) inner = hw;
+    *outHw    = hw;
+    *outDep   = dep;
+    *outInner = inner;
+}
+
+void azgaarRiverCarveBuild(AzgaarWorld* world,
+                           float (*naturalHeightAt)(void* userData, float wx, float wz),
+                           void* userData) {
     if (!world) return;
     AzgaarRiverCarveIndex& idx = world->riverCarve;
     idx = AzgaarRiverCarveIndex{};
@@ -597,33 +619,79 @@ void azgaarRiverCarveBuild(AzgaarWorld* world) {
         const AzgaarRiver* river = &world->rivers[r];
         u32 n = river->pointCount;
         if (river->pointsPx.empty() || n < 2u) continue;
-        std::vector<float> wx(n), wz(n);
+        std::vector<float> wx(n), wz(n), cumDist(n, 0.0f);
+        float totalLen = 0.0f;
         for (u32 i = 0; i < n; ++i) {
             azgaarMapToWorld(world, river->pointsPx[i * 2], river->pointsPx[i * 2 + 1],
                              &wx[i], &wz[i]);
+            cumDist[i] = totalLen;
+            if (i + 1u < n) {
+                float ex = wx[i + 1u] - wx[i];
+                float ez = wz[i + 1u] - wz[i];
+                totalLen += sqrtf(ex * ex + ez * ez);
+            }
         }
-        // Width profile fraction uses the actual world-space centerline
-        // length (the metadata `length` is in map pixels, not metres).
-        float totalLen = 0.0f;
-        for (u32 i = 0; i + 1u < n; ++i) {
-            float ex = wx[i + 1u] - wx[i];
-            float ez = wz[i + 1u] - wz[i];
-            totalLen += sqrtf(ex * ex + ez * ez);
+        // Precompute the bed elevation along the centerline once, then smooth
+        // it along the flow.  This removes step-to-step discontinuities at
+        // polyline corners and avoids 3 expensive natural-height queries per
+        // terrain/ribbon height sample.
+        std::vector<float> bedSmooth(n, 0.0f);
+        {
+            std::vector<float> bedRaw(n, 0.0f);
+            for (u32 i = 0; i < n; ++i) {
+                float frac = totalLen > 1e-6f ? cumDist[i] / totalLen : 0.0f;
+                float w = azgaarRiverCarveWidthMeters(world, river, frac);
+                float bankNoise = azgaarRiverBankNoiseAt(wx[i], wz[i]);
+                float hw, dep, inner;
+                azgaarRiverBankProfile(w, bankNoise, &hw, &dep, &inner);
+                u32 prev = i > 0u ? i - 1u : 0u;
+                u32 next = i + 1u < n ? i + 1u : i;
+                float dx = wx[next] - wx[prev];
+                float dz = wz[next] - wz[prev];
+                float len = sqrtf(dx * dx + dz * dz);
+                float px = len > 1e-6f ? -dz / len : 0.0f;
+                float pz = len > 1e-6f ? dx / len : 1.0f;
+                auto naturalAt = [&](float x, float z) {
+                    if (naturalHeightAt) return naturalHeightAt(userData, x, z);
+                    float mapX = static_cast<float>(world->widthPx) * 0.5f - x / static_cast<float>(world->metersPerPixel);
+                    float mapY = static_cast<float>(world->heightPx) * 0.5f - z / static_cast<float>(world->metersPerPixel);
+                    return azgaarSettlementsPlateauY(
+                        world, x, z,
+                        azgaarHeightToMeters(world, azgaarWorldSampleHeightSmooth(world, mapX, mapY)));
+                };
+                float centerY = naturalAt(wx[i], wz[i]);
+                float bankL   = naturalAt(wx[i] + px * hw, wz[i] + pz * hw);
+                float bankR   = naturalAt(wx[i] - px * hw, wz[i] - pz * hw);
+                bedRaw[i] = fminf(centerY, fminf(bankL, bankR)) - dep;
+            }
+            // +/-3 samples (~12 m) triangular smoothing along the flow.
+            for (u32 i = 0; i < n; ++i) {
+                float sum = 0.0f;
+                float wsum = 0.0f;
+                for (i32 j = -3; j <= 3; ++j) {
+                    i32 k = static_cast<i32>(i) + j;
+                    if (k < 0 || k >= static_cast<i32>(n)) continue;
+                    float weight = 4.0f - static_cast<float>(j < 0 ? -j : j);
+                    sum += bedRaw[static_cast<u32>(k)] * weight;
+                    wsum += weight;
+                }
+                bedSmooth[i] = sum / wsum;
+            }
         }
-        float cum = 0.0f;
         for (u32 i = 0; i + 1u < n; ++i) {
             float ex = wx[i + 1u] - wx[i];
             float ez = wz[i + 1u] - wz[i];
             float segLen = sqrtf(ex * ex + ez * ez);
-            float fracA = totalLen > 1e-6f ? cum / totalLen : 0.0f;
-            float fracB = totalLen > 1e-6f ? (cum + segLen) / totalLen : 1.0f;
-            cum += segLen;
+            float fracA = totalLen > 1e-6f ? cumDist[i] / totalLen : 0.0f;
+            float fracB = totalLen > 1e-6f ? (cumDist[i] + segLen) / totalLen : 1.0f;
             if (segLen < 1e-4f) continue;
             AzgaarRiverCarveSeg s;
             s.ax = wx[i];      s.az = wz[i];
             s.bx = wx[i + 1u]; s.bz = wz[i + 1u];
             s.widthA = azgaarRiverCarveWidthMeters(world, river, fracA);
             s.widthB = azgaarRiverCarveWidthMeters(world, river, fracB);
+            s.bedYA  = bedSmooth[i];
+            s.bedYB  = bedSmooth[i + 1u];
             idx.segs.push_back(s);
         }
     }
@@ -692,8 +760,7 @@ float azgaarRiverBankNoiseAt(float wx, float wz) {
 }
 
 static float azgaarRiverCarveDepthImpl(
-    const AzgaarWorld* world, float wx, float wz, float naturalY,
-    float (*naturalHeightAt)(void* userData, float wx, float wz), void* userData) {
+    const AzgaarWorld* world, float wx, float wz, float naturalY, bool useBedY) {
     if (!world) return 0.0f;
     const AzgaarRiverCarveIndex& idx = world->riverCarve;
     if (idx.segs.empty()) return 0.0f;
@@ -714,10 +781,9 @@ static float azgaarRiverCarveDepthImpl(
     float best = 0.0f;
     for (u32 i = start; i < end; ++i) {
         const AzgaarRiverCarveSeg& s = idx.segs[idx.cellSegs[i]];
-        // Cheap bounding-box reject before the projection/sqrt.  The segment
-        // half-width is at most 1.1x the metadata width (bank noise), so this
-        // never rejects a segment that could actually carve the point.
-        float segHalfW = fmaxf(s.widthA, s.widthB) * 0.55f;
+        // Bounding-box reject with the full minimum half-width (10 m bank
+        // floor + bank noise), so no carving segment is culled.
+        float segHalfW = fmaxf(fmaxf(s.widthA, s.widthB) * 0.55f, 11.0f);
         if (wx < fminf(s.ax, s.bx) - segHalfW || wx > fmaxf(s.ax, s.bx) + segHalfW ||
             wz < fminf(s.az, s.bz) - segHalfW || wz > fmaxf(s.az, s.bz) + segHalfW) {
             continue;
@@ -739,42 +805,18 @@ static float azgaarRiverCarveDepthImpl(
         // Every point in a cross-section then sees the same width and depth,
         // which is what makes the carved bed level across the river.
         float bankNoise = azgaarRiverBankNoiseAt(centerX, centerZ);
-        float hw = w * 0.5f * (1.0f + 0.10f * bankNoise);
-        if (hw < 0.5f) hw = 0.5f;
+        float hw, dep, inner;
+        azgaarRiverBankProfile(w, bankNoise, &hw, &dep, &inner);
         if (d2 >= hw * hw) continue;
         float d = sqrtf(d2);
-        float dep = 0.9f + 0.04f * w;
-        if (dep < 0.9f) dep = 0.9f;
-        if (dep > 2.6f) dep = 2.6f;
-        dep *= 1.0f + 0.06f * bankNoise;
-        float innerFrac = 0.55f + 0.10f * fminf(w / 40.0f, 1.0f) + 0.06f * bankNoise;
-        float inner = hw * innerFrac;
-        if (inner < 0.0f) inner = 0.0f;
-        if (inner > hw) inner = hw;
         float profile = 1.0f - azgaarRiverSmoothstep(inner, hw, d);
-        float carve = dep * profile;
-
-        if (naturalHeightAt && profile > 0.0f) {
-            float len = sqrtf(len2);
-            float px = len > 1e-6f ? -ez / len : 0.0f;
-            float pz = len > 1e-6f ? ex / len : 1.0f;
-            auto naturalAt = [&](float x, float z) {
-                // The query's natural height was already evaluated by the
-                // caller. Reuse it when this sample is exactly that point;
-                // the callback is pure, so this preserves the result bits.
-                if (x == wx && z == wz) return naturalY;
-                return naturalHeightAt(userData, x, z);
-            };
-            float centerY = naturalAt(centerX, centerZ);
-            float bankL = naturalAt(centerX + px * hw, centerZ + pz * hw);
-            float bankR = naturalAt(centerX - px * hw, centerZ - pz * hw);
-            float bedY = fminf(centerY, fminf(bankL, bankR)) - dep;
-
-            // Blend from the shared bed to the natural bank.  Unlike simply
-            // subtracting dep from every point, this removes the terrain's
-            // cross-slope from the channel bed and never raises the ground.
+        float carve;
+        if (useBedY) {
+            float bedY = s.bedYA + (s.bedYB - s.bedYA) * t;
             carve = (naturalY - bedY) * profile;
             if (carve < 0.0f) carve = 0.0f;
+        } else {
+            carve = dep * profile;
         }
         if (carve > best) best = carve;
     }
@@ -782,18 +824,12 @@ static float azgaarRiverCarveDepthImpl(
 }
 
 float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz) {
-    return azgaarRiverCarveDepthImpl(world, wx, wz, 0.0f, nullptr, nullptr);
+    return azgaarRiverCarveDepthImpl(world, wx, wz, 0.0f, false);
 }
 
 float azgaarRiverCarveHeight(const AzgaarWorld* world, float wx, float wz,
-                             float naturalY,
-                             float (*naturalHeightAt)(void* userData, float wx, float wz),
-                             void* userData) {
-    if (!naturalHeightAt) {
-        return naturalY - azgaarRiverCarveDepth(world, wx, wz);
-    }
-    float carve = azgaarRiverCarveDepthImpl(world, wx, wz, naturalY,
-                                            naturalHeightAt, userData);
+                             float naturalY) {
+    float carve = azgaarRiverCarveDepthImpl(world, wx, wz, naturalY, true);
     return naturalY - carve;
 }
 
@@ -2810,7 +2846,6 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     // centerlines) and join them into world->rivers.  Failure-tolerant: a
     // missing section simply yields zero rivers (warn + empty).
     parseRivers(world, data, size);
-    azgaarRiverCarveBuild(world);
 
     // Workstream D (settlements): parse section 15 burgs into world->settlements
     // (positions -> world space, footprint from population, state colours).

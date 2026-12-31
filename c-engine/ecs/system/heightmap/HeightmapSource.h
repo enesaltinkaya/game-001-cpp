@@ -1,4 +1,5 @@
 #pragma once
+#include <stdint.h>
 
 /*
  * HeightmapSource
@@ -19,6 +20,13 @@ struct HeightmapSource {
     // Final terrain height in metres (sea level 0, negative = seabed) at
     // world (wx, wz).
     float (*heightAt)(void* userData, float wx, float wz);
+
+    // Optional O(tex^2) post-process of a freshly generated tile grid (before
+    // physics resample and GPU upload).  Called on the builder thread with
+    // the grid spanning the tile origin; may be nullptr.  Must be a pure
+    // function of the source and tile coordinates to preserve determinism.
+    void (*smoothHeights)(void* userData, float* heights, uint32_t tex,
+                          float originX, float originZ, float sizeMeters);
 
     void* userData;
 };}  // namespace engine

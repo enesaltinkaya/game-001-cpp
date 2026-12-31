@@ -212,15 +212,14 @@ void main() {
     }
 
     // ── Smooth analytic channel depth ────────────────────────────────────
-    // Mirrors azgaarRiverCarveDepth(): the carved channel is a rounded trough
-    // (flat-ish bed, sloped banks).  This supplies coverage where the scene
-    // depth does not identify ground.
+    // Mirrors azgaarRiverBankProfile(): the carved channel is a rounded trough
+    // with a bank falloff spanning >= 8 m (>= 2 heightmap texels).
     float bankNoise = inBankNoise;
     float carveW = max(inCarveW, 0.5);
-    float hw = max(carveW * 0.5 * (1.0 + 0.10 * bankNoise), 0.5);
+    float hw = max(carveW * 0.5 * (1.0 + 0.10 * bankNoise), 10.0);
     float dep = clamp(0.9 + 0.04 * carveW, 0.9, 2.6) * (1.0 + 0.06 * bankNoise);
-    float innerFrac = 0.55 + 0.10 * min(carveW / 40.0, 1.0) + 0.06 * bankNoise;
-    float inner = clamp(hw * innerFrac, 0.0, hw);
+    float falloff = 8.0 + 0.10 * carveW;
+    float inner = clamp(hw - falloff, 0.0, hw);
     float carve = dep * (1.0 - smoothstep(inner, hw, abs(inCrossCoord)));
     float analyticDepth = carve - dep + inTargetDepth;
 

@@ -101,7 +101,7 @@ struct AzgaarRoute {
 // The ribbon includes a shoreline-noise margin beyond the carved channel.
 // The grass mask must cover that same extent to avoid blades poking through
 // the water surface.
-constexpr float AZGAAR_RIVER_RIBBON_WIDTH_SCALE = 1.35f;
+constexpr float AZGAAR_RIVER_RIBBON_WIDTH_SCALE = 1.85f;
 
 // Azgaar river (workstream C).  Metadata
 // comes from section 32 JSON; the centerline polyline comes from the SVG
@@ -138,6 +138,7 @@ struct AzgaarRiverCarveSeg {
     float ax, az;
     float bx, bz;
     float widthA, widthB;
+    float bedYA, bedYB; // smoothed bed elevation at each centerline endpoint
 };
 
 struct AzgaarRiverCarveIndex {
@@ -340,10 +341,10 @@ float azgaarHeightToMeters(const AzgaarWorld* world, float h);
 float azgaarRiverWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
                              float frac);
 
-// Minimum carve width in metres.  The terrain lattice is ~8 m per cell, so
-// the analytic river channel profile in the azgaar_river shader resolves the
-// 12 m channel smoothly; the ribbon extends past the carve so the terrain
-// occludes its edge.
+// Minimum carve width in metres.  The terrain lattice is ~4 m per cell and
+// azgaarRiverBankProfile spreads the bank falloff over >= 8 m, so even the
+// smallest channel resolves smoothly; the ribbon extends past the carve so
+// the terrain occludes its edge.
 #define AZGAAR_RIVER_MIN_CARVE_WIDTH_M 12.0f
 // Shared by the smoothed carve centerline and the water ribbon builder.
 #define AZGAAR_RIVER_SPACING_M 4.0f
@@ -353,25 +354,23 @@ float azgaarRiverWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
 float azgaarRiverCarveWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
                                   float frac);
 
-// Build the immutable river segment index used for channel carving and water
-// level queries.  Called once after parseRivers().  No-op when the river kill
-// switch is set or there is no river geometry.
-void azgaarRiverCarveBuild(AzgaarWorld* world);
+// Build the immutable river segment index and smoothed centerline bed
+// elevations used for channel carving and water level queries.  Called once
+// from azgaarHeightmapSourceInit after the world load.
+void azgaarRiverCarveBuild(AzgaarWorld* world,
+                           float (*naturalHeightAt)(void* userData, float wx, float wz),
+                           void* userData);
 
 // Depth (metres) to subtract from the terrain at world (wx, wz) to carve the
 // river channel.  Pure function of the world's river data; returns 0 outside
 // every river footprint.
 float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz);
 
-// Carve the terrain toward a level river bed.  The natural-height callback is
-// evaluated at the projected centerline and at both channel edges; the lowest
-// of those samples becomes the bed reference.  This keeps the bed flat across
-// the channel instead of preserving the terrain's cross-slope.  Returns the
-// final height at (wx, wz), or naturalY when no carve is available.
+// Carve the terrain toward a precomputed, flow-smoothed level river bed.
+// No extra natural-height queries at sample time. Returns the final height
+// at (wx, wz), or naturalY when no carve is available.
 float azgaarRiverCarveHeight(const AzgaarWorld* world, float wx, float wz,
-                             float naturalY,
-                             float (*naturalHeightAt)(void* userData, float wx, float wz),
-                             void* userData);
+                             float naturalY);
 
 // World-anchored bank-width modulation shared by terrain carving and the
 // water ribbon (the value is interpolated to the river fragment shader).

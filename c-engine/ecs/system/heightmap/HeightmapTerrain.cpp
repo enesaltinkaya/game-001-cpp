@@ -232,6 +232,14 @@ static void heightmapTerrainGenerateGrids(HeightmapTerrain* ht, HeightmapTile* t
         }
     }
 
+    // Optional source-specific smoothing of the tile grid before physics
+    // resampling.  Uses only the pure source heightAt for the border halo,
+    // so neighbouring tiles stay bit-identical at shared borders.
+    if (ht->source.smoothHeights) {
+        ht->source.smoothHeights(ht->source.userData, heights.data(), tex,
+                                 tile->originX, tile->originZ, tile->sizeMeters);
+    }
+
     // Physics grid: bilinear resample of the fine grid. Endpoints coincide
     // with the fine grid's endpoints, so the physics surface shares tile
     // borders exactly (and borders with neighbouring physics grids).

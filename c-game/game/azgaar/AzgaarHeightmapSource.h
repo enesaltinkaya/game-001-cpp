@@ -18,20 +18,20 @@
  * The general geometry band is limited to wavelengths >= 64 m so it is
  * Nyquist-safe on every view of the surface (4 m CPU, physics and ring-0
  * render lattices, coarser far rings). Shorter general wavelengths only
- * perturb fragment normals (shader side). River-bed relief is the separate
- * exception: its 32/16/8 m detail is carved into the same 4 m surface so
- * rendering and physics retain the channel.
+ * perturb fragment normals (shader side). River-bed relief is limited to
+ * >= 16 m wavelengths so it is Nyquist-safe on the 4 m surface and does not
+ * form aliased saw-tooth facets under the water.
  */
 
 namespace game {
 struct AzgaarHeightmapSource {
     engine::HeightmapSource vtable;  // .userData == this struct
-    const AzgaarWorld* world;
+    AzgaarWorld* world;
     u32 noiseSeed;           // FNV-1a of the map name
     bool detailEnabled;      // false = pure FMG heights (debug)
 };
 
 void azgaarHeightmapSourceInit(AzgaarHeightmapSource* src,
-                               const AzgaarWorld* world,
+                               AzgaarWorld* world,
                                const char* mapName);
 }  // namespace game
