@@ -34,8 +34,9 @@ layout(location = 0) out vec3 outNormal;
 layout(location = 1) out vec3 outWorldPos;
 
 void main() {
-    vec3 worldPos = inPos;
-    gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(worldPos, 1.0);
+    // Keep clip-space precision in the camera's anchored coordinate system.
+    vec3 relPos = worldToAnchor(inPos);
+    gl_Position = sceneBuffer.cameras[0].viewProjectionRender * vec4(relPos, 1.0);
     outNormal   = inNormal;
-    outWorldPos = worldPos;
+    outWorldPos = anchorToWorld(relPos);
 }

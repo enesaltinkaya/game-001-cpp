@@ -30,9 +30,11 @@ layout(location = 1) out vec3 outViewNormal;
 layout(location = 2) out vec4 outClipPrev;
 
 void main() {
-    vec4 worldPos4 = vec4(inPos, 1.0);
-    gl_Position    = sceneBuffer.cameras[0].viewProjection * worldPos4;
-    outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitter * worldPos4;
-    outClipPrev    = sceneBuffer.cameras[0].prevViewProjectionNoJitter * worldPos4;
+    vec3 relPos = worldToAnchor(inPos);
+    gl_Position    = sceneBuffer.cameras[0].viewProjectionRender * vec4(relPos, 1.0);
+    outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitterRender * vec4(relPos, 1.0);
+
+    vec3 prevRelPos = prevWorldToAnchor(inPos);
+    outClipPrev = sceneBuffer.cameras[0].prevViewProjectionNoJitterRender * vec4(prevRelPos, 1.0);
     outViewNormal  = normalize((sceneBuffer.cameras[0].view * vec4(inNormal, 0.0)).xyz);
 }
