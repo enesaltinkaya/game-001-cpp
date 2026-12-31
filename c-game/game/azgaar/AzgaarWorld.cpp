@@ -60,7 +60,10 @@ float azgaarHeightToMeters(const AzgaarWorld* world, float h) {
     // The first AZGAAR_WATER_BLEND band is smoothed so the coastline isn't a
     // hard cliff where land cells first emerge.
     if (h >= AZGAAR_SEA_LEVEL_HEIGHT) {
-        float coastBase = powf(AZGAAR_SEA_LEVEL_HEIGHT - AZGAAR_HEIGHT_OFFSET, exponent);
+        float coastBase = world ? world->heightCoastBaseMeters : 0.0f;
+        if (coastBase <= 0.0f) {
+            coastBase = powf(AZGAAR_SEA_LEVEL_HEIGHT - AZGAAR_HEIGHT_OFFSET, exponent);
+        }
         if (h >= AZGAAR_WATER_BLEND_HIGH)
             return powf(h - AZGAAR_HEIGHT_OFFSET, exponent) - coastBase;
         float t =
@@ -754,9 +757,16 @@ static float azgaarRiverCarveDepthImpl(
             float len = sqrtf(len2);
             float px = len > 1e-6f ? -ez / len : 0.0f;
             float pz = len > 1e-6f ? ex / len : 1.0f;
-            float centerY = naturalHeightAt(userData, centerX, centerZ);
-            float bankL = naturalHeightAt(userData, centerX + px * hw, centerZ + pz * hw);
-            float bankR = naturalHeightAt(userData, centerX - px * hw, centerZ - pz * hw);
+            auto naturalAt = [&](float x, float z) {
+                // The query's natural height was already evaluated by the
+                // caller. Reuse it when this sample is exactly that point;
+                // the callback is pure, so this preserves the result bits.
+                if (x == wx && z == wz) return naturalY;
+                return naturalHeightAt(userData, x, z);
+            };
+            float centerY = naturalAt(centerX, centerZ);
+            float bankL = naturalAt(centerX + px * hw, centerZ + pz * hw);
+            float bankR = naturalAt(centerX - px * hw, centerZ - pz * hw);
             float bedY = fminf(centerY, fminf(bankL, bankR)) - dep;
 
             // Blend from the shared bed to the natural bank.  Unlike simply
@@ -1995,10 +2005,16 @@ static u32 voroClipByBisector(VoroPt* poly, u32 n, float sx, float sy, float qx,
     return m;
 }
 
-static bool azgaarWorldBuildVoronoi(AzgaarWorld* world) {
-    if (world->cells.empty() || world->cellCount == 0u) return false;
-    if (world->cellGrid.bucketSize <= 0.0f) return false;  // needs buildCellGrid first
+struct AzgaarVoronoiJob {
+    AzgaarWorld* world;
+    std::vector<std::vector<VoroPt>>* cellPoly;
+    u32 begin;
+    u32 end;
+};
 
+static void azgaarVoronoiJobFn(void* userData) {
+    AzgaarVoronoiJob* job = static_cast<AzgaarVoronoiJob*>(userData);
+    AzgaarWorld* world    = job->world;
     const AzgaarCellGrid* g = &world->cellGrid;
     const float spacing     = g->bucketSize;
     // Start box half-extent: a few spacings — large enough to contain the cell
@@ -2008,11 +2024,7 @@ static bool azgaarWorldBuildVoronoi(AzgaarWorld* world) {
     // a cell's true Voronoi neighbours are within ~1 spacing.
     const i32 bucketRadius = 3;
 
-    // First pass: compute each cell's polygon vertex count so we can allocate
-    // a contiguous world->vertices run per cell.
-    std::vector<std::vector<VoroPt>> cellPoly(world->cellCount);
-
-    for (u32 p = 0u; p < world->cellCount; p++) {
+    for (u32 p = job->begin; p < job->end; p++) {
         float sx = world->cells[p].x;
         float sy = world->cells[p].y;
         i32 bcx  = static_cast<i32>(sx * g->invBucketSize);
@@ -2044,9 +2056,29 @@ static bool azgaarWorldBuildVoronoi(AzgaarWorld* world) {
         }
 
         if (n < 3u) continue;  // degenerate / fully clipped (shouldn't happen)
-        for (u32 k = 0u; k < n; k++) cellPoly[p].push_back(poly[k]);
+        for (u32 k = 0u; k < n; k++) (*job->cellPoly)[p].push_back(poly[k]);
         world->cells[p].neighborCount = 0u;  // neighbours unused by the plate renderer
     }
+}
+
+static bool azgaarWorldBuildVoronoi(AzgaarWorld* world) {
+    if (world->cells.empty() || world->cellCount == 0u) return false;
+    if (world->cellGrid.bucketSize <= 0.0f) return false;  // needs buildCellGrid first
+
+    // First pass: compute each cell's polygon vertex count so we can allocate
+    // a contiguous world->vertices run per cell. Each job owns a disjoint
+    // range of cells and writes only that range's polygon/metadata.
+    std::vector<std::vector<VoroPt>> cellPoly(world->cellCount);
+    const u32 jobCount = std::min(world->cellCount, static_cast<u32>(std::max(1, utils::numberOfCores() - 1)));
+    std::vector<AzgaarVoronoiJob> jobs(jobCount);
+    for (u32 j = 0u; j < jobCount; ++j) {
+        jobs[j] = {.world = world,
+                   .cellPoly = &cellPoly,
+                   .begin = static_cast<u32>((static_cast<size_t>(world->cellCount) * j) / jobCount),
+                   .end = static_cast<u32>((static_cast<size_t>(world->cellCount) * (j + 1u)) / jobCount)};
+        utils::threadPoolAddWork(nullptr, azgaarVoronoiJobFn, &jobs[j]);
+    }
+    utils::threadPoolWait(nullptr);
 
     // Commit: give each cell a contiguous run of world->vertices and an index
     // list (cell->vertices[]) pointing into it.  Vertices are NOT shared
@@ -2329,6 +2361,52 @@ static void azgaarParseWindsArray(json_t* arr, float winds[6]) {
     }
 }
 
+struct AzgaarRasterJob {
+    AzgaarWorld* world;
+    float xScale;
+    float yScale;
+    u32 rowBegin;
+    u32 rowEnd;
+};
+
+static void azgaarRasterJobFn(void* userData) {
+    AzgaarRasterJob* job = static_cast<AzgaarRasterJob*>(userData);
+    AzgaarWorld* world   = job->world;
+
+    // Each row writes disjoint texels; nearest-cell queries only read the
+    // immutable cell grid, so rows can be rasterized independently.
+    for (u32 gy = job->rowBegin; gy < job->rowEnd; gy++) {
+        for (u32 gx = 0u; gx < world->heightGridWidth; gx++) {
+            float xPx     = (gx + 0.5f) / job->xScale;
+            float yPx     = (gy + 0.5f) / job->yScale;
+            u32 cellIndex = nearestCellIndex(world, xPx, yPx);
+            if (cellIndex != (u32)-1) {
+                u32 gi            = gy * world->heightGridWidth + gx;
+                world->heightGrid[gi] = world->cells[cellIndex].height;
+                u32 biome         = world->cells[cellIndex].biome;
+                if (biome < world->biomeCount) {
+                    const float* c = world->biomes[biome].color;
+                    u8* px         = world->biomeColorGrid.data() + static_cast<size_t>(gi) * 3u;
+                    px[0]          = static_cast<u8>(c[0] * 255.0f + 0.5f);
+                    px[1]          = static_cast<u8>(c[1] * 255.0f + 0.5f);
+                    px[2]          = static_cast<u8>(c[2] * 255.0f + 0.5f);
+                }
+                if (!world->tempGrid.empty()) {
+                    const AzgaarCell* cell = &world->cells[cellIndex];
+                    world->tempGrid[gi]    = cell->temp;
+                    world->precGrid[gi]    = cell->prec;
+                    world->coastGrid[gi]   = cell->coast;
+                    world->biomeGrid[gi]   = static_cast<u8>(biome <= 255u ? biome : 255u);
+                    world->desertGrid[gi]  = (biome == AZGAAR_BIOME_HOT_DESERT ||
+                                              biome == AZGAAR_BIOME_COLD_DESERT)
+                                                 ? 1.0f
+                                                 : 0.0f;
+                }
+            }
+        }
+    }
+}
+
 static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     if (!utils::dataManagerFileExists(path)) {
         utils::warn("Azgaar .map not found: %s", path);
@@ -2418,6 +2496,8 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
         azgaarParseWinds(settings, settingsLen, world->winds);
     }
     if (world->heightExponent <= 0.0) world->heightExponent = 1.0;
+    world->heightCoastBaseMeters = powf(AZGAAR_SEA_LEVEL_HEIGHT - AZGAAR_HEIGHT_OFFSET,
+                                        static_cast<float>(world->heightExponent));
 
     // FMG .map distance: settings[0] = unit ("km"/"mi"/"m"/"ft"),
     // settings[1] = scale, so 1 pixel = scale * unitToMeters(unit) metres.
@@ -2671,39 +2751,22 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
         world->desertGrid.resize(texels, 0.0f);
     }
 
-    // Rasterize: for each grid pixel, find the nearest cell and assign its height
+    // Rasterize independent row ranges on the default thread pool. The
+    // nearest-cell queries are read-only and every output texel has one owner.
     const float xScale = static_cast<float>(world->heightGridWidth) / world->widthPx;
     const float yScale = static_cast<float>(world->heightGridHeight) / world->heightPx;
-    for (u32 gy = 0u; gy < world->heightGridHeight; gy++) {
-        for (u32 gx = 0u; gx < world->heightGridWidth; gx++) {
-            float xPx     = (gx + 0.5f) / xScale;
-            float yPx     = (gy + 0.5f) / yScale;
-            u32 cellIndex = nearestCellIndex(world, xPx, yPx);
-            if (cellIndex != (u32)-1) {
-                u32 gi            = gy * world->heightGridWidth + gx;
-                world->heightGrid[gi] = world->cells[cellIndex].height;
-                u32 biome         = world->cells[cellIndex].biome;
-                if (biome < world->biomeCount) {
-                    const float* c = world->biomes[biome].color;
-                    u8* px         = world->biomeColorGrid.data() + static_cast<size_t>(gi) * 3u;
-                    px[0]          = static_cast<u8>(c[0] * 255.0f + 0.5f);
-                    px[1]          = static_cast<u8>(c[1] * 255.0f + 0.5f);
-                    px[2]          = static_cast<u8>(c[2] * 255.0f + 0.5f);
-                }
-                if (!world->tempGrid.empty()) {
-                    const AzgaarCell* cell = &world->cells[cellIndex];
-                    world->tempGrid[gi]    = cell->temp;
-                    world->precGrid[gi]    = cell->prec;
-                    world->coastGrid[gi]   = cell->coast;
-                    world->biomeGrid[gi]   = static_cast<u8>(biome <= 255u ? biome : 255u);
-                    world->desertGrid[gi]  = (biome == AZGAAR_BIOME_HOT_DESERT ||
-                                              biome == AZGAAR_BIOME_COLD_DESERT)
-                                                 ? 1.0f
-                                                 : 0.0f;
-                }
-            }
-        }
+    const u32 rasterJobCount =
+        std::min(world->heightGridHeight, static_cast<u32>(std::max(1, utils::numberOfCores() - 1)));
+    std::vector<AzgaarRasterJob> rasterJobs(rasterJobCount);
+    for (u32 j = 0u; j < rasterJobCount; ++j) {
+        rasterJobs[j] = {.world = world,
+                         .xScale = xScale,
+                         .yScale = yScale,
+                         .rowBegin = static_cast<u32>((static_cast<size_t>(world->heightGridHeight) * j) / rasterJobCount),
+                         .rowEnd = static_cast<u32>((static_cast<size_t>(world->heightGridHeight) * (j + 1u)) / rasterJobCount)};
+        utils::threadPoolAddWork(nullptr, azgaarRasterJobFn, &rasterJobs[j]);
     }
+    utils::threadPoolWait(nullptr);
 
     // Low-pass the plateau steps (see azgaarGaussianBlurGrid) so the terrain
     // doesn't read as an ~800 m period staircase on distant hills.  The four

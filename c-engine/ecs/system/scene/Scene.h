@@ -38,6 +38,7 @@ struct Scene {
     bool hasBounds;
     bool alwaysVisible; // skip scene-level frustum culling entirely
     bool visible;
+    bool hidden;  // explicitly excluded from rendering until activated
     bool ready; // true once fully loaded and added to ecs.scenes
 
     // Async-load lifecycle (set by sceneLoadCb, handled by sceneLoadMainThread

@@ -13,6 +13,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <atomic>
 
 namespace game {
 static vec3 Y_UP = {0.0f, 1.0f, 0.0f};
@@ -48,6 +49,7 @@ struct RiverHashPoint {
 #define AZGAAR_RIVER_BANK_FREEBOARD_M 0.35f   // water surface stays this far below the lower bank
 #define AZGAAR_RIVER_BUCKET_M    10.0f   // hash bucket size
 #define AZGAAR_RIVER_HASH_STRIDE 2u     // store every 2nd ribbon sample (~8 m)
+#define AZGAAR_RIVER_SAMPLE_CHUNK 256u  // independent ground samples per worker job
 #define AZGAAR_RIVER_STRIP_SPACING_M 80.0f // wet decal spacing
 #define AZGAAR_RIVER_DECAL_MAX   2048u
 #define AZGAAR_RIVER_DECALS_ENABLED 0 // wet-strip decals disabled; analytic water covers the banks
@@ -85,7 +87,11 @@ static std::vector<RiverHashPoint> g_hashPts;
 static size_t g_hashCount, g_hashCap;
 static std::vector<RiverCenterlineCache> g_centerlines;
 static const AzgaarWorld* g_riverWorld = nullptr;
+static const AzgaarWorld* g_buildWorld = nullptr;
+static std::atomic<bool> g_riverReady{false};
 static std::vector<u8> g_grassMask;
+static double g_buildStartMs = 0.0;
+static u32 g_riverWithGeom = 0;
 static bool   g_grassMaskValid = false;
 static float  g_grassMaskAnchorX = 0.0f, g_grassMaskAnchorZ = 0.0f;
 
@@ -229,6 +235,7 @@ static void decalRemoveAll(void) {
 }
 
 void azgaarRiversClear(void) {
+    g_riverReady.store(false, std::memory_order_release);
     engine::vulkanAzgaarRiverClear();
     engine::vulkanGrassSetRiverMask(nullptr, 0u, 0u, 0.0f, 0.0f, 1.0f, 1.0f);
     decalRemoveAll();
@@ -242,6 +249,7 @@ void azgaarRiversClear(void) {
     g_hashCount = g_hashCap = 0;
     g_hashReady = false;
     g_riverWorld = nullptr;
+    g_buildWorld = nullptr;
     g_grassMask.clear();
     g_grassMaskValid = false;
     g_grassMaskAnchorX = g_grassMaskAnchorZ = 0.0f;
@@ -333,11 +341,11 @@ static float riverSampleGround(const AzgaarWorld* world, engine::HeightmapTerrai
     return riverBedFallbackHeight(world, wx, wz);
 }
 
-static u32 resampleRiver(const AzgaarWorld* world, const AzgaarRiver* r,
-                           const RiverCenterlineCache* c,
-                           RiverSample* out, u32 cap,
-                           float (*groundAt)(void* userData, float wx, float wz),
-                           void* groundUserData) {
+static u32 resampleRiverRange(const AzgaarWorld* world, const AzgaarRiver* r,
+                              const RiverCenterlineCache* c,
+                              RiverSample* out, u32 cap, u32 begin, u32 end,
+                              float (*groundAt)(void* userData, float wx, float wz),
+                              void* groundUserData) {
     if (r->pointsPx.empty() || !c || c->wx.size() < 2u) return 0;
     u32 n = static_cast<u32>(c->wx.size());
     if (n < 2u || r->pointCount < 2u) return 0;
@@ -353,14 +361,19 @@ static u32 resampleRiver(const AzgaarWorld* world, const AzgaarRiver* r,
     u32 count = azgaarRiverSampleCount(totalLen) - 1u;
     if (count + 1u > cap) count = cap - 1u;
 
-    engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
-    float seaLevel = azgaarSeaLevelMeters(world);
+    const u32 nSamples = count + 1u;
+    begin = std::min(begin, nSamples);
+    end = std::min(end, nSamples);
+    if (begin >= end) return nSamples;
 
-    // `target = k * SPACING_M` increases monotonically, so the containing
-    // segment index only moves forward.  A single running pointer keeps this
-    // O(total samples) instead of O(samples * points) per river.
+    engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
+
+    // Each chunk starts at the same centerline segment as the original
+    // running scan; samples within a chunk retain their original order.
+    float firstTarget = fminf(static_cast<float>(begin) * AZGAAR_RIVER_SPACING_M, totalLen);
     u32 seg = 0;
-    for (u32 k = 0; k <= count; ++k) {
+    while (seg + 1u < n && c->cum[seg + 1u] < firstTarget) seg++;
+    for (u32 k = begin; k < end; ++k) {
         float target = fminf(static_cast<float>(k) * AZGAAR_RIVER_SPACING_M, totalLen);
         while (seg + 1u < n && c->cum[seg + 1u] < target) seg++;
         u32 i = seg;
@@ -450,11 +463,16 @@ static u32 resampleRiver(const AzgaarWorld* world, const AzgaarRiver* r,
         out[k].ribbonWidthM = ribbonWidthM;
     }
 
+    return nSamples;
+}
+
+static void finalizeRiverSamples(const AzgaarWorld* world, RiverSample* out, u32 nSamples) {
+    float seaLevel = azgaarSeaLevelMeters(world);
+
     // Use central differences for the flow direction.  Segment-local
     // tangents make the ribbon banks and ripple frame change abruptly at
     // every resampled point; central differences give a continuous frame
     // through bends while preserving the source-to-mouth direction.
-    u32 nSamples = count + 1u;
     for (u32 k = 0; k < nSamples; ++k) {
         u32 prev = k > 0u ? k - 1u : 0u;
         u32 next = k + 1u < nSamples ? k + 1u : k;
@@ -503,7 +521,6 @@ static u32 resampleRiver(const AzgaarWorld* world, const AzgaarRiver* r,
         out[k].waterDepth = wy - out[k].bedY;
     }
 
-    return nSamples;
 }
 
 struct RiverResampleJob {
@@ -511,20 +528,23 @@ struct RiverResampleJob {
     const AzgaarRiver* river;
     const RiverCenterlineCache* centerline;
     std::vector<RiverSample>* samples;
-    u32* sampleCount;
+    u32 begin;
+    u32 end;
     float (*groundAt)(void* userData, float wx, float wz);
     void* groundUserData;
 };
 
 static void runRiverResampleJob(void* userData) {
     RiverResampleJob* job = static_cast<RiverResampleJob*>(userData);
-    *job->sampleCount = resampleRiver(job->world,
-                                      job->river,
-                                      job->centerline,
-                                      job->samples->data(),
-                                      static_cast<u32>(job->samples->size()),
-                                      job->groundAt,
-                                      job->groundUserData);
+    resampleRiverRange(job->world,
+                       job->river,
+                       job->centerline,
+                       job->samples->data(),
+                       static_cast<u32>(job->samples->size()),
+                       job->begin,
+                       job->end,
+                       job->groundAt,
+                       job->groundUserData);
 }
 
 // ── Spatial hash build (10 m buckets, sparse) ──────────────────────────
@@ -593,7 +613,7 @@ static void buildHash(void) {
 // ── Public: query the river-point hash ──────────────────────────────────
 u32 azgaarRiversNear(float wx, float wz, float radius,
                        AzgaarRiverNearHit* out, u32 maxPts) {
-    if (!g_hashReady || g_hashPts.empty()) return 0;
+    if (!g_riverReady.load(std::memory_order_acquire) || !g_hashReady || g_hashPts.empty()) return 0;
     int qbx = (int)floorf(wx / AZGAAR_RIVER_BUCKET_M);
     int qby = (int)floorf(wz / AZGAAR_RIVER_BUCKET_M);
     u32 written = 0;
@@ -629,7 +649,7 @@ u32 azgaarRiversNear(float wx, float wz, float radius,
 
 u32 azgaarRiversInRect(float minX, float minZ, float maxX, float maxZ,
                        AzgaarRiverNearHit* out, u32 maxPts) {
-    if (!g_hashReady || !out || maxPts == 0u) return 0;
+    if (!g_riverReady.load(std::memory_order_acquire) || !g_hashReady || !out || maxPts == 0u) return 0;
     u32 written = 0;
     for (u32 i = 0; i < g_hashCount && written < maxPts; ++i) {
         const RiverHashPoint& p = g_hashPts[i];
@@ -660,7 +680,7 @@ static float riverBedFallbackHeight(const AzgaarWorld* world, float wx, float wz
 // capsule with the same half-width the carve uses (width * 0.55, the 10 %
 // bank-noise maximum).  Re-centres as the grass field moves.
 void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius) {
-    if (!g_riverWorld) return;
+    if (!g_riverReady.load(std::memory_order_acquire) || !g_riverWorld) return;
     bool needRebuild = !g_grassMaskValid;
     if (!needRebuild) {
         float dx = centerX - g_grassMaskAnchorX;
@@ -755,9 +775,11 @@ void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius)
 }
 
 // ── Build entry point ────────────────────────────────────────────────────
-void azgaarRiversInit(const AzgaarWorld* world,
-                      float (*groundAt)(void* userData, float wx, float wz),
-                      void* groundUserData) {
+// CPU-only construction. The caller must clear the previous rivers on the
+// main thread and keep `world` alive until azgaarRiversPublish().
+void azgaarRiversBuildCpu(const AzgaarWorld* world,
+                          float (*groundAt)(void* userData, float wx, float wz),
+                          void* groundUserData) {
     const char* env = getenv("ENGINE_AZGAAR_RIVERS_DISABLED");
     if (env && atoi(env)) {
         utils::info("Azgaar rivers: disabled via ENGINE_AZGAAR_RIVERS_DISABLED");
@@ -768,10 +790,8 @@ void azgaarRiversInit(const AzgaarWorld* world,
         return;
     }
 
-    azgaarRiversClear();
-    g_riverWorld = world;
-
-    double t0 = utils::millies();
+    g_buildWorld = world;
+    g_buildStartMs = utils::millies();
 
     buildCenterlineCache(world);
 
@@ -804,27 +824,35 @@ void azgaarRiversInit(const AzgaarWorld* world,
     growIndices(idxNeed);
     growHash(static_cast<size_t>(totalHashPts));
 
-    // Each river is independent and only reads the immutable world/source
-    // data. Resample them concurrently, then assemble the buffers below in
-    // river order so the generated mesh and hash remain deterministic.
+    // Samples within a river are independent until the final tangent and
+    // smoothing pass. Chunk them so long rivers do not become a single
+    // critical-path job; each job writes a disjoint range of samples.
     std::vector<std::vector<RiverSample>> riverSamples(world->riverCount);
     std::vector<u32> resampledCounts(world->riverCount, 0u);
     std::vector<RiverResampleJob> resampleJobs;
-    resampleJobs.reserve(world->riverCount);
+    resampleJobs.reserve(world->riverCount * 4u);
     for (u32 i = 0; i < world->riverCount; ++i) {
         const AzgaarRiver* r = &world->rivers[i];
         u32 samples = sampleCounts[i];
-        if (r->pointCount < 2u || samples < 2u) continue;
+        if (r->pointCount < 2u || samples < 2u || r->pointsPx.empty() ||
+            g_centerlines[i].wx.size() < 2u) {
+            continue;
+        }
         riverSamples[i].resize(samples);
-        resampleJobs.push_back(RiverResampleJob{
-            .world = world,
-            .river = r,
-            .centerline = &g_centerlines[i],
-            .samples = &riverSamples[i],
-            .sampleCount = &resampledCounts[i],
-            .groundAt = groundAt,
-            .groundUserData = groundUserData,
-        });
+        resampledCounts[i] = samples;
+        for (u32 begin = 0u; begin < samples; begin += AZGAAR_RIVER_SAMPLE_CHUNK) {
+            u32 end = std::min(begin + AZGAAR_RIVER_SAMPLE_CHUNK, samples);
+            resampleJobs.push_back(RiverResampleJob{
+                .world = world,
+                .river = r,
+                .centerline = &g_centerlines[i],
+                .samples = &riverSamples[i],
+                .begin = begin,
+                .end = end,
+                .groundAt = groundAt,
+                .groundUserData = groundUserData,
+            });
+        }
     }
     if (!resampleJobs.empty()) {
         for (RiverResampleJob& job : resampleJobs) {
@@ -832,7 +860,11 @@ void azgaarRiversInit(const AzgaarWorld* world,
         }
         utils::threadPoolWait(nullptr);
     }
-
+    for (u32 i = 0; i < world->riverCount; ++i) {
+        if (resampledCounts[i] >= 2u) {
+            finalizeRiverSamples(world, riverSamples[i].data(), resampledCounts[i]);
+        }
+    }
     u32 riverWithGeom = 0;
     for (u32 i = 0; i < world->riverCount; ++i) {
         const AzgaarRiver* r = &world->rivers[i];
@@ -957,13 +989,21 @@ void azgaarRiversInit(const AzgaarWorld* world,
 
     // Build the spatial hash from the collected centerline points.
     buildHash();
+    g_riverWithGeom = riverWithGeom;
+}
 
-    // Upload the ribbon mesh to the azgaar_river pass.
+void azgaarRiversPublish(void) {
+    if (!g_buildWorld) return;
+    g_riverWorld = g_buildWorld;
+    g_buildWorld = nullptr;
+    g_riverReady.store(true, std::memory_order_release);
+
+    // Vulkan publication stays on the main thread; the CPU build above only
+    // prepares the pending mesh and grass-mask data.
     if (g_vertCount && g_idxCount) {
         vulkanAzgaarRiverSetMesh(g_verts.data(), static_cast<u32>(g_vertCount), g_indices.data(), static_cast<u32>(g_idxCount));
     }
 
-    // Publish the river-channel mask for the initial camera anchor.
     float anchorX = 0.0f, anchorZ = 0.0f;
     engine::Entity* camEntity = engine::cameraGetEntity();
     if (camEntity) {
@@ -974,7 +1014,24 @@ void azgaarRiversInit(const AzgaarWorld* world,
 
     utils::info("Azgaar rivers: %u rivers (%u with geometry), %u ribbon verts, %u indices, "
           "%u hash points, %u wet decals, built in %.1f ms",
-          world->riverCount, riverWithGeom, static_cast<u32>(g_vertCount), static_cast<u32>(g_idxCount),
-          static_cast<u32>(g_hashCount), g_decalCount, utils::millies() - t0);
+          g_riverWorld->riverCount, g_riverWithGeom, static_cast<u32>(g_vertCount), static_cast<u32>(g_idxCount),
+          static_cast<u32>(g_hashCount), g_decalCount, utils::millies() - g_buildStartMs);
+}
+
+void azgaarRiversInit(const AzgaarWorld* world,
+                      float (*groundAt)(void* userData, float wx, float wz),
+                      void* groundUserData) {
+    const char* env = getenv("ENGINE_AZGAAR_RIVERS_DISABLED");
+    if (env && atoi(env)) {
+        utils::info("Azgaar rivers: disabled via ENGINE_AZGAAR_RIVERS_DISABLED");
+        return;
+    }
+    if (world->rivers.empty() || world->riverCount == 0u) {
+        utils::info("Azgaar rivers: no river geometry, skipping");
+        return;
+    }
+    azgaarRiversClear();
+    azgaarRiversBuildCpu(world, groundAt, groundUserData);
+    azgaarRiversPublish();
 }
 }  // namespace game

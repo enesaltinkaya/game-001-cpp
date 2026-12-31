@@ -2,6 +2,14 @@
 
 Companion to [`enter-world-loading-profile.md`](enter-world-loading-profile.md).
 
+## Continuation status
+
+**Stages 7 and 8 are complete.** Stages 0–8 are recorded in [`enter-world-loading-profile.md`](enter-world-loading-profile.md), including the readiness map, measured road-hash/parse changes, river and terrain/player overlap results, secondary props optimization, and final verification.
+
+Stage 3 is deliberately **not** the next first-present optimization. The Stage 0 baseline showed that `azgaarPropsInit()` already starts after `first_terrain_present` and `first_world_present`, so moving more props work cannot improve those milestones under the current ordering. Revisit Stage 3 only for a separately measured, bounded later-frame hitch after a readiness/cancellation design exists.
+
+No further optimization stages remain in this plan. The separately noticed reentry investigation remains tracked in [`reentry-crash-plan.md`](reentry-crash-plan.md).
+
 ## Goal
 
 Minimize the time from **Enter World** to the first presented frame containing the playable world, while keeping terrain, player readiness, and later content correct.

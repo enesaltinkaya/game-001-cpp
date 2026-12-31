@@ -203,20 +203,47 @@ namespace game {
         }
     }
 
+    struct GrassImageJob {
+        const char* path = nullptr;
+        utils::Image image = {};
+        float bottomV = 1.0f;
+    };
+
+    static bool grassImageUsable(const utils::Image& img) {
+        return img.data && img.channels == 4 && img.depth == 1 && img.width > 0 && img.height > 0;
+    }
+
+    static void grassLoadImageJob(void* userData) {
+        GrassImageJob* job = static_cast<GrassImageJob*>(userData);
+        job->image         = utils::imageLoad(job->path);
+        if (grassImageUsable(job->image)) {
+            job->bottomV = grassMeasureBottomV(job->image);
+            grassPadCutoutRgb(&job->image);
+        }
+    }
+
     static void grassLoadTextures(void) {
         if (g_grassTexLoaded) return;
+        std::array<GrassImageJob, kGrassTexCount> jobs = {};
+        u32 jobCount = 0;
+
+        // Pak reads are serialized by DataManager, but decoding and cutout
+        // padding are independent per image. Keep Vulkan uploads on this thread.
         for (u32 i = 0; i < kGrassTexCount; i++) {
-            const char* path = kGrassTexPaths[i];
-            utils::Image img = {};
-            if (utils::dataManagerFileExists(path)) {
-                img = utils::imageLoad(path);
+            jobs[i].path = kGrassTexPaths[i];
+            if (utils::dataManagerFileExists(jobs[i].path)) {
+                utils::threadPoolAddWork(nullptr, grassLoadImageJob, &jobs[i]);
+                jobCount++;
             }
-            float bottomV = 1.0f;
+        }
+        if (jobCount > 0) utils::threadPoolWait(nullptr);
+
+        for (u32 i = 0; i < kGrassTexCount; i++) {
+            const char* path = jobs[i].path;
+            utils::Image& img = jobs[i].image;
+            float bottomV = jobs[i].bottomV;
             engine::Texture* t = nullptr;
-            if (img.data && img.channels == 4 && img.depth == 1 && img.width > 0 &&
-                img.height > 0) {
-                bottomV = grassMeasureBottomV(img);
-                grassPadCutoutRgb(&img);
+            if (grassImageUsable(img)) {
                 // createTextureFromRgba generates the mip chain on upload; the
                 // texture is keyed by its path like getTextureByName would.
                 t = engine::createTextureFromRgba(path,
@@ -5644,7 +5671,9 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                     g_treeVariantLimit);
 
         precomputeBiomeSpecies(world, g_biomeSpecies, AZGAAR_PROPS_MAX_BIOMES);
-        roadHashBuild(&g_roadHash, world, 20.0f);
+        // The 80 m bucket is larger than roadNear's 20 m maximum radius, so its
+        // existing 3x3 neighborhood remains conservative.
+        roadHashBuild(&g_roadHash, world, 80.0f);
         vegetationMaskBuild(world);
         engine::vulkanGrassSetClearMask(g_vegetationClearMask.data(),
                                         g_vegetationMaskW, g_vegetationMaskH,

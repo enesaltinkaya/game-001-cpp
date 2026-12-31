@@ -115,6 +115,9 @@ namespace game {
     PlayerSystem::PlayerSystem() : engine::System("player") {}
 
     static engine::Scene* playerScene;
+    static engine::Scene* playerLoadingScene;
+    static engine::Scene* pendingPlayerScene;
+    static bool playerActivationRequested;
 
     static vec3 Y_UP = {0.0f, 1.0f, 0.0f};
     static u32 playerEntityId;
@@ -369,7 +372,8 @@ namespace game {
 
     // ── scene-load callback ─────────────────────────────────────────────────────
 
-    static void playerSceneLoaded(engine::Scene* scene, void*) {
+    static void playerSceneInitialize(engine::Scene* scene) {
+        scene->hidden        = false;
         scene->alwaysVisible = true;
         playerScene          = scene;
         for (const auto& entry : scene->extras) {
@@ -524,28 +528,53 @@ namespace game {
         }
     }
 
-    static void animationsLoaded(void*) {
-        // Load immediately — the character's waitingForGround gate holds it at
-        // spawn until the streaming heightfield body under it exists.
-        engine::sceneLoadCb("models/eve.dat", playerSceneLoaded, nullptr);
+    static void playerSceneLoaded(engine::Scene* scene, void*) {
+        playerLoadingScene = nullptr;
+        if (!playerActivationRequested) {
+            pendingPlayerScene = scene;
+            scene->hidden      = true;
+            return;
+        }
+        playerSceneInitialize(scene);
     }
 
-    void PlayerSystem::added() {
-        utils::signalSubscribe("animationsLoaded", animationsLoaded);
+    void playerLoadScene(void) {
+        if (playerLoadingScene || pendingPlayerScene || playerScene) return;
+        playerLoadingScene = engine::sceneLoadCb("models/eve.dat", playerSceneLoaded, nullptr);
     }
 
-    void PlayerSystem::removed() {
-        utils::signalRemoveSubscription("animationsLoaded", animationsLoaded);
-        if (playerReady && playerScene) {
-            // The HeightmapTerrain component lives in the player scene: clear the
-            // active pointer and free its tile data while the component is still
-            // valid. Pending future tasks (grid verification, screenshots) or the
-            // heightmap streaming system must never touch a dangling instance
-            // after the scene is destroyed below.
-            engine::HeightmapTerrain* hm = engine::heightmapTerrainGetActive();
-            if (hm) {
-                engine::heightmapTerrainSetActive(nullptr);
-                engine::heightmapTerrainDestroyData(hm);
+    void playerSceneActivate(void) {
+        playerActivationRequested = true;
+        if (!pendingPlayerScene) return;
+
+        engine::Scene* scene = pendingPlayerScene;
+        pendingPlayerScene   = nullptr;
+        playerSceneInitialize(scene);
+    }
+
+    void playerSceneCancel(void) {
+        playerActivationRequested = false;
+
+        if (playerLoadingScene) {
+            // The async completion path owns the deferred destruction.
+            engine::sceneDestroy(playerLoadingScene);
+            playerLoadingScene = nullptr;
+        }
+        if (pendingPlayerScene) {
+            engine::rendererSceneDestroy(pendingPlayerScene);
+            engine::sceneDestroy(pendingPlayerScene);
+            pendingPlayerScene = nullptr;
+        }
+
+        if (playerScene) {
+            if (playerReady) {
+                // The HeightmapTerrain component lives in the player scene:
+                // clear the active pointer while its tile data is still valid.
+                engine::HeightmapTerrain* hm = engine::heightmapTerrainGetActive();
+                if (hm) {
+                    engine::heightmapTerrainSetActive(nullptr);
+                    engine::heightmapTerrainDestroyData(hm);
+                }
             }
 
             Player* player = getComponent(playerScene, Player, playerEntityId);
@@ -560,9 +589,23 @@ namespace game {
             }
             engine::rendererSceneDestroy(playerScene);
             engine::sceneDestroy(playerScene);
+            playerScene = nullptr;
         }
-        playerScene = nullptr;
-        playerReady       = false;
+        playerReady = false;
+    }
+
+    static void animationsLoaded(void*) {
+        playerLoadScene();
+        playerSceneActivate();
+    }
+
+    void PlayerSystem::added() {
+        utils::signalSubscribe("animationsLoaded", animationsLoaded);
+    }
+
+    void PlayerSystem::removed() {
+        utils::signalRemoveSubscription("animationsLoaded", animationsLoaded);
+        playerSceneCancel();
 
         // Grass follows the player; with no player there is nothing to follow.
         engine::vulkanGrassSetFieldCenter(nullptr);

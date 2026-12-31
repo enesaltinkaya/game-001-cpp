@@ -47,6 +47,15 @@ public:
 
 extern PlayerSystem playerSystem;
 engine::Scene* getPlayerScene(void);
+
+// Start the asynchronous player-scene load. A scene that finishes before
+// playerSceneActivate remains hidden and is not initialized.
+void playerLoadScene(void);
+void playerSceneActivate(void);
+
+// Cancel an in-flight/pending load or destroy the initialized player scene.
+void playerSceneCancel(void);
+
 bool playerGetFacingYaw(float* yaw);
 
 // Debug helpers for lightweight GUI/state inspection.

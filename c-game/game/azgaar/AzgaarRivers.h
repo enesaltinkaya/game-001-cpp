@@ -29,6 +29,14 @@ void azgaarRiversInit(const AzgaarWorld* world,
                       float (*groundAt)(void* userData, float wx, float wz) = nullptr,
                       void* groundUserData = nullptr);
 
+// CPU-only build for a worker thread. Clear the previous rivers on the main
+// thread first, keep `world` alive until publication, and call
+// azgaarRiversPublish() on the main thread after the worker finishes.
+void azgaarRiversBuildCpu(const AzgaarWorld* world,
+                          float (*groundAt)(void* userData, float wx, float wz) = nullptr,
+                          void* groundUserData = nullptr);
+void azgaarRiversPublish(void);
+
 // Rebuild the high-resolution river-channel mask sampled by the grass pass
 // around the grass field centre (world XZ).  Cheap when the centre has not
 // moved AZGAAR_RIVER_GRASS_MASK_REBUILD_M.

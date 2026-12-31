@@ -44,8 +44,8 @@ void SceneSystem::postUpdate() {
         /* Scene bounds are currently static and computed once by SceneParser.
          * If a scene later needs dynamic or effectively unbounded contents,
          * revisit that policy instead of rebuilding bounds here every frame. */
-        bool visible = true;
-        if (!scene->alwaysVisible && frustumPlanes && scene->hasBounds) {
+        bool visible = !scene->hidden;
+        if (visible && !scene->alwaysVisible && frustumPlanes && scene->hasBounds) {
             visible = !aabbOutsideFrustum(scene->aabbMin, scene->aabbMax, frustumPlanes);
         }
 

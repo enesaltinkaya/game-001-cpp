@@ -263,6 +263,9 @@ struct AzgaarWorld {
     double metersPerPixel;
     char   heightUnit[16];
     double heightExponent;
+    // Cached powf(coast baseline, heightExponent), initialized after parsing
+    // the height settings and shared by all natural-height samples.
+    float heightCoastBaseMeters;
     u32    cellCount;
     u32    gridVertexCount;
     u32    vertexCount;

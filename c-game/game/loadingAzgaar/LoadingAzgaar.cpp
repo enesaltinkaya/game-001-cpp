@@ -26,6 +26,8 @@
 #include "rmlui/wrapper/src/crmlui.h"
 #include "timer/Timer.h"
 #include "futuretask/FutureTask.h"
+#include <atomic>
+#include <thread>
 
 // Forward declare to avoid including AnimatorComponent.h (EventCallback name clash with crmlui.h)
 namespace engine {
@@ -96,6 +98,16 @@ static char keepAssetsOnExit;
 // Key of the deferred heavy-init future task (0 = none pending/ran).
 static int startLoadTaskKey;
 
+// River CPU construction overlaps heightmap generation. Only the main thread
+// publishes the resulting mesh/mask, and the worker is joined before teardown.
+static std::thread riverBuildThread;
+static std::atomic<bool> riverBuildDone{false};
+static bool riverBuildStarted = false;
+static bool riverPublished = false;
+static bool terrainEffectsInitialized = false;
+
+static void azgaarRiverBuildJoin(void);
+
 static void loadingAzgaarRefreshText(void) {
     snprintf(stageTextBuf, sizeof(stageTextBuf), "%s", stageTexts[loadStage]);
     snprintf(hintBuf, sizeof(hintBuf), "%s",
@@ -131,6 +143,9 @@ static void azgaarAnimationsLoaded(engine::Scene* scene, void* _) {
     loadedAnimationsScene = scene;
     scene->alwaysVisible  = true;
     engine::animationPlayBlendedByName("eve_animator", "female_walk", 0.1f, true, 1.0f);
+    // The player scene is independent of terrain generation. Parse it now;
+    // the terrain-ready animationsLoaded signal activates it.
+    playerLoadScene();
     checkReady();
 }
 
@@ -266,6 +281,7 @@ static void azgaarClimateUpload(const AzgaarWorld* world) {
 }
 
 void loadingAzgaarReleaseWorld(void) {
+    azgaarRiverBuildJoin();
     if (!worldLoaded) {
         // A failed reload may still hold textures from the previous world
         // (azgaarWorldLoad already reset the world struct on failure).
@@ -419,6 +435,8 @@ static void loadingAzgaarStartLoad(void* _) {
     if (cancelled) return;  // state was exited before the deferred start ran
 
     loadingAzgaarReleaseWorld();  // free any previously retained world
+    riverPublished = false;
+    terrainEffectsInitialized = false;
     azgaarWorld = AzgaarWorld{};
 
     loadStage = AZGAAR_LOAD_STAGE_WORLD_DATA;
@@ -486,6 +504,9 @@ static void loadingAzgaarStartLoad(void* _) {
 }
 
 void loadingAzgaarOnEnter(void) {
+    azgaarRiverBuildJoin();
+    riverPublished = false;
+    terrainEffectsInitialized = false;
     // Light state setup only (the loading GUI itself is shown by
     // LoadingAzgaarSystem::added()); the heavy init is deferred to the next
     // frame so the current frame can present the loading screen instead of
@@ -508,6 +529,7 @@ void loadingAzgaarOnEnter(void) {
 }
 
 void loadingAzgaarOnExit(void) {
+    azgaarRiverBuildJoin();
     // Cancel a heavy init that has not run yet (exit during the deferral gap).
     if (startLoadTaskKey) {
         utils::futureTaskRemove(startLoadTaskKey);
@@ -515,6 +537,7 @@ void loadingAzgaarOnExit(void) {
     }
     cancelled = 1;
     if (!keepAssetsOnExit) {
+        playerSceneCancel();
         azgaarRoadDecalsClear();
         if (loadedAnimationsScene) {
             engine::rendererSceneDestroy(loadedAnimationsScene);
@@ -538,7 +561,9 @@ void LoadingAzgaarSystem::added() {
 }
 
 void LoadingAzgaarSystem::removed() {
+    azgaarRiverBuildJoin();
     if (!keepAssetsOnExit) {
+        playerSceneCancel();
         azgaarRoadDecalsClear();
         if (loadedAnimationsScene) {
             engine::rendererSceneDestroy(loadedAnimationsScene);
@@ -552,6 +577,33 @@ void LoadingAzgaarSystem::removed() {
     document = nullptr;
     rmlUnloadModel(model);
     model = nullptr;
+}
+
+static void azgaarRiverBuildWorker(void) {
+    azgaarRiversBuildCpu(&azgaarWorld,
+                         azgaarHeightmapSrc.vtable.heightAt,
+                         &azgaarHeightmapSrc);
+    riverBuildDone.store(true, std::memory_order_release);
+}
+
+static void azgaarRiverBuildJoin(void) {
+    if (riverBuildThread.joinable()) riverBuildThread.join();
+    riverBuildStarted = false;
+}
+
+static void azgaarRiverBuildStart(void) {
+    if (riverBuildStarted) return;
+    azgaarRiversClear();
+    riverBuildDone.store(false, std::memory_order_relaxed);
+    riverBuildStarted = true;
+    riverBuildThread = std::thread(azgaarRiverBuildWorker);
+}
+
+static void azgaarRiverBuildPublishIfReady(void) {
+    if (!riverBuildStarted || !riverBuildDone.load(std::memory_order_acquire)) return;
+    azgaarRiverBuildJoin();
+    azgaarRiversPublish();
+    riverPublished = true;
 }
 
 // Use the player's saved position as-is. No snapping or height adjustment.
@@ -576,29 +628,34 @@ void LoadingAzgaarSystem::update() {
         // point. Generation queues the center tile first, so the center being
         // ready is the earliest useful gate.
         engine::heightmapTerrainUpdateWindow(&loadHeightmap, loadSpawnX, loadSpawnZ);
+        if (!riverBuildStarted && !riverPublished) azgaarRiverBuildStart();
 
         engine::HeightmapTile* centerTile = engine::heightmapTerrainGetTile(&loadHeightmap, loadCenterTileX, loadCenterTileZ);
         if (centerTile && centerTile->state == engine::HEIGHTMAP_TILE_READY) {
-            loadStage = AZGAAR_LOAD_STAGE_ANIMATIONS;
-            // Initialise the water grid once the seabed terrain is ready
-            // (water reads the depth buffer written by the terrain pass).
-            azgaarWaterInit(&azgaarWorld);
-            // GPU particle weather: needs the terrain depth buffer at
-            // runtime, not at init — start it beside the water system so
-            // snow/dust are live from the first gameplay frame.
-            azgaarWeatherInit(&azgaarWorld);
-            // Build the river ribbons + wet-strip decals + river-point hash,
-            // and upload the ribbon mesh to the azgaar_river pass.
-            azgaarRiversInit(&azgaarWorld,
-                             azgaarHeightmapSrc.vtable.heightAt,
-                             &azgaarHeightmapSrc);
-            // Landmarks (workstream E) run after the river hash so bridges
-            // can span their river; also publishes the sacred-forest density
-            // discs the props scatter queries during gameplay.
-            azgaarLandmarksInit(&azgaarWorld,
-                                azgaarHeightmapSrc.vtable.heightAt,
-                                &azgaarHeightmapSrc);
-            emitAnimationsLoadedIfTerrainReady();
+            if (!terrainEffectsInitialized) {
+                // Initialise the water grid once the seabed terrain is ready
+                // (water reads the depth buffer written by the terrain pass).
+                azgaarWaterInit(&azgaarWorld);
+                // GPU particle weather: needs the terrain depth buffer at
+                // runtime, not at init — start it beside the water system so
+                // snow/dust are live from the first gameplay frame.
+                azgaarWeatherInit(&azgaarWorld);
+                terrainEffectsInitialized = true;
+            }
+
+            // The river hash is a landmark prerequisite, so keep the loading
+            // stage here until the worker has finished and published it.
+            azgaarRiverBuildPublishIfReady();
+            if (riverPublished) {
+                // Landmarks (workstream E) run after the river hash so bridges
+                // can span their river; also publishes the sacred-forest density
+                // discs the props scatter queries during gameplay.
+                azgaarLandmarksInit(&azgaarWorld,
+                                    azgaarHeightmapSrc.vtable.heightAt,
+                                    &azgaarHeightmapSrc);
+                loadStage = AZGAAR_LOAD_STAGE_ANIMATIONS;
+                emitAnimationsLoadedIfTerrainReady();
+            }
         }
     }
 
