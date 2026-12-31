@@ -250,6 +250,7 @@ void main() {
     // the fragment's water plane is irrelevant here: coarse channel ground
     // that sits below it is still bed the water covers.
     bool sceneIsChannelGround = false;
+    float sceneDepth = analyticDepth;
     if (hasScene && sceneGround > 0.5) {
         vec2 centerXZ = inWorldPos.xz - crossXZ * inCrossCoord;
         vec2 d = scenePos.xz - centerXZ;
@@ -258,21 +259,28 @@ void main() {
                              0.5 * inCurvature * alongSigned * alongSigned;
         float sceneAcross = abs(acrossSigned);
         float sceneCarve  = dep * (1.0 - smoothstep(inner, hw, sceneAcross));
-        float sceneDepth  = sceneCarve - dep + inTargetDepth;
+        sceneDepth = sceneCarve - dep + inTargetDepth;
         sceneIsChannelGround = sceneDepth > 0.0;
     }
 
     // ── Occlusion ────────────────────────────────────────────────────────
-    // Everything nearer than the ribbon occludes it (including terrain that
-    // sits below the ribbon's water level but in front of it, e.g. a river
-    // seen above eye level over nearer ground).  Only the coarse-lattice
-    // ground the analytic profile places underwater inside the channel
-    // footprint is overpainted.
-    if (hasScene && !sceneIsChannelGround && fragLinZ > sceneLinZ + 0.02) discard;
+    // Non-ground geometry and the player still occlude the ribbon normally.
+    // Ground at the analytic bank gets a soft transition instead of a hard
+    // depth cutoff; at grazing angles the wider footprint keeps that
+    // transition visible instead of collapsing it into a one-pixel line.
+    float occlusionFade = 1.0;
+    if (hasScene && !sceneIsChannelGround && fragLinZ > sceneLinZ + 0.02) {
+        if (sceneGround < 0.5) discard;
+        float occlusionWidth = max(0.35, dpx * 0.75);
+        occlusionFade = smoothstep(-occlusionWidth, 0.0, sceneDepth);
+        if (occlusionFade <= 0.001) discard;
+    }
 
     // Feather the outer waterline smoothly from the analytic channel profile
-    // so the shore does not follow the coarse lattice triangles.
-    float channelFade = smoothstep(-0.35, 0.0, analyticDepth);
+    // so the shore does not follow the coarse lattice triangles.  Widen the
+    // band with the view footprint so it remains soft at grazing angles.
+    float channelFadeWidth = max(0.35, dpx * 0.75);
+    float channelFade = smoothstep(-channelFadeWidth, 0.0, analyticDepth);
     if (channelFade <= 0.001) discard;
 
     // ── Organic shoreline ────────────────────────────────────────────────
@@ -280,10 +288,17 @@ void main() {
     // shoreline so the edge is not a ruler-straight ribbon border.  The
     // noise only acts within the shallow band; deeper water stays pinned to
     // the undisturbed water level.
-    float shoreNoise = snoise(vec2(inWorldPos.xz * 0.55)) * 0.14 +
-                       snoise(vec2(inWorldPos.xz * 1.70 + 5.0)) * 0.06;
+    // The shoreline noise is world-anchored, so its octaves must fade with
+    // the same grazing-aware screen footprint as the ripple field.  Without
+    // this, sub-pixel noise breaks the waterline into triangular teeth.
+    float shoreNoiseFade = smoothstep(0.25, 0.60, viewY);
+    float shoreNoise = snoise(vec2(inWorldPos.xz * 0.55)) * 0.14 *
+                       shoreNoiseFade * octaveFade(1.82, dpx, dpy) +
+                       snoise(vec2(inWorldPos.xz * 1.70 + 5.0)) * 0.06 *
+                       shoreNoiseFade * octaveFade(0.59, dpx, dpy);
     float lineProx = 1.0 - smoothstep(0.35, 1.0, colorDepth);
     float shoreDepth = colorDepth + shoreNoise * lineProx;
+    float shoreFadeWidth = max(0.12, max(dpx, dpy) * 8.0);
     if (shoreDepth <= 0.0) discard;
 
     // ── Flow-advected ripples + wind chop ────────────────────────────────
@@ -458,10 +473,17 @@ void main() {
         : vec3(0.85, 0.90, 0.92);
     vec3 foamLit = foamColor * bodyLight * bodyScale;
 
+    // Fade to zero over a soft band at the waterline so the shore blends into
+    // the damp bed instead of ending on a hard ribbon boundary.
+    float shoreFade = smoothstep(0.0, shoreFadeWidth, shoreDepth) *
+                      channelFade * occlusionFade;
+
     // ── Composition ─────────────────────────────────────────────────────
-    vec2 screenUV = (gl_FragCoord.xy + 0.5) / vec2(pc.width, pc.height);
+    vec2 screenUV = gl_FragCoord.xy / vec2(pc.width, pc.height);
+    // At zero coverage, sample the scene exactly.  Otherwise the refraction
+    // offset leaves a visible seam at the ribbon's outer boundary.
     vec2 refractionOffset = clamp(gradXZ * (0.0018 / max(colorDepth, 0.45)),
-                                  vec2(-0.008), vec2(0.008));
+                                  vec2(-0.008), vec2(0.008)) * shoreFade;
     vec2 refractionUV = clamp(screenUV + refractionOffset, vec2(0.001), vec2(0.999));
     // The bed colour always comes from the visible scene: where the coarse
     // terrain sits above the water plane inside the analytic channel it is
@@ -483,9 +505,6 @@ void main() {
     // Subtle ripple-driven shading modulation (breaks up the flat body).
     surfaceColor *= 0.94 + 0.12 * smoothstep(-0.02, 0.02, hC);
 
-    // Fade to zero over a soft band at the waterline so the shore blends into
-    // the damp bed instead of ending on a hard ribbon boundary.
-    float shoreFade = smoothstep(0.0, 0.12, shoreDepth) * channelFade;
     vec3 finalColor = mix(refractedScene, surfaceColor, shoreFade);
     finalColor = mix(finalColor, foamLit, foam * shoreFade);
 
