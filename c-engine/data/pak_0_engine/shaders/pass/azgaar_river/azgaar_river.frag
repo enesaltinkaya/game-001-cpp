@@ -304,7 +304,9 @@ void main() {
                        shoreNoiseFade * octaveFade(0.59, dpx, dpy);
     float lineProx = 1.0 - smoothstep(0.35, 1.0, colorDepth);
     float shoreDepth = colorDepth + shoreNoise * lineProx;
-    float shoreFadeWidth = max(0.12, max(dpx, dpy) * 8.0);
+    // Bound the feather by local depth so a large grazing-angle footprint
+    // cannot fade the whole river back into the bed.
+    float shoreFadeWidth = max(0.12, min(max(dpx, dpy) * 8.0, colorDepth));
     if (shoreDepth <= 0.0) discard;
 
     // ── Flow-advected ripples + wind chop ────────────────────────────────
