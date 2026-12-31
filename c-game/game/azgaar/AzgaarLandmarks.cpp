@@ -82,7 +82,7 @@ static volatile u32 g_discCount = 0;
 static void landPush(engine::PropInstance* temp, u32 cap, u32* w,
                      float x, float y, float z, float yaw, float scale, u32 species,
                      float cr, float cg, float cb, float pitch = 0.0f, float roll = 0.0f,
-                     float twist = 0.0f) {
+                     float twist = 0.0f, float widthScale = 1.0f, u32 variant = 0u) {
     if (*w >= cap) return;
     engine::PropInstance* p = &temp[(*w)++];
     p->pos[0]   = x;
@@ -98,6 +98,8 @@ static void landPush(engine::PropInstance* temp, u32 cap, u32* w,
     p->pitch    = pitch;
     p->roll     = roll;
     p->twist    = twist;
+    p->variant  = variant;
+    p->widthScale = widthScale;
 }
 
 static float landGroundY(float (*groundAt)(void*, float, float), void* ud, float wx, float wz) {
@@ -116,15 +118,39 @@ struct LandBridgeCrossing {
     float x, z;
     float dirX, dirZ;  // unit route direction; the deck follows local +Z
     float span;
+    float widthScale;
 };
 
 // The river ribbon and its road-exclusion mask extend beyond the carved
 // channel. Cover that full footprint, plus a bank margin on each side, so the
 // deck reaches the approach instead of ending inside the masked gap.
-static float landBridgeSpan(float carveWidth) {
+static float landBridgeBaseSpan(float carveWidth) {
     float span = carveWidth * AZGAAR_RIVER_RIBBON_WIDTH_SCALE + 2.0f * LAND_BRIDGE_BANK_MARGIN_M;
     if (span < 8.0f) span = 8.0f;
     if (span > LAND_BRIDGE_MAX_SPAN_M) span = LAND_BRIDGE_MAX_SPAN_M;
+    return span;
+}
+
+// A shallow route/river intersection needs a longer deck along the route.
+// Compensate the local X/Y scale so the deck keeps the same physical cross-section
+// as a perpendicular crossing instead of becoming wide or tall as its span grows.
+static float landBridgeCrossingSpan(float carveWidth,
+                                    float routeX, float routeZ,
+                                    float riverX, float riverZ,
+                                    float* outWidthScale) {
+    const float baseSpan = landBridgeBaseSpan(carveWidth);
+    const float riverLen = sqrtf(riverX * riverX + riverZ * riverZ);
+    float sinAngle = 1.0f;
+    if (riverLen > 1e-6f) {
+        sinAngle = fabsf(routeX * riverZ - routeZ * riverX) / riverLen;
+        // Keep nearly parallel crossings bounded instead of creating an
+        // unbounded deck; ordinary crossings use the exact angle.
+        if (sinAngle < 0.25f) sinAngle = 0.25f;
+        if (sinAngle > 1.0f) sinAngle = 1.0f;
+    }
+    float span = baseSpan / sinAngle;
+    if (span > LAND_BRIDGE_MAX_SPAN_M) span = LAND_BRIDGE_MAX_SPAN_M;
+    *outWidthScale = baseSpan / span;
     return span;
 }
 
@@ -215,9 +241,12 @@ static void landFindBridgeCrossings(const AzgaarWorld* world,
                                                      &xHit, &zHit, &u)) continue;
 
                         float width = s.widthA + (s.widthB - s.widthA) * u;
-                        float span = landBridgeSpan(width);
+                        float widthScale;
+                        float span = landBridgeCrossingSpan(width, rx / len, rz / len,
+                                                            s.bx - s.ax, s.bz - s.az,
+                                                            &widthScale);
                         LandBridgeCrossing crossing = {
-                            xHit, zHit, rx / len, rz / len, span,
+                            xHit, zHit, rx / len, rz / len, span, widthScale,
                         };
                         out->push_back(crossing);
                     }
@@ -265,7 +294,7 @@ static float landBridgeSurfaceY(const AzgaarWorld* world,
 // the cross-slope of the banks without moving that centreline.
 static void landPushBridge(engine::PropInstance* temp, u32 cap, u32* w,
                            const AzgaarWorld* world,
-                           float x, float z, float dirX, float dirZ, float span,
+                           float x, float z, float dirX, float dirZ, float span, float widthScale,
                            float (*groundAt)(void*, float, float), void* ud, u32 seed) {
     float halfSpan = span * 0.5f;
     float bankAX = x - dirX * halfSpan;
@@ -281,7 +310,7 @@ static void landPushBridge(engine::PropInstance* temp, u32 cap, u32* w,
 
     // Local +X is the width axis after yaw.  Fit roll independently at each
     // bank and interpolate it along the deck to follow changing cross-slopes.
-    const float halfWidth = AZGAAR_BRIDGE_HALF_WIDTH * scale;
+    const float halfWidth = AZGAAR_BRIDGE_HALF_WIDTH * scale * widthScale;
     const float widthX = dirZ;
     const float widthZ = -dirX;
     const float aLeftY = landBridgeSurfaceY(world, groundAt, ud,
@@ -301,14 +330,15 @@ static void landPushBridge(engine::PropInstance* temp, u32 cap, u32* w,
     const float twist = rollB - rollA;
 
     float jit = landClamp01Jit(seed, 1, 0.90f, 1.10f);
+    const u32 variant = widthScale < 0.95f ? 1u : 0u;
     landPush(temp, cap, w, x, y, z, atan2f(dirX, dirZ), scale, AZGAAR_PROP_BRIDGE,
-             0.42f * jit, 0.31f * jit, 0.19f * jit, pitch, rollA, twist);
+             0.42f * jit, 0.31f * jit, 0.19f * jit, pitch, rollA, twist, widthScale, variant);
 }
 
 static void landGenCrossingBridge(const AzgaarWorld* world, const LandBridgeCrossing& c, u32 seed,
                                   float (*groundAt)(void*, float, float), void* ud,
                                   engine::PropInstance* temp, u32 cap, u32* w) {
-    landPushBridge(temp, cap, w, world, c.x, c.z, c.dirX, c.dirZ, c.span,
+    landPushBridge(temp, cap, w, world, c.x, c.z, c.dirX, c.dirZ, c.span, c.widthScale,
                    groundAt, ud, seed);
 }
 
@@ -445,14 +475,14 @@ static void landGenBridge(const AzgaarWorld* world, const AzgaarMarker* m, u32 s
     dirX /= len;
     dirZ /= len;
 
-    float span = landBridgeSpan(hits[nearest].carveWidthM);
+    float span = landBridgeBaseSpan(hits[nearest].carveWidthM);
 
     // The deck runs perpendicular to the river; fit its endpoints to the
     // approach surfaces on either side rather than to the carved river bed.
     float deckX = -dirZ;
     float deckZ = dirX;
     landPushBridge(temp, cap, w, world, hits[nearest].wx, hits[nearest].wz,
-                   deckX, deckZ, span, groundAt, ud, seed);
+                   deckX, deckZ, span, 1.0f, groundAt, ud, seed);
 }
 
 // Hot-spring / water-source: a small round pool decal (steam is skipped in
@@ -612,15 +642,30 @@ void azgaarLandmarksInit(const AzgaarWorld* world,
             u32 dst = offsets[sp] + cursor[sp]++;
             g_instances[dst] = temp[i];
         }
+        std::stable_sort(g_instances.begin(), g_instances.end(),
+                         [](const engine::PropInstance& a, const engine::PropInstance& b) {
+                             if (a.species != b.species) return a.species < b.species;
+                             return a.variant < b.variant;
+                         });
         g_ranges.clear();
-        u32 rc = 0;
-        for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
-            if (perSpecies[s] > 0) {
-                g_ranges.push_back(engine::PropTileRange{.species = s, .variant = 0, .start = offsets[s], .count = perSpecies[s], .aabb = {}});
-                rc++;
+        u32 start = 0;
+        while (start < g_instanceCount) {
+            u32 end = start + 1u;
+            while (end < g_instanceCount &&
+                   g_instances[end].species == g_instances[start].species &&
+                   g_instances[end].variant == g_instances[start].variant) {
+                end++;
             }
+            g_ranges.push_back(engine::PropTileRange{
+                .species = g_instances[start].species,
+                .variant = g_instances[start].variant,
+                .start = start,
+                .count = end - start,
+                .aabb = {},
+            });
+            start = end;
         }
-        g_rangeCount = rc;
+        g_rangeCount = static_cast<u32>(g_ranges.size());
 
         float halfW = static_cast<float>(world->widthPx * 0.5) * static_cast<float>(world->metersPerPixel) + 40.0f;
         float halfH = static_cast<float>(world->heightPx * 0.5) * static_cast<float>(world->metersPerPixel) + 40.0f;

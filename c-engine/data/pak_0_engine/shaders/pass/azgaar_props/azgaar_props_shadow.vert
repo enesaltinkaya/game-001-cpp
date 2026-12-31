@@ -23,6 +23,7 @@ layout(location = 6) in float inPhase;   // 0..2pi wind de-sync
 layout(location = 11) in float inPitch;
 layout(location = 15) in float inRoll;
 layout(location = 14) in float inTwist;
+layout(location = 16) in float inWidthScale;
 
 layout(location = 0) out vec2 outUV;
 layout(location = 1) flat out uint outTexId;
@@ -52,7 +53,10 @@ void main() {
     float visScale = (lodRange.y > lodRange.x) ? 1.0 : 0.0;
     float distanceOpacity = propsDistanceOpacity(dist, pc.cullDistance);
 
+    float widthScale = inWidthScale > 0.0 ? inWidthScale : 1.0;
     vec3 local = inPosition * (inScale * visScale);
+    local.x *= widthScale;
+    local.y *= widthScale;
 
     float roll = inRoll + inTwist * (inPosition.z + 0.5);
     float cr = cos(roll);

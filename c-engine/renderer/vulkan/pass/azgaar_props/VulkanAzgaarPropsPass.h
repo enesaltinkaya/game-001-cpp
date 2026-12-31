@@ -53,7 +53,7 @@ static_assert(sizeof(PropsVertex) == 48, "PropsVertex must be 48 bytes");
  * terrain.
  */
 
-// One scatter instance (CPU/GPU identical, 56 B).  `pos` is the world position
+// One scatter instance (CPU/GPU identical, 60 B).  `pos` is the world position
 // on the tile's CPU height grid (y == ground height, flush placement).  `color`
 // is the per-instance tint (biome colour x jitter; buildings would use
 // state/culture colour).  `phase` de-syncs the wind sway per instance.  `pitch`
@@ -64,7 +64,7 @@ static_assert(sizeof(PropsVertex) == 48, "PropsVertex must be 48 bytes");
 typedef struct PropInstance {
     float pos[3];
     float yaw;      // 0..2 pi
-    float scale;    // target meters (uniform)
+    float scale;    // target meters (uniform except bridge widthScale)
     float color[3]; // [0,1]
     float phase;    // 0..2 pi
     u32   species;  // id (selects the PropVariantRange rows for this species)
@@ -72,9 +72,10 @@ typedef struct PropInstance {
     float pitch;   // radians, local X rotation before yaw
     float roll;    // radians at local z=-0.5, before pitch and yaw
     float twist;   // roll change from local z=-0.5 to z=+0.5
+    float widthScale; // local X multiplier; 0 defaults to 1
 } PropInstance;
 
-static_assert(sizeof(PropInstance) == 56, "PropInstance must be 56 bytes");
+static_assert(sizeof(PropInstance) == 60, "PropInstance must be 60 bytes");
 
 // Per-(species, variant) mesh metadata, flattened to what the shader needs.
 // `indexOffset`/`indexCount` select this variant's sub-range of the merged mesh

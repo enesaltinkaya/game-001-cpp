@@ -975,7 +975,7 @@ namespace game {
 // Separate planks and open railings keep the silhouette readable up close;
 // authored vertex colours prevent the biome/instance tint flattening the wood.
 #define BRIDGE_SEG     12
-#define BRIDGE_PLANKS  24
+    static constexpr u32 kBridgePlanks = 24;
 
     static constexpr u32 kBridgeColliderSegments = BRIDGE_SEG;
     static constexpr u32 kBridgeRailStations     = 7;
@@ -990,6 +990,10 @@ namespace game {
     static constexpr u32 kBridgeBodiesPerSegment = 1 + 2 * 2;  // deck + two rails per side
     static constexpr u32 kBridgeColliderBodyCount =
         kBridgeColliderSegments * kBridgeBodiesPerSegment;
+
+    static float propsBridgeWidthScale(const engine::PropInstance& inst) {
+        return inst.widthScale > 0.0f ? inst.widthScale : 1.0f;
+    }
 
     // The underside at both deck endpoints is local y=0.  The flat end
     // tangent keeps the approach planks from cutting into the banks.
@@ -1121,14 +1125,14 @@ namespace game {
         mbSetBridgeColorSince(mb, start, color, texId);
     }
 
-    static void buildBridge(MeshBuilder* mb, u32 woodTex) {
+    static void buildBridge(MeshBuilder* mb, u32 woodTex, u32 plankCount, bool includeBraces) {
         const float HW = kBridgeHalfWidth;
         const float TH = kBridgeThickness;
         const float RL = kBridgeRailHeight;  // railing height (about 0.8 m on a 13 m span)
         const float railHalfThickness = kBridgeRailHalfThickness;
         const float postHalfWidth = kBridgePostHalfWidth;
         const float postHalfDepth = kBridgePostHalfDepth;
-        const float plankEndGap = 0.05f / static_cast<float>(BRIDGE_PLANKS);
+        const float plankEndGap = 0.05f / static_cast<float>(plankCount);
         const float endPostZOffset = postHalfDepth * 2.0f + plankEndGap;
         const float postInset = kBridgePostInset;
         float yv[BRIDGE_SEG + 1];
@@ -1146,9 +1150,9 @@ namespace game {
         const u32 pileStations[3]  = {3, 6, 9};
 
         // Individual planks with narrow gaps and deterministic tone variation.
-        for (u32 p = 0; p < BRIDGE_PLANKS; p++) {
-            float t0 = static_cast<float>(p) / static_cast<float>(BRIDGE_PLANKS);
-            float t1 = static_cast<float>(p + 1) / static_cast<float>(BRIDGE_PLANKS);
+        for (u32 p = 0; p < plankCount; p++) {
+            float t0 = static_cast<float>(p) / static_cast<float>(plankCount);
+            float t1 = static_cast<float>(p + 1) / static_cast<float>(plankCount);
             float z0 = t0 + plankEndGap - 0.5f;
             float z1 = t1 - plankEndGap - 0.5f;
             float shade =
@@ -1278,21 +1282,22 @@ namespace game {
                 mbBridgePile(mb, x, zv[k], -0.24f, yv[k] - TH, 0.008f, pileTimber, woodTex);
             }
         }
-        for (u32 side = 0; side < 2; side++) {
-            float x = side ? HW - 0.012f : -HW + 0.012f;
-            for (u32 bay = 0; bay < 2; bay++) {
-                u32 k0 = pileStations[bay];
-                u32 k1 = pileStations[bay + 1];
-                float top0 = yv[k0] - TH - 0.015f;
-                float top1 = yv[k1] - TH - 0.015f;
-                mbBridgeSegment(mb, x, zv[k0], -0.20f, zv[k1], top1, 0.0035f, 0.0035f, darkTimber, woodTex);
-                mbBridgeSegment(mb, x, zv[k0], top0, zv[k1], -0.20f, 0.0035f, 0.0035f, darkTimber, woodTex);
+        if (includeBraces) {
+            for (u32 side = 0; side < 2; side++) {
+                float x = side ? HW - 0.012f : -HW + 0.012f;
+                for (u32 bay = 0; bay < 2; bay++) {
+                    u32 k0 = pileStations[bay];
+                    u32 k1 = pileStations[bay + 1];
+                    float top0 = yv[k0] - TH - 0.015f;
+                    float top1 = yv[k1] - TH - 0.015f;
+                    mbBridgeSegment(mb, x, zv[k0], -0.20f, zv[k1], top1, 0.0035f, 0.0035f, darkTimber, woodTex);
+                    mbBridgeSegment(mb, x, zv[k0], top0, zv[k1], -0.20f, 0.0035f, 0.0035f, darkTimber, woodTex);
+                }
             }
         }
 
     }
 
-#undef BRIDGE_PLANKS
 #undef BRIDGE_SEG
 
     // ── In-engine ProcThreeTree generation ───────────────────────────────────
@@ -2106,7 +2111,8 @@ namespace game {
         buildRuinColumn(&builders[AZGAAR_PROP_RUIN_COLUMN][0]);
         buildRuinArch(&builders[AZGAAR_PROP_RUIN_ARCH][0]);
         buildMineFrame(&builders[AZGAAR_PROP_MINE_FRAME][0]);
-        buildBridge(&builders[AZGAAR_PROP_BRIDGE][0], bridgeWoodTex);
+        buildBridge(&builders[AZGAAR_PROP_BRIDGE][0], bridgeWoodTex, kBridgePlanks, true);
+        buildBridge(&builders[AZGAAR_PROP_BRIDGE][1], bridgeWoodTex, kBridgePlanks * 2u, false);
 
         // [TEMP DEBUG]
         if (getenv("ENGINE_AZGAAR_PROPS_DUMP")) {
@@ -3507,8 +3513,9 @@ namespace game {
                                           float hy,
                                           float halfLengthScale) {
         if (inst.scale <= 0.0f) return nullptr;
+        const float widthScale = propsBridgeWidthScale(inst);
         const float dz = z1 - z0;
-        const float dy = y1 - y0;
+        const float dy = (y1 - y0) * widthScale;
         const float length = sqrtf(dz * dz + dy * dy);
         const float angle = -atanf(dy / dz);
         vec3 xAxis = {1.0f, 0.0f, 0.0f};
@@ -3528,14 +3535,14 @@ namespace game {
         glm_quat_mul(qYawPitch, qRoll, qInstance);
         glm_quat_normalize(qInstance);
 
-        vec3 local = {x, (y0 + y1) * 0.5f, (z0 + z1) * 0.5f};
+        vec3 local = {x * widthScale, (y0 + y1) * 0.5f * widthScale, (z0 + z1) * 0.5f};
         vec3 rotated;
         glm_quat_rotatev(qInstance, local, rotated);
         float pos[3] = {inst.pos[0] + rotated[0] * inst.scale,
                         inst.pos[1] + rotated[1] * inst.scale,
                         inst.pos[2] + rotated[2] * inst.scale};
-        float halfExtents[3] = {hx * inst.scale,
-                                hy * inst.scale,
+        float halfExtents[3] = {hx * inst.scale * widthScale,
+                                hy * inst.scale * widthScale,
                                 length * inst.scale * halfLengthScale};
         glm_quatv(qSegment, angle, xAxis);
         glm_quat_mul(qInstance, qSegment, qFinal);
@@ -4242,10 +4249,12 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                 float sx = inst->pos[0], sy = inst->pos[1], sz = inst->pos[2];
                 float sr = inst->scale;
                 if (row < g_variantSphereRows) {
-                    sx += inst->scale * g_variantSphereC[row * 3 + 0];
+                    const float widthScale = inst->widthScale > 0.0f ? inst->widthScale : 1.0f;
+                    const float cullWidthScale = fmaxf(1.0f, widthScale);
+                    sx += inst->scale * cullWidthScale * g_variantSphereC[row * 3 + 0];
                     sy += inst->scale * g_variantSphereC[row * 3 + 1];
                     sz += inst->scale * g_variantSphereC[row * 3 + 2];
-                    sr  = inst->scale * g_variantSphereR[row];
+                    sr  = inst->scale * g_variantSphereR[row] * cullWidthScale;
                 }
                 if (clipFrustum && row < g_variantSphereRows) {
                     // Distance-scaled frustum margin: covers the frustum sweep

@@ -1,14 +1,14 @@
 {
   "phases": [
     {
-      "name": "Diagnose",
+      "name": "Observe",
       "tasks": [
         {
-          "content": "Inspect the new screenshot and reproduce the river-through-house artifact",
+          "content": "Inspect the supplied screenshot and identify the close bridge",
           "status": "completed"
         },
         {
-          "content": "Determine which part of the river fix causes distant water to show through the house",
+          "content": "Determine why the close road/bridge transition differs from the fixed far bridge",
           "status": "completed"
         }
       ]
@@ -17,11 +17,20 @@
       "name": "Fix",
       "tasks": [
         {
-          "content": "Correct the river occlusion/depth logic without reintroducing the submerged-brace bug",
+          "content": "Improve the close bridge transition while preserving the far-bridge fix",
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "name": "Verify",
+      "tasks": [
+        {
+          "content": "Build and capture the close transition for comparison",
           "status": "completed"
         },
         {
-          "content": "Build and verify both rendering cases",
+          "content": "Restore the original player location if it changes",
           "status": "completed"
         }
       ]

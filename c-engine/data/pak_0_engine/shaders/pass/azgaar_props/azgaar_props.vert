@@ -26,6 +26,7 @@ layout(location = 7) in uint inSpecies;
 layout(location = 11) in float inPitch;  // local X rotation before yaw (bridges)
 layout(location = 15) in float inRoll;   // roll at local z=-0.5
 layout(location = 14) in float inTwist;  // roll change along local Z
+layout(location = 16) in float inWidthScale; // bridge cross-section multiplier; 0 = 1
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
@@ -84,7 +85,10 @@ void main() {
 
     // Uniform scale (mesh local is already metre-scale; inScale ==
     // targetMeters / unitHeight, identical for placeholders and .glb models).
+    float widthScale = inWidthScale > 0.0 ? inWidthScale : 1.0;
     vec3 local = inPosition * (inScale * visScale);
+    local.x *= widthScale;
+    local.y *= widthScale;
 
     // Pitch around local X, then yaw around Y.  Bridges use pitch to meet
     // banks at different heights; ordinary props keep pitch at zero.
@@ -95,7 +99,10 @@ void main() {
                         -sr, cr, 0.0,
                         0.0, 0.0, 1.0);
     local = rollRot * local;
-    vec3 nrm = rollRot * inNormal;
+    vec3 nrm = inNormal;
+    nrm.x /= widthScale;
+    nrm.y /= widthScale;
+    nrm = rollRot * nrm;
 
     float cp = cos(inPitch);
     float sp = sin(inPitch);

@@ -22,6 +22,7 @@ layout(location = 7) in uint inSpecies;
 layout(location = 11) in float inPitch;
 layout(location = 15) in float inRoll;
 layout(location = 14) in float inTwist;
+layout(location = 16) in float inWidthScale;
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
@@ -67,7 +68,10 @@ void main() {
     float visScale = (lodRange.y > lodRange.x) ? 1.0 : 0.0;
     float distanceOpacity = propsDistanceOpacity(dist, pc.cullDistance);
 
+    float widthScale = inWidthScale > 0.0 ? inWidthScale : 1.0;
     vec3 local = inPosition * (inScale * visScale);
+    local.x *= widthScale;
+    local.y *= widthScale;
 
     float roll = inRoll + inTwist * (inPosition.z + 0.5);
     float cr = cos(roll);
@@ -76,7 +80,10 @@ void main() {
                         -sr, cr, 0.0,
                         0.0, 0.0, 1.0);
     local = rollRot * local;
-    vec3 nrm = rollRot * inNormal;
+    vec3 nrm = inNormal;
+    nrm.x /= widthScale;
+    nrm.y /= widthScale;
+    nrm = rollRot * nrm;
 
     float cp = cos(inPitch);
     float sp = sin(inPitch);
