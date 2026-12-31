@@ -1,19 +1,23 @@
 {
   "phases": [
     {
-      "name": "Investigate",
+      "name": "Observe",
       "tasks": [
         {
-          "content": "Inspect the bridge rails and identify why player collision is missing",
+          "content": "Capture and inspect the road/bridge transition screenshot",
+          "status": "completed"
+        },
+        {
+          "content": "Identify the road/bridge rendering or geometry code",
           "status": "completed"
         }
       ]
     },
     {
-      "name": "Implement",
+      "name": "Fix",
       "tasks": [
         {
-          "content": "Add physical collision to the bridge side rails",
+          "content": "Improve the road-to-bridge transition without changing unrelated visuals",
           "status": "completed"
         }
       ]
@@ -22,7 +26,11 @@
       "name": "Verify",
       "tasks": [
         {
-          "content": "Build and verify the collision change without disturbing the player location",
+          "content": "Build and capture a comparison screenshot",
+          "status": "completed"
+        },
+        {
+          "content": "Report any remaining limitation or player-location restoration needed",
           "status": "completed"
         }
       ]

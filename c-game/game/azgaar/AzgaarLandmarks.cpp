@@ -109,12 +109,24 @@ static float landGroundY(float (*groundAt)(void*, float, float), void* ud, float
 // route queries only inspect river segments in cells touched by the route.
 #define LAND_BRIDGE_CROSSING_DEDUP_M 12.0f
 #define LAND_BRIDGE_AUTHORED_DEDUP_M 60.0f
+#define LAND_BRIDGE_BANK_MARGIN_M    4.0f
+#define LAND_BRIDGE_MAX_SPAN_M       96.0f
 
 struct LandBridgeCrossing {
     float x, z;
     float dirX, dirZ;  // unit route direction; the deck follows local +Z
     float span;
 };
+
+// The river ribbon and its road-exclusion mask extend beyond the carved
+// channel. Cover that full footprint, plus a bank margin on each side, so the
+// deck reaches the approach instead of ending inside the masked gap.
+static float landBridgeSpan(float carveWidth) {
+    float span = carveWidth * AZGAAR_RIVER_RIBBON_WIDTH_SCALE + 2.0f * LAND_BRIDGE_BANK_MARGIN_M;
+    if (span < 8.0f) span = 8.0f;
+    if (span > LAND_BRIDGE_MAX_SPAN_M) span = LAND_BRIDGE_MAX_SPAN_M;
+    return span;
+}
 
 static bool landSegmentIntersection(float ax, float az, float bx, float bz,
                                     float cx, float cz, float dx, float dz,
@@ -203,9 +215,7 @@ static void landFindBridgeCrossings(const AzgaarWorld* world,
                                                      &xHit, &zHit, &u)) continue;
 
                         float width = s.widthA + (s.widthB - s.widthA) * u;
-                        float span = width + 8.0f;
-                        if (span < 8.0f) span = 8.0f;
-                        if (span > 48.0f) span = 48.0f;
+                        float span = landBridgeSpan(width);
                         LandBridgeCrossing crossing = {
                             xHit, zHit, rx / len, rz / len, span,
                         };
@@ -435,9 +445,7 @@ static void landGenBridge(const AzgaarWorld* world, const AzgaarMarker* m, u32 s
     dirX /= len;
     dirZ /= len;
 
-    float span = hits[nearest].carveWidthM + 8.0f; // carved channel + bank margins
-    if (span < 8.0f) span = 8.0f;
-    if (span > 48.0f) span = 48.0f;
+    float span = landBridgeSpan(hits[nearest].carveWidthM);
 
     // The deck runs perpendicular to the river; fit its endpoints to the
     // approach surfaces on either side rather than to the carved river bed.
