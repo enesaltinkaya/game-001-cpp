@@ -1034,6 +1034,41 @@ namespace game {
         mbSetBridgeColorSince(mb, start, color, texId);
     }
 
+    // Shear the post ends to follow the arch while keeping its sides vertical.
+    static void mbBridgePost(MeshBuilder* mb,
+                             float x,
+                             float z,
+                             float baseY,
+                             float topY,
+                             float hx,
+                             float hz,
+                             float slope,
+                             const float color[3],
+                             u32 texId) {
+        u32 start = mb->vertCount;
+        float cy = (baseY + topY) * 0.5f;
+        mbBridgeBox(mb,
+                    x,
+                    cy,
+                    z,
+                    hx,
+                    (topY - baseY) * 0.5f,
+                    hz,
+                    0.0f,
+                    color,
+                    texId);
+        for (u32 i = start; i < mb->vertCount; i++) {
+            engine::PropsVertex* p = &mb->verts[i];
+            p->position[1] += slope * (p->position[2] - z);
+            float ny = p->normal[1];
+            if (ny != 0.0f) {
+                float invLength = 1.0f / sqrtf(1.0f + slope * slope);
+                p->normal[1] = ny * invLength;
+                p->normal[2] = -ny * slope * invLength;
+            }
+        }
+    }
+
     // A rectangular member following the arched centreline from z0/y0 to
     // z1/y1.  hz is measured along the member before the slope rotation.
     static void mbBridgeSegment(MeshBuilder* mb,
@@ -1080,6 +1115,12 @@ namespace game {
         const float HW = kBridgeHalfWidth;
         const float TH = kBridgeThickness;
         const float RL = 0.060f;  // railing height (about 0.8 m on a 13 m span)
+        const float railHalfThickness = 0.0035f;
+        const float postHalfWidth = 0.005f;
+        const float postHalfDepth = 0.005f;
+        const float plankEndGap = 0.05f / static_cast<float>(BRIDGE_PLANKS);
+        const float endPostZOffset = postHalfDepth * 2.0f + plankEndGap;
+        const float postInset = postHalfWidth * 2.0f;
         float yv[BRIDGE_SEG + 1];
         float zv[BRIDGE_SEG + 1];
         auto deckY = [](float z) { return bridgeDeckY(z); };
@@ -1098,8 +1139,8 @@ namespace game {
         for (u32 p = 0; p < BRIDGE_PLANKS; p++) {
             float t0 = static_cast<float>(p) / static_cast<float>(BRIDGE_PLANKS);
             float t1 = static_cast<float>(p + 1) / static_cast<float>(BRIDGE_PLANKS);
-            float z0 = t0 + 0.05f / static_cast<float>(BRIDGE_PLANKS) - 0.5f;
-            float z1 = t1 - 0.05f / static_cast<float>(BRIDGE_PLANKS) - 0.5f;
+            float z0 = t0 + plankEndGap - 0.5f;
+            float z1 = t1 - plankEndGap - 0.5f;
             float shade =
                 0.86f + 0.28f * static_cast<float>((p * 17u) % 13u) / 12.0f;
             const float color[3] = {deckTimber[0] * shade,
@@ -1120,14 +1161,16 @@ namespace game {
         // Longitudinal edge beams and crossbeams give the deck a real
         // structural underside instead of a paper-thin strip.
         for (u32 side = 0; side < 2; side++) {
-            float x = side ? HW : -HW;
+            float x = side ? HW - postHalfWidth : -HW + postHalfWidth;
             for (u32 k = 0; k < BRIDGE_SEG; k++) {
+                float z0 = zv[k] + (k == 0 ? plankEndGap : 0.0f);
+                float z1 = zv[k + 1] - (k + 1u == BRIDGE_SEG ? plankEndGap : 0.0f);
                 mbBridgeSegment(mb,
                                 x,
-                                zv[k],
-                                yv[k] - TH - 0.004f,
-                                zv[k + 1],
-                                yv[k + 1] - TH - 0.004f,
+                                z0,
+                                deckY(z0) - TH - 0.004f,
+                                z1,
+                                deckY(z1) - TH - 0.004f,
                                 0.005f,
                                 0.005f,
                                 darkTimber,
@@ -1150,40 +1193,66 @@ namespace game {
 
         // Open timber railings: posts plus two rails, never a solid sheet.
         const u32 railStations = 7;
+        const u32 railStationStep = BRIDGE_SEG / (railStations - 1);
         const float endPostBaseY = -0.24f; // continue into the bank like the piles
         const float endPostTopExtension = 0.015f; // slightly taller end caps
         for (u32 s = 0; s < railStations; s++) {
             u32 k = (s * BRIDGE_SEG) / (railStations - 1);
             const bool endPost = s == 0 || s + 1u == railStations;
+            float slopeBefore = k > 0
+                                    ? (yv[k] - yv[k - 1]) / (zv[k] - zv[k - 1])
+                                    : (yv[1] - yv[0]) / (zv[1] - zv[0]);
+            float slopeAfter = k < BRIDGE_SEG
+                                   ? (yv[k + 1] - yv[k]) / (zv[k + 1] - zv[k])
+                                   : slopeBefore;
+            float jointSlope = (slopeBefore + slopeAfter) * 0.5f;
             const float postBase = endPost ? endPostBaseY : yv[k];
-            const float postTop = yv[k] + RL + (endPost ? endPostTopExtension : 0.0f);
+            const float postTop = yv[k] + RL +
+                                  (endPost ? endPostTopExtension : 0.0f);
+            float postZ = zv[k];
+            if (endPost) postZ += k == 0 ? endPostZOffset : -endPostZOffset;
             for (u32 side = 0; side < 2; side++) {
-                float x = side ? HW + 0.004f : -HW - 0.004f;
-                mbBridgeBox(mb,
-                            x,
-                            (postBase + postTop) * 0.5f,
-                            zv[k],
-                            0.005f,
-                            (postTop - postBase) * 0.5f,
-                            0.005f,
-                            0.0f,
-                            railTimber,
-                            woodTex);
+                float x = side ? HW - postInset : -HW + postInset;
+                mbBridgePost(mb,
+                             x,
+                             postZ,
+                             postBase,
+                             postTop,
+                             postHalfWidth,
+                             postHalfDepth,
+                             jointSlope,
+                             railTimber,
+                             woodTex);
             }
         }
         for (u32 side = 0; side < 2; side++) {
-            float x = side ? HW + 0.004f : -HW - 0.004f;
+            float x = side ? HW - postInset : -HW + postInset;
             for (u32 k = 0; k < BRIDGE_SEG; k++) {
                 for (u32 rail = 0; rail < 2; rail++) {
                     float h = rail == 0 ? RL : RL * 0.52f;
+                    float z0 = zv[k];
+                    float y0 = yv[k] + h;
+                    float z1 = zv[k + 1];
+                    float y1 = yv[k + 1] + h;
+                    float slope = (y1 - y0) / (z1 - z0);
+                    // Keep the angled end faces inside neighbouring members.
+                    if (k > 0 && k % railStationStep == 0) {
+                        z0 -= postHalfDepth;
+                        y0 -= slope * postHalfDepth;
+                    }
+                    if (k + 1u < BRIDGE_SEG &&
+                        (k + 1u) % railStationStep == 0) {
+                        z1 += postHalfDepth;
+                        y1 += slope * postHalfDepth;
+                    }
                     mbBridgeSegment(mb,
                                     x,
-                                    zv[k],
-                                    yv[k] + h,
-                                    zv[k + 1],
-                                    yv[k + 1] + h,
-                                    0.0035f,
-                                    0.0035f,
+                                    z0,
+                                    y0,
+                                    z1,
+                                    y1,
+                                    postHalfWidth,
+                                    railHalfThickness,
                                     railTimber,
                                     woodTex);
                 }

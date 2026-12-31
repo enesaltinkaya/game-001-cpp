@@ -4,15 +4,29 @@
       "name": "Inspect",
       "tasks": [
         {
-          "content": "Inspect the new screenshot and determine the required upper-post length change",
+          "content": "Inspect the latest screenshot and identify the protruding end-post portion",
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "name": "Fix",
+      "tasks": [
+        {
+          "content": "Remove the remaining end-post protrusion while preserving rail alignment",
           "status": "completed"
         },
         {
-          "content": "Increase the upper section of the same end post without altering the deck or lower extension",
+          "content": "Trim the longitudinal edge beams to the actual plank ends",
           "status": "completed"
-        },
+        }
+      ]
+    },
+    {
+      "name": "Verify",
+      "tasks": [
         {
-          "content": "Build and verify the change with a headless screenshot",
+          "content": "Build and capture a headless screenshot to verify the correction",
           "status": "completed"
         }
       ]
