@@ -32,11 +32,15 @@
 // the whole map, then upload them to the pass' landmark slot.  Must run AFTER
 // azgaarRiversInit (bridges query the river hash).  `groundAt` is the
 // heightmap source' exact heightAt callback (same contract as
-// azgaarSettlementsInit).  No-op when disabled or markerless.
+// azgaarSettlementsInit).  `bridgeGroundAt` optionally overrides only bridge
+// bank sampling (for example, with the rendered height lattice).  No-op when
+// disabled or markerless.
 namespace game {
 void azgaarLandmarksInit(const AzgaarWorld* world,
                          float (*groundAt)(void* userData, float wx, float wz),
-                         void* groundUserData);
+                         void* groundUserData,
+                         float (*bridgeGroundAt)(void* userData, float wx, float wz) = nullptr,
+                         void* bridgeGroundUserData = nullptr);
 void azgaarLandmarksClear(void);
 
 // Sacred-forest density boost at (wx, wz): 3.0f inside any disc, 1.0f

@@ -19,6 +19,9 @@ layout(location = 3) in float inYaw;
 layout(location = 4) in float inScale;
 layout(location = 6) in float inPhase;
 layout(location = 7) in uint inSpecies;
+layout(location = 11) in float inPitch;
+layout(location = 15) in float inRoll;
+layout(location = 14) in float inTwist;
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
@@ -66,13 +69,30 @@ void main() {
 
     vec3 local = inPosition * (inScale * visScale);
 
+    float roll = inRoll + inTwist * (inPosition.z + 0.5);
+    float cr = cos(roll);
+    float sr = sin(roll);
+    mat3 rollRot = mat3(cr, sr, 0.0,
+                        -sr, cr, 0.0,
+                        0.0, 0.0, 1.0);
+    local = rollRot * local;
+    vec3 nrm = rollRot * inNormal;
+
+    float cp = cos(inPitch);
+    float sp = sin(inPitch);
+    mat3 pitchRot = mat3(1.0, 0.0, 0.0,
+                         0.0, cp, sp,
+                         0.0, -sp, cp);
+    local = pitchRot * local;
+    nrm = pitchRot * nrm;
+
     float cy = cos(inYaw);
     float sy = sin(inYaw);
     mat3 rot = mat3(cy, 0.0, -sy,
                      0.0, 1.0, 0.0,
                      sy, 0.0,  cy);
     local = rot * local;
-    vec3 nrm = rot * inNormal;
+    nrm = rot * nrm;
 
     vec4 wind = sceneBuffer.props.wind;
     float span = max(pc.boundsMax.y - pc.boundsMin.y, 1e-3);

@@ -666,6 +666,8 @@ void LoadingAzgaarSystem::update() {
                 // discs the props scatter queries during gameplay.
                 azgaarLandmarksInit(&azgaarWorld,
                                     azgaarHeightmapSrc.vtable.heightAt,
+                                    &azgaarHeightmapSrc,
+                                    azgaarHeightmapRenderHeightAt,
                                     &azgaarHeightmapSrc);
                 loadStage = AZGAAR_LOAD_STAGE_ANIMATIONS;
                 emitAnimationsLoadedIfTerrainReady();

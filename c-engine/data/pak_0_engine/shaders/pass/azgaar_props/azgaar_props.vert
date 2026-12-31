@@ -6,7 +6,7 @@
 // ── Azgaar props vertex shader (workstream B) ─────────────────────────────
 // Instanced vegetation / landmarks.  Binding 0 = merged species mesh
 // (SceneVertex: position/normal/uv), binding 1 = per-instance transform
-// (PropInstance: pos/yaw/scale/color/phase/species).  The per-species push
+// (PropInstance: pos/yaw/pitch/scale/color/phase/species).  The per-species push
 // constants carry the local AABB (sway weight normalisation) and the sway
 // factor, so the wind animation is identical for procedural placeholders and
 // later hand-drawn .glb models (D11).
@@ -23,6 +23,9 @@ layout(location = 4) in float inScale;    // target height (metres)
 layout(location = 5) in vec3 inColor;     // per-instance tint
 layout(location = 6) in float inPhase;    // 0..2pi wind de-sync
 layout(location = 7) in uint inSpecies;
+layout(location = 11) in float inPitch;  // local X rotation before yaw (bridges)
+layout(location = 15) in float inRoll;   // roll at local z=-0.5
+layout(location = 14) in float inTwist;  // roll change along local Z
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
@@ -83,6 +86,25 @@ void main() {
     // targetMeters / unitHeight, identical for placeholders and .glb models).
     vec3 local = inPosition * (inScale * visScale);
 
+    // Pitch around local X, then yaw around Y.  Bridges use pitch to meet
+    // banks at different heights; ordinary props keep pitch at zero.
+    float roll = inRoll + inTwist * (inPosition.z + 0.5);
+    float cr = cos(roll);
+    float sr = sin(roll);
+    mat3 rollRot = mat3(cr, sr, 0.0,
+                        -sr, cr, 0.0,
+                        0.0, 0.0, 1.0);
+    local = rollRot * local;
+    vec3 nrm = rollRot * inNormal;
+
+    float cp = cos(inPitch);
+    float sp = sin(inPitch);
+    mat3 pitchRot = mat3(1.0, 0.0, 0.0,
+                         0.0, cp, sp,
+                         0.0, -sp, cp);
+    local = pitchRot * local;
+    nrm = pitchRot * nrm;
+
     // Yaw rotation around Y (trees/rocks face random headings).
     float cy = cos(inYaw);
     float sy = sin(inYaw);
@@ -90,7 +112,7 @@ void main() {
                     0.0, 1.0, 0.0,
                     sy, 0.0,  cy);
     local = rot * local;
-    vec3 nrm = rot * inNormal;
+    nrm = rot * nrm;
 
     // Wind sway: weight by the fraction of the mesh height (authored space,
     // so it is identical for unit-height placeholders and hand-drawn .glb

@@ -20,6 +20,9 @@ layout(location = 2) in vec3 inPos;      // instance world position (ground)
 layout(location = 3) in float inYaw;     // 0..2pi
 layout(location = 4) in float inScale;   // target height (metres)
 layout(location = 6) in float inPhase;   // 0..2pi wind de-sync
+layout(location = 11) in float inPitch;
+layout(location = 15) in float inRoll;
+layout(location = 14) in float inTwist;
 
 layout(location = 0) out vec2 outUV;
 layout(location = 1) flat out uint outTexId;
@@ -50,6 +53,21 @@ void main() {
     float distanceOpacity = propsDistanceOpacity(dist, pc.cullDistance);
 
     vec3 local = inPosition * (inScale * visScale);
+
+    float roll = inRoll + inTwist * (inPosition.z + 0.5);
+    float cr = cos(roll);
+    float sr = sin(roll);
+    mat3 rollRot = mat3(cr, sr, 0.0,
+                        -sr, cr, 0.0,
+                        0.0, 0.0, 1.0);
+    local = rollRot * local;
+
+    float cp = cos(inPitch);
+    float sp = sin(inPitch);
+    mat3 pitchRot = mat3(1.0, 0.0, 0.0,
+                         0.0, cp, sp,
+                         0.0, -sp, cp);
+    local = pitchRot * local;
 
     // Yaw rotation around Y (trees/rocks face random headings).
     float cy = cos(inYaw);

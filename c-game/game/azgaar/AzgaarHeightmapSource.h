@@ -34,4 +34,8 @@ struct AzgaarHeightmapSource {
 void azgaarHeightmapSourceInit(AzgaarHeightmapSource* src,
                                AzgaarWorld* world,
                                const char* mapName);
+
+// Sample the same triangulated height lattice that the terrain renderer draws.
+// This is deterministic and does not require the tile to be resident.
+float azgaarHeightmapRenderHeightAt(void* userData, float wx, float wz);
 }  // namespace game

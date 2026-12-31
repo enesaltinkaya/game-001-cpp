@@ -81,7 +81,8 @@ static volatile u32 g_discCount = 0;
 
 static void landPush(engine::PropInstance* temp, u32 cap, u32* w,
                      float x, float y, float z, float yaw, float scale, u32 species,
-                     float cr, float cg, float cb) {
+                     float cr, float cg, float cb, float pitch = 0.0f, float roll = 0.0f,
+                     float twist = 0.0f) {
     if (*w >= cap) return;
     engine::PropInstance* p = &temp[(*w)++];
     p->pos[0]   = x;
@@ -94,6 +95,9 @@ static void landPush(engine::PropInstance* temp, u32 cap, u32* w,
     p->color[2] = cb;
     p->phase    = 0.0f;
     p->species  = species;
+    p->pitch    = pitch;
+    p->roll     = roll;
+    p->twist    = twist;
 }
 
 static float landGroundY(float (*groundAt)(void*, float, float), void* ud, float wx, float wz) {
@@ -105,7 +109,6 @@ static float landGroundY(float (*groundAt)(void*, float, float), void* ud, float
 // route queries only inspect river segments in cells touched by the route.
 #define LAND_BRIDGE_CROSSING_DEDUP_M 12.0f
 #define LAND_BRIDGE_AUTHORED_DEDUP_M 60.0f
-#define LAND_BRIDGE_BANK_MARGIN_M    12.0f
 
 struct LandBridgeCrossing {
     float x, z;
@@ -238,32 +241,65 @@ static void landFindBridgeCrossings(const AzgaarWorld* world,
     out->swap(unique);
 }
 
+static float landBridgeSurfaceY(const AzgaarWorld* world,
+                                float (*groundAt)(void*, float, float), void* ud,
+                                float wx, float wz) {
+    float y = landGroundY(groundAt, ud, wx, wz);
+    float roadY;
+    if (azgaarRoadCorridorSample(wx, wz, y, &roadY)) y = roadY;
+    return fmaxf(y, azgaarSeaLevelMeters(world));
+}
+
+// Fit the deck underside between the two approach surfaces.  The underside at
+// local z = +/-0.5 is y = 0; pitch fits the centreline and roll/twist fit
+// the cross-slope of the banks without moving that centreline.
 static void landPushBridge(engine::PropInstance* temp, u32 cap, u32* w,
-                           float x, float y, float z, float yaw, float span, u32 seed) {
+                           const AzgaarWorld* world,
+                           float x, float z, float dirX, float dirZ, float span,
+                           float (*groundAt)(void*, float, float), void* ud, u32 seed) {
+    float halfSpan = span * 0.5f;
+    float bankAX = x - dirX * halfSpan;
+    float bankAZ = z - dirZ * halfSpan;
+    float bankBX = x + dirX * halfSpan;
+    float bankBZ = z + dirZ * halfSpan;
+    float bankAY = landBridgeSurfaceY(world, groundAt, ud, bankAX, bankAZ);
+    float bankBY = landBridgeSurfaceY(world, groundAt, ud, bankBX, bankBZ);
+    float rise = bankBY - bankAY;
+    float pitch = -atan2f(rise, span);
+    float scale = sqrtf(span * span + rise * rise);
+    float y = (bankAY + bankBY) * 0.5f;
+
+    // Local +X is the width axis after yaw.  Fit roll independently at each
+    // bank and interpolate it along the deck to follow changing cross-slopes.
+    const float halfWidth = AZGAAR_BRIDGE_HALF_WIDTH * scale;
+    const float widthX = dirZ;
+    const float widthZ = -dirX;
+    const float aLeftY = landBridgeSurfaceY(world, groundAt, ud,
+                                            bankAX + widthX * halfWidth,
+                                            bankAZ + widthZ * halfWidth);
+    const float aRightY = landBridgeSurfaceY(world, groundAt, ud,
+                                             bankAX - widthX * halfWidth,
+                                             bankAZ - widthZ * halfWidth);
+    const float bLeftY = landBridgeSurfaceY(world, groundAt, ud,
+                                            bankBX + widthX * halfWidth,
+                                            bankBZ + widthZ * halfWidth);
+    const float bRightY = landBridgeSurfaceY(world, groundAt, ud,
+                                             bankBX - widthX * halfWidth,
+                                             bankBZ - widthZ * halfWidth);
+    const float rollA = atan2f(aLeftY - aRightY, 2.0f * halfWidth);
+    const float rollB = atan2f(bLeftY - bRightY, 2.0f * halfWidth);
+    const float twist = rollB - rollA;
+
     float jit = landClamp01Jit(seed, 1, 0.90f, 1.10f);
-    landPush(temp, cap, w, x, y, z, yaw, span, AZGAAR_PROP_BRIDGE,
-             0.42f * jit, 0.31f * jit, 0.19f * jit);
+    landPush(temp, cap, w, x, y, z, atan2f(dirX, dirZ), scale, AZGAAR_PROP_BRIDGE,
+             0.42f * jit, 0.31f * jit, 0.19f * jit, pitch, rollA, twist);
 }
 
 static void landGenCrossingBridge(const AzgaarWorld* world, const LandBridgeCrossing& c, u32 seed,
                                   float (*groundAt)(void*, float, float), void* ud,
                                   engine::PropInstance* temp, u32 cap, u32* w) {
-    // Sample both sides along the route, outside the carved channel, so the
-    // deck joins the banks instead of sitting on the river bed.
-    float reach = c.span * 0.5f + LAND_BRIDGE_BANK_MARGIN_M;
-    float bankAX = c.x - c.dirX * reach, bankAZ = c.z - c.dirZ * reach;
-    float bankBX = c.x + c.dirX * reach, bankBZ = c.z + c.dirZ * reach;
-    float bankAY = landGroundY(groundAt, ud, bankAX, bankAZ);
-    float bankBY = landGroundY(groundAt, ud, bankBX, bankBZ);
-    float naturalY = landGroundY(groundAt, ud, c.x, c.z);
-    float y = fmaxf(naturalY, fmaxf(bankAY, bankBY));
-
-    float roadY;
-    if (azgaarRoadCorridorSample(c.x, c.z, naturalY, &roadY)) y = fmaxf(y, roadY);
-    y = fmaxf(y, azgaarSeaLevelMeters(world));
-
-    landPushBridge(temp, cap, w, c.x, y, c.z,
-                   atan2f(c.dirX, c.dirZ), c.span, seed);
+    landPushBridge(temp, cap, w, world, c.x, c.z, c.dirX, c.dirZ, c.span,
+                   groundAt, ud, seed);
 }
 
 // ── Per-kind generation ────────────────────────────────────────────────────
@@ -399,27 +435,16 @@ static void landGenBridge(const AzgaarWorld* world, const AzgaarMarker* m, u32 s
     dirX /= len;
     dirZ /= len;
 
-    float span = hits[nearest].widthM + 8.0f; // river width + bank margins
+    float span = hits[nearest].carveWidthM + 8.0f; // carved channel + bank margins
     if (span < 8.0f) span = 8.0f;
     if (span > 48.0f) span = 48.0f;
 
-    float seaY = azgaarSeaLevelMeters(world);
-    // Sample the two banks along the deck direction, not the carved river bed.
-    // This keeps the low approach ends close to the ground on both sides.
-    float reach  = span * 0.5f + LAND_BRIDGE_BANK_MARGIN_M;
-    float deckX  = -dirZ;
-    float deckZ  = dirX;
-    float bankAY = landGroundY(groundAt, ud,
-                               hits[nearest].wx - deckX * reach,
-                               hits[nearest].wz - deckZ * reach);
-    float bankBY = landGroundY(groundAt, ud,
-                               hits[nearest].wx + deckX * reach,
-                               hits[nearest].wz + deckZ * reach);
-    float y = fmaxf(fmaxf(bankAY, bankBY), seaY);
-    // Deck is authored along local +Z; rotate the flow yaw by 90° so the
-    // deck spans PERPENDICULAR to the river, not along it.
-    landPushBridge(temp, cap, w, hits[nearest].wx, y, hits[nearest].wz,
-                   atan2f(-dirZ, dirX), span, seed);
+    // The deck runs perpendicular to the river; fit its endpoints to the
+    // approach surfaces on either side rather than to the carved river bed.
+    float deckX = -dirZ;
+    float deckZ = dirX;
+    landPushBridge(temp, cap, w, world, hits[nearest].wx, hits[nearest].wz,
+                   deckX, deckZ, span, groundAt, ud, seed);
 }
 
 // Hot-spring / water-source: a small round pool decal (steam is skipped in
@@ -455,13 +480,20 @@ static void landGenPoolDecal(const AzgaarMarker* m, u32 seed, bool hot,
 
 void azgaarLandmarksInit(const AzgaarWorld* world,
                          float (*groundAt)(void* userData, float wx, float wz),
-                         void* groundUserData) {
+                         void* groundUserData,
+                         float (*bridgeGroundAt)(void* userData, float wx, float wz),
+                         void* bridgeGroundUserData) {
     if (!world) return;
     azgaarLandmarksClear();
     g_world    = world;
     g_mapSeed  = landMapSeed(world->mapName);
     g_disabled = getenv("ENGINE_AZGAAR_LANDMARKS_DISABLED") != nullptr;
     if (g_disabled) return;
+
+    if (!bridgeGroundAt) {
+        bridgeGroundAt = groundAt;
+        bridgeGroundUserData = groundUserData;
+    }
 
     std::vector<LandBridgeCrossing> crossings;
     landFindBridgeCrossings(world, &crossings);
@@ -506,7 +538,7 @@ void azgaarLandmarksInit(const AzgaarWorld* world,
             mines++;
             break;
         case AZGAAR_MARKER_BRIDGE:
-            landGenBridge(world, m, seed, groundAt, groundUserData, temp.data(), cap, &write);
+            landGenBridge(world, m, seed, bridgeGroundAt, bridgeGroundUserData, temp.data(), cap, &write);
             bridges++;
             break;
         case AZGAAR_MARKER_HOT_SPRING:
@@ -547,7 +579,7 @@ void azgaarLandmarksInit(const AzgaarWorld* world,
 
         u32 seed = g_mapSeed ^ (i + 1u) * 374761393u;
         u32 before = write;
-        landGenCrossingBridge(world, c, seed, groundAt, groundUserData, temp.data(), cap, &write);
+        landGenCrossingBridge(world, c, seed, bridgeGroundAt, bridgeGroundUserData, temp.data(), cap, &write);
         if (write != before) autoBridges++;
     }
     g_instanceCount = write;

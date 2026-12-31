@@ -450,10 +450,11 @@ static void propsStatsLogSlot(u32 slot, const char* label, const PropsDrawStats&
 // Mesh vertices (PropsVertex layout, 48 B) carry position (loc 0), normal
 // (loc 1), uv (loc 8, for the flower alpha test) and a per-vertex texture-array
 // index (loc 9, selects textures[id] in the global set 0).  Instances
-// (PropInstance, 44 B) are binding 1 at instance rate: pos (loc 2), yaw (loc 3),
-// scale (loc 4), color (loc 5), phase (loc 6), species (loc 7).  The `variant`
-// field (offset 40) is a CPU-side grouping key only — the pass binds the matching
-// variant's index sub-range, so no new GPU vertex attribute is added.
+// (PropInstance, 56 B) are binding 1 at instance rate: pos (loc 2), yaw (loc 3),
+// scale (loc 4), color (loc 5), phase (loc 6), species (loc 7), pitch (loc 11),
+// roll (loc 15), twist (loc 14).
+// The `variant` field (offset 40) is a CPU-side grouping key only — the pass binds
+// the matching variant's index sub-range, so no GPU vertex attribute is added for it.
 static VkVertexInputBindingDescription vertexBindings[] = {
     {.binding = 0, .stride = sizeof(PropsVertex), .inputRate = VK_VERTEX_INPUT_RATE_VERTEX},
     {.binding = 1, .stride = sizeof(PropInstance), .inputRate = VK_VERTEX_INPUT_RATE_INSTANCE},
@@ -470,6 +471,9 @@ static VkVertexInputAttributeDescription vertexAttrs[] = {
     {.location = 5, .binding = 1, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 20},
     {.location = 6, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 32},
     {.location = 7, .binding = 1, .format = VK_FORMAT_R32_UINT, .offset = 36},
+    {.location = 11, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 44},
+    {.location = 14, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 52},
+    {.location = 15, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 48},
 };
 
 // Per-pipeline subsets of the full attribute list, matching each vertex
@@ -486,6 +490,9 @@ static VkVertexInputAttributeDescription depthPrepassAttrs[] = {
     {.location = 4, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 16},
     {.location = 6, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 32},
     {.location = 7, .binding = 1, .format = VK_FORMAT_R32_UINT, .offset = 36},
+    {.location = 11, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 44},
+    {.location = 14, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 52},
+    {.location = 15, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 48},
 };
 static VkVertexInputAttributeDescription shadowAttrs[] = { // only what azgaar_props_shadow.vert reads
     {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
@@ -495,6 +502,9 @@ static VkVertexInputAttributeDescription shadowAttrs[] = { // only what azgaar_p
     {.location = 3, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 12},
     {.location = 4, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 16},
     {.location = 6, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 32},
+    {.location = 11, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 44},
+    {.location = 14, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 52},
+    {.location = 15, .binding = 1, .format = VK_FORMAT_R32_SFLOAT, .offset = 48},
 };
 // Impostor card vertex input: instance attributes only.  The quad corners come
 // from gl_VertexIndex (non-indexed draw), so no mesh attribute is read; binding
@@ -561,7 +571,7 @@ static void recreatePipelines(void) {
         .clearColor4          = {0, 0, 0, 0}, .clearColor4Enabled = 0, // terrain pass clears; props load on top
         .clearDepth           = {0, 0}, .clearDepthEnabled = 0,
         .vertexAttributes     = vertexAttrs,
-        .vertexAttributeCount = 11,
+        .vertexAttributeCount = 14,
         .vertexBindings       = vertexBindings,
         .vertexBindingCount   = 2);
 
@@ -590,7 +600,7 @@ static void recreatePipelines(void) {
         .depthFormat          = VK_FORMAT_D32_SFLOAT,
         .noCull               = 1,
         .vertexAttributes     = depthPrepassAttrs,
-        .vertexAttributeCount = 9,
+        .vertexAttributeCount = 12,
         .vertexBindings       = vertexBindings,
         .vertexBindingCount   = 2);
 
@@ -615,7 +625,7 @@ static void recreatePipelines(void) {
         .depthBiasSlopeFactor    = 0.8f,
         .depthBiasClamp          = 0.0f,
         .vertexAttributes        = shadowAttrs,
-        .vertexAttributeCount    = 7,
+        .vertexAttributeCount    = 10,
         .vertexBindings          = vertexBindings,
         .vertexBindingCount      = 2);
 

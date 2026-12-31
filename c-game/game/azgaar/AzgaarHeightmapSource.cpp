@@ -123,6 +123,44 @@ static float azgaarHeightmapHeightAt(void* userData, float wx, float wz) {
     return meters;
 }
 
+float azgaarHeightmapRenderHeightAt(void* userData, float wx, float wz) {
+    AzgaarHeightmapSource* src = static_cast<AzgaarHeightmapSource*>(userData);
+    if (!src || !src->world) return 0.0f;
+    if (src->vtable.smoothHeights) return azgaarHeightmapHeightAt(userData, wx, wz);
+
+    const float tileSize = HEIGHTMAP_TILE_SIZE_M;
+    const i32 tileX = static_cast<i32>(floorf(wx / tileSize));
+    const i32 tileZ = static_cast<i32>(floorf(wz / tileSize));
+    const float originX = static_cast<float>(tileX) * tileSize;
+    const float originZ = static_cast<float>(tileZ) * tileSize;
+    const float step = tileSize / static_cast<float>(HEIGHTMAP_TEX - 1);
+
+    float gx = (wx - originX) / step;
+    float gz = (wz - originZ) / step;
+    gx = fmaxf(0.0f, fminf(gx, static_cast<float>(HEIGHTMAP_TEX - 1)));
+    gz = fmaxf(0.0f, fminf(gz, static_cast<float>(HEIGHTMAP_TEX - 1)));
+    i32 x0 = static_cast<i32>(floorf(gx));
+    i32 z0 = static_cast<i32>(floorf(gz));
+    if (x0 >= HEIGHTMAP_TEX - 1) x0 = HEIGHTMAP_TEX - 2;
+    if (z0 >= HEIGHTMAP_TEX - 1) z0 = HEIGHTMAP_TEX - 2;
+    const float tx = gx - static_cast<float>(x0);
+    const float tz = gz - static_cast<float>(z0);
+
+    const float x00 = originX + static_cast<float>(x0) * step;
+    const float x10 = originX + static_cast<float>(x0 + 1) * step;
+    const float z00 = originZ + static_cast<float>(z0) * step;
+    const float z10 = originZ + static_cast<float>(z0 + 1) * step;
+    const float ha = azgaarHeightmapHeightAt(userData, x00, z00);
+    const float hb = azgaarHeightmapHeightAt(userData, x10, z00);
+    const float hc = azgaarHeightmapHeightAt(userData, x00, z10);
+    const float hd = azgaarHeightmapHeightAt(userData, x10, z10);
+
+    // The render IBO splits each cell along a--d: (a,c,d) above the diagonal
+    // and (a,d,b) below it.  Match that interpolation, not bilinear filtering.
+    if (tz > tx) return ha + (hc - ha) * tz + (hd - hc) * tx;
+    return ha + (hb - ha) * tx + (hd - hb) * tz;
+}
+
 // ── Init ───────────────────────────────────────────────────────────────────
 
 static u32 azgaarHeightmapSourceSeed(const char* name) {

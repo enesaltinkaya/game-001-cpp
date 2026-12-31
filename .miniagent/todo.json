@@ -4,33 +4,15 @@
       "name": "Inspect",
       "tasks": [
         {
-          "content": "Capture and inspect the current bridge rendering",
+          "content": "Inspect the new screenshot and determine the required upper-post length change",
           "status": "completed"
         },
         {
-          "content": "Trace bridge visual and physics/collision code",
-          "status": "completed"
-        }
-      ]
-    },
-    {
-      "name": "Fix",
-      "tasks": [
-        {
-          "content": "Make the bridge more realistic and jumpable",
-          "status": "completed"
-        }
-      ]
-    },
-    {
-      "name": "Verify",
-      "tasks": [
-        {
-          "content": "Build and run targeted verification",
+          "content": "Increase the upper section of the same end post without altering the deck or lower extension",
           "status": "completed"
         },
         {
-          "content": "Inspect the updated bridge and restore any moved player location",
+          "content": "Build and verify the change with a headless screenshot",
           "status": "completed"
         }
       ]

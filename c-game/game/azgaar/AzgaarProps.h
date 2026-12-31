@@ -74,6 +74,9 @@ enum AzgaarPropSpecies {
     AZGAAR_PROP_COUNT         = 32,
 };
 
+// Local half-width of the procedural bridge deck, in deck-length units.
+constexpr float AZGAAR_BRIDGE_HALF_WIDTH = 0.07f;
+
 void azgaarPropsInit(const AzgaarWorld* world);
 void azgaarPropsUpdate(void);
 void azgaarPropsDestroy(void);

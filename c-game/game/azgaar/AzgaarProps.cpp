@@ -385,7 +385,7 @@ namespace game {
         // Landmarks (Phase 4, workstream E): placed by AzgaarLandmarks from
         // section-35 markers, never by the biome scatter.  Static (zero sway);
         // slopeMax 1.0 since they sit on authored marker positions.  The bridge's
-        // "height" scale is its SPAN in metres (deck authored unit-length along Z).
+        // "height" scale is its deck length in metres (deck authored unit-length along Z).
         [AZGAAR_PROP_VOLCANO] =
             {"volcano", 420.0f, 850.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_VOLCANO, 0},
         [AZGAAR_PROP_LIGHTHOUSE] =
@@ -884,7 +884,7 @@ namespace game {
 
     // ── Landmark geometry (Phase 4, workstream E) ──────────────────────────────
     // Unit-height placeholders like the buildings, EXCEPT the bridge whose unit
-    // extent is length along local +Z (instance scale == span in metres; the
+    // extent is length along local +Z (instance scale is deck length in metres; the
     // landmark module yaws +Z perpendicular to the river flow so it spans it).
 
     // A horizontal vertex ring at height y, radius r; normals tilt by (nr, ny)
@@ -971,22 +971,22 @@ namespace game {
         mbBlob(mb, 0.0f, 0.45f, 0.10f, 0.48f, 1.0f, 17);     // adit rock mass
     }
 
-// Timber bridge: arched deck along local +Z, unit length (scale == span m).
+// Timber bridge: arched deck along local +Z, unit length (scale is deck length in metres).
 // Separate planks and open railings keep the silhouette readable up close;
 // authored vertex colours prevent the biome/instance tint flattening the wood.
 #define BRIDGE_SEG     12
 #define BRIDGE_PLANKS  24
 
     static constexpr u32 kBridgeColliderSegments = BRIDGE_SEG;
-    static constexpr float kBridgeHalfWidth      = 0.07f;
+    static constexpr float kBridgeHalfWidth      = AZGAAR_BRIDGE_HALF_WIDTH;
     static constexpr float kBridgeThickness      = 0.009f;
 
-    // The centre rises gently while both approaches curve down into the
-    // terrain, so the timber deck meets the ground without stone abutments.
+    // The underside at both deck endpoints is local y=0.  The flat end
+    // tangent keeps the approach planks from cutting into the banks.
     static float bridgeDeckY(float z) {
         float q = 2.0f * z;
         float q2 = q * q;
-        return 0.04f * (1.0f - q2) - 0.06f * q2 * q2;
+        return kBridgeThickness + 0.10f * (1.0f - q2) * (1.0f - q2);
     }
 
     static void mbSetBridgeColorSince(MeshBuilder* mb,
@@ -1150,16 +1150,21 @@ namespace game {
 
         // Open timber railings: posts plus two rails, never a solid sheet.
         const u32 railStations = 7;
+        const float endPostBaseY = -0.24f; // continue into the bank like the piles
+        const float endPostTopExtension = 0.015f; // slightly taller end caps
         for (u32 s = 0; s < railStations; s++) {
             u32 k = (s * BRIDGE_SEG) / (railStations - 1);
+            const bool endPost = s == 0 || s + 1u == railStations;
+            const float postBase = endPost ? endPostBaseY : yv[k];
+            const float postTop = yv[k] + RL + (endPost ? endPostTopExtension : 0.0f);
             for (u32 side = 0; side < 2; side++) {
                 float x = side ? HW + 0.004f : -HW - 0.004f;
                 mbBridgeBox(mb,
                             x,
-                            yv[k] + RL * 0.5f,
+                            (postBase + postTop) * 0.5f,
                             zv[k],
                             0.005f,
-                            RL * 0.5f,
+                            (postTop - postBase) * 0.5f,
                             0.005f,
                             0.0f,
                             railTimber,
@@ -3424,23 +3429,33 @@ namespace game {
         const float dy = y1 - y0;
         const float length = sqrtf(dz * dz + dy * dy);
         const float angle = -atanf(dy / dz);
-        const float cy = cosf(inst.yaw);
-        const float sy = sinf(inst.yaw);
-        const float lz = (z0 + z1) * 0.5f;
-        const float ly = (y0 + y1) * 0.5f;
-        float pos[3] = {inst.pos[0] + sy * lz * inst.scale,
-                        inst.pos[1] + ly * inst.scale,
-                        inst.pos[2] + cy * lz * inst.scale};
+        vec3 xAxis = {1.0f, 0.0f, 0.0f};
+        vec3 yAxis = {0.0f, 1.0f, 0.0f};
+        vec3 zAxis = {0.0f, 0.0f, 1.0f};
+        versor qYaw, qPitch, qRoll, qYawPitch, qInstance, qSegment, qFinal;
+        glm_quatv(qYaw, inst.yaw, yAxis);
+        glm_quatv(qPitch, inst.pitch, xAxis);
+        const float segmentRoll = inst.roll + inst.twist * ((z0 + z1) * 0.5f + 0.5f);
+        glm_quatv(qRoll, segmentRoll, zAxis);
+        glm_quat_mul(qYaw, qPitch, qYawPitch);
+        glm_quat_mul(qYawPitch, qRoll, qInstance);
+        glm_quat_normalize(qInstance);
+
+        vec3 local = {0.0f, (y0 + y1) * 0.5f, (z0 + z1) * 0.5f};
+        vec3 rotated;
+        glm_quat_rotatev(qInstance, local, rotated);
+        float pos[3] = {inst.pos[0] + rotated[0] * inst.scale,
+                        inst.pos[1] + rotated[1] * inst.scale,
+                        inst.pos[2] + rotated[2] * inst.scale};
         float halfExtents[3] = {kBridgeHalfWidth * inst.scale,
                                 kBridgeThickness * inst.scale * 0.5f,
                                 length * inst.scale * 0.51f};
-        const float sp = sinf(angle * 0.5f);
-        const float cp = cosf(angle * 0.5f);
-        // R_y(yaw) * R_x(pitch), matching the props vertex transform.
-        float rot[4] = {cy * sp, sy * cp, -sy * sp, cy * cp};
+        glm_quatv(qSegment, angle, xAxis);
+        glm_quat_mul(qInstance, qSegment, qFinal);
+        glm_quat_normalize(qFinal);
         return joltCreateBoxShape(halfExtents,
                                   pos,
-                                  rot,
+                                  qFinal,
                                   JOLT_MOTION_STATIC,
                                   0.0f,
                                   0.6f,
