@@ -45,7 +45,6 @@ struct RiverHashPoint {
 #define AZGAAR_RIVER_INDICES_PER_SEGMENT 6u
 #define AZGAAR_RIVER_WATER_DEPTH_MIN_M 0.45f
 #define AZGAAR_RIVER_WATER_DEPTH_MAX_M 3.0f
-#define AZGAAR_RIVER_RIBBON_WIDTH_SCALE 1.35f // covers the carved channel + shoreline-noise margin
 #define AZGAAR_RIVER_BANK_FREEBOARD_M 0.35f   // water surface stays this far below the lower bank
 #define AZGAAR_RIVER_BUCKET_M    10.0f   // hash bucket size
 #define AZGAAR_RIVER_HASH_STRIDE 2u     // store every 2nd ribbon sample (~8 m)
@@ -674,11 +673,11 @@ static float riverBedFallbackHeight(const AzgaarWorld* world, float wx, float wz
            azgaarRiverCarveDepth(world, wx, wz);
 }
 
-// Rasterize the carved river channel footprint into the near-field mask the
+// Rasterize the full river ribbon footprint into the near-field mask the
 // grass generator samples.  Walks the carve index cell grid overlapping the
 // mask rect (cheap: only segments near the field), stamping each segment's
-// capsule with the same half-width the carve uses (width * 0.55, the 10 %
-// bank-noise maximum).  Re-centres as the grass field moves.
+// capsule to the ribbon edge, including the shoreline-noise margin.  Re-centres
+// as the grass field moves.
 void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius) {
     if (!g_riverReady.load(std::memory_order_acquire) || !g_riverWorld) return;
     bool needRebuild = !g_grassMaskValid;
@@ -723,9 +722,10 @@ void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius)
                 for (u32 k = start; k < end; ++k) {
                     const AzgaarRiverCarveSeg& s = idx.segs[idx.cellSegs[k]];
                     const float wMax = fmaxf(s.widthA, s.widthB);
-                    // Channel half-width (carve uses width * 0.5 * (1 + 0.1*bankNoise))
-                    // plus one texel of stamp slack so the bilinear edge stays clean.
-                    const float pad = wMax * 0.55f + texel;
+                    // Cover the full ribbon, not just the carved channel:
+                    // blades in its shoreline margin otherwise occlude the water.
+                    // Add one texel of stamp slack so the bilinear edge stays clean.
+                    const float pad = wMax * 0.5f * AZGAAR_RIVER_RIBBON_WIDTH_SCALE + texel;
                     const float sMinX = fminf(s.ax, s.bx) - pad;
                     const float sMaxX = fmaxf(s.ax, s.bx) + pad;
                     const float sMinZ = fminf(s.az, s.bz) - pad;
@@ -757,7 +757,7 @@ void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius)
                             const float dx = wx - (s.ax + ex * t);
                             const float dz = wz - (s.az + ez * t);
                             const float w  = s.widthA + (s.widthB - s.widthA) * t;
-                            const float hw = w * 0.55f;
+                            const float hw = w * 0.5f * AZGAAR_RIVER_RIBBON_WIDTH_SCALE;
                             if (dx * dx + dz * dz <= hw * hw) {
                                 g_grassMask[static_cast<size_t>(z) * res + static_cast<size_t>(x)] = 255u;
                             }

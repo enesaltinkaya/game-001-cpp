@@ -98,6 +98,11 @@ struct AzgaarRoute {
     u32              feature;
 };
 
+// The ribbon includes a shoreline-noise margin beyond the carved channel.
+// The grass mask must cover that same extent to avoid blades poking through
+// the water surface.
+constexpr float AZGAAR_RIVER_RIBBON_WIDTH_SCALE = 1.35f;
+
 // Azgaar river (workstream C).  Metadata
 // comes from section 32 JSON; the centerline polyline comes from the SVG
 // paths in section 5, joined by `i == N`.  Widths (`width`, `sourceWidth`)

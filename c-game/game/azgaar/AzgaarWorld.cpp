@@ -634,7 +634,9 @@ void azgaarRiverCarveBuild(AzgaarWorld* world) {
 
     auto cellRange = [&](const AzgaarRiverCarveSeg& s,
                          i32& x0, i32& x1, i32& z0, i32& z1) {
-        float radius = fmaxf(s.widthA, s.widthB) * 0.5f;
+        // Include the ribbon's shoreline margin as well as the carve.  The
+        // grass mask uses these cell lists to suppress blades through the water.
+        float radius = fmaxf(s.widthA, s.widthB) * 0.5f * AZGAAR_RIVER_RIBBON_WIDTH_SCALE;
         float minx = fminf(s.ax, s.bx) - radius;
         float maxx = fmaxf(s.ax, s.bx) + radius;
         float minz = fminf(s.az, s.bz) - radius;
