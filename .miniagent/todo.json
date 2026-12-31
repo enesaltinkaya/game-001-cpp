@@ -4,12 +4,12 @@
       "name": "Diagnose",
       "tasks": [
         {
-          "content": "Compare the screenshots and identify the grazing-angle rendering failure",
-          "status": "in_progress"
+          "content": "Inspect the new screenshot and reproduce the river-through-house artifact",
+          "status": "completed"
         },
         {
-          "content": "Trace the water and bridge rendering path to determine the root cause",
-          "status": "pending"
+          "content": "Determine which part of the river fix causes distant water to show through the house",
+          "status": "completed"
         }
       ]
     },
@@ -17,12 +17,12 @@
       "name": "Fix",
       "tasks": [
         {
-          "content": "Implement the smallest rendering fix",
-          "status": "pending"
+          "content": "Correct the river occlusion/depth logic without reintroducing the submerged-brace bug",
+          "status": "completed"
         },
         {
-          "content": "Build and verify the affected rendering behavior",
-          "status": "pending"
+          "content": "Build and verify both rendering cases",
+          "status": "completed"
         }
       ]
     }

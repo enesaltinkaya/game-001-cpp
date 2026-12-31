@@ -227,8 +227,9 @@ void main() {
     float carve = dep * (1.0 - smoothstep(inner, hw, abs(inCrossCoord)));
     float analyticDepth = carve - dep + inTargetDepth;
 
-    // The analytic profile is the fallback where no ground depth is available.
-    // Ground fragments below override it with their reconstructed scene depth.
+    // The analytic profile is the fallback where no scene depth is available.
+    // Ground and submerged prop fragments override it with their reconstructed
+    // scene depth; dry props are handled by the occlusion test below.
     float colorDepth = max(analyticDepth, 0.0);
 
     vec2 flowXZ  = normalize(inFlowDir.xz);
@@ -238,7 +239,7 @@ void main() {
     // water.  The union hides coarse-lattice triangles inside the channel
     // without letting the analytic bank cut the ribbon off early.
     float sceneDepth = analyticDepth;
-    if (hasScene && sceneGround > 0.5) {
+    if (hasScene && (sceneGround > 0.5 || scenePos.y < waterY)) {
         sceneDepth = max(analyticDepth, waterY - scenePos.y);
         colorDepth = max(sceneDepth, 0.0);
     }
