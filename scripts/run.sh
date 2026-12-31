@@ -71,10 +71,10 @@ fi
 # export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
 # export ENGINE_LOG_FPS=1
-export ENGINE_GRASS=0
+# export ENGINE_GRASS=0
 # export ENGINE_AZGAAR_PROPS_DISABLED=1
 # export ENGINE_AZGAAR_IMPOSTOR_NEAR_ONLY_M=100
 export ENGINE_SKIP_MAIN_MENU=1
 # export ENGINE_TAA_GHOST_DOLLY=1
-export ENGINE_TAA_GHOST_MOUSE_LOOK=1
+# export ENGINE_TAA_GHOST_MOUSE_LOOK=1
 "$ROOT/build/c-game/c-game"

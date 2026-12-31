@@ -35,7 +35,8 @@ layout(location = 7) in float inCarveW;
 layout(location = 8) in float inBankNoise;
 
 layout(location = 0) out vec4 outColor;  // sceneColor (HDR, R16G16B16A16)
-// Marks pixels whose refracted bed/water was composited before the AO pass.
+// Water blend weight for the AO pass: zero keeps terrain AO, one skips it
+// where the river surface was fully composited before AO.
 layout(location = 1) out float outRiverCoverage;
 
 #include "../../includes/utils.shader"
@@ -494,5 +495,5 @@ void main() {
     if (any(isnan(finalColor)) || any(isinf(finalColor))) finalColor = vec3(0.0);
     finalColor = clamp(finalColor, vec3(0.0), vec3(65504.0));
     outColor = vec4(finalColor, 1.0);
-    outRiverCoverage = 1.0;
+    outRiverCoverage = shoreFade;
 }
