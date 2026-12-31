@@ -34,6 +34,13 @@ if [[ $1 == "renderdoc" ]]; then
     # Both use the same library file, so only one RenderDoc instance maps.
     export LD_PRELOAD=/home/enes/Apps/renderdoc/build/lib/librenderdoc.so
     export ENABLE_VULKAN_RENDERDOC_CAPTURE=1
+    # RenderDoc appends /RenderDoc to RENDERDOC_TEMP. Accept the final capture
+    # directory too, so setting it to .../RenderDoc does not nest it twice.
+    if [[ ${RENDERDOC_TEMP:-} == */RenderDoc || ${RENDERDOC_TEMP:-} == */RenderDoc/ ]]; then
+        RENDERDOC_TEMP="${RENDERDOC_TEMP%/}"
+        RENDERDOC_TEMP="${RENDERDOC_TEMP%/RenderDoc}"
+        export RENDERDOC_TEMP="${RENDERDOC_TEMP:-/}"
+    fi
 fi
 
 if [[ $1 == "screenshot" ]]; then
@@ -65,7 +72,7 @@ fi
 export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
 # export ENGINE_LOG_FPS=1
 # export ENGINE_GRASS=0
-export ENGINE_AZGAAR_PROPS_DISABLED=1
+# export ENGINE_AZGAAR_PROPS_DISABLED=1
 # export ENGINE_AZGAAR_IMPOSTOR_NEAR_ONLY_M=100
 export ENGINE_SKIP_MAIN_MENU=1
 # export ENGINE_TAA_GHOST_DOLLY=1

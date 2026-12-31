@@ -70,8 +70,10 @@ The capture file lands in `/tmp/RenderDoc/`:
 /tmp/RenderDoc/c-game_2026.08.21_16.30_frame320.rdc   (~1 GB)
 ```
 
-(`RENDERDOC_TEMP=/some/dir` overrides that directory. Old captures pile up —
-delete them.)
+(`RENDERDOC_TEMP` is the capture root: RenderDoc appends `/RenderDoc` itself.
+For example, `RENDERDOC_TEMP=/some/dir` writes to `/some/dir/RenderDoc/`;
+`run.sh renderdoc` also accepts a value ending in `/RenderDoc` and normalizes
+it. Old captures pile up — delete them.)
 
 A low-delay capture (e.g. the default 1000 ms) hits the _loading_ phase and
 contains no draw calls — raise the delay to land in gameplay.
@@ -317,7 +319,7 @@ dispatch/EndPass events report no color outputs — compute-only groups like
 | `LD_PRELOAD=.../build/lib/librenderdoc.so`   | dynamic loader      | map RenderDoc early (set by `run.sh renderdoc`)          |
 | `ENABLE_VULKAN_RENDERDOC_CAPTURE=1`          | Vulkan loader       | load the implicit capture layer (**required for hooks**) |
 | `DISABLE_VULKAN_RENDERDOC_CAPTURE_1_46=1`    | Vulkan loader       | force-disable the layer                                  |
-| `RENDERDOC_TEMP=/dir`                        | RenderDoc           | override the default `/tmp/RenderDoc` dir                |
+| `RENDERDOC_TEMP=/dir`                        | RenderDoc           | capture root; writes to `/dir/RenderDoc`                 |
 
 ## Troubleshooting
 
