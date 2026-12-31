@@ -68,6 +68,7 @@ struct VulkanPipeInfo {
     bool blendPreserveAlpha = false;
     bool blendOit = false;  // OIT accumulation: attachment0=additive, attachment1=multiplicative
     bool blendRoad = false; // road layer: premultiplied alpha-over accumulation
+    bool blendRiver = false; // river layer: additive premultiplied colour and coverage
     bool lineList = false;
     bool depthTestOnly = false;
     bool noCull = false;

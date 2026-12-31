@@ -305,6 +305,16 @@ if (info.clearColor1Enabled) {
             attachementStates[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             attachementStates[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             attachementStates[i].alphaBlendOp        = VK_BLEND_OP_ADD;
+        } else if (info.blendRiver) {
+            // Accumulate premultiplied river colour and coverage. The R8
+            // coverage attachment clamps the summed weight to one.
+            attachementStates[i].blendEnable         = VK_TRUE;
+            attachementStates[i].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            attachementStates[i].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            attachementStates[i].colorBlendOp        = VK_BLEND_OP_ADD;
+            attachementStates[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            attachementStates[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            attachementStates[i].alphaBlendOp        = VK_BLEND_OP_ADD;
         } else if (info.blend && i == 0) {
             attachementStates[i].blendEnable         = VK_TRUE;
             attachementStates[i].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;

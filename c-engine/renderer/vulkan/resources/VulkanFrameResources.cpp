@@ -10,6 +10,7 @@ struct VulkanFrameResources {
     VulkanImage sceneColor;
     VulkanImage compositeColor;
     VulkanImage riverCoverage;
+    VulkanImage riverLayer;
     VulkanImage normals;
     VulkanImage material;
     VulkanImage albedo;
@@ -67,6 +68,10 @@ VulkanImage* vulkanFrameResourcesGetCompositeColor(void) {
 
 VulkanImage* vulkanFrameResourcesGetRiverCoverage(void) {
     return frameResources.riverCoverage.img ? &frameResources.riverCoverage : nullptr;
+}
+
+VulkanImage* vulkanFrameResourcesGetRiverLayer(void) {
+    return frameResources.riverLayer.img ? &frameResources.riverLayer : nullptr;
 }
 
 VulkanImage* vulkanFrameResourcesGetNormals(void) {
@@ -160,6 +165,17 @@ static void recreate(void) {
     frameResources.riverCoverage =
         vulkanCreateImage(.name   = "RiverCoverage",
                           .format = VK_FORMAT_R8_UNORM,
+                          .usage  = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_SAMPLED_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          .width  = window.renderWidth,
+                          .height = window.renderHeight);
+
+    // Premultiplied river colour and summed coverage. Ribbons accumulate here
+    // before one composite pass folds the union over the opaque scene.
+    frameResources.riverLayer =
+        vulkanCreateImage(.name   = "RiverLayer",
+                          .format = VK_FORMAT_R16G16B16A16_SFLOAT,
                           .usage  = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                     VK_IMAGE_USAGE_SAMPLED_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -304,6 +320,7 @@ static void destroyAll(void) {
     destroyImage(&frameResources.sceneColor);
     destroyImage(&frameResources.compositeColor);
     destroyImage(&frameResources.riverCoverage);
+    destroyImage(&frameResources.riverLayer);
     destroyImage(&frameResources.normals);
     destroyImage(&frameResources.material);
     destroyImage(&frameResources.albedo);
@@ -336,6 +353,11 @@ static void transitionInitialLayouts(void) {
                      1);
     vulkanTransition(cmd,
                      &frameResources.riverCoverage,
+                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                     0,
+                     1);
+    vulkanTransition(cmd,
+                     &frameResources.riverLayer,
                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                      0,
                      1);

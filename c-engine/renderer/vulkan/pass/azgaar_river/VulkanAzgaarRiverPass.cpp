@@ -33,7 +33,15 @@ typedef struct RiverPushConstants {
     u32 sceneColorIndex;
 } RiverPushConstants;
 
+typedef struct RiverCompositePushConstants {
+    u32 riverLayerIndex;
+    u32 sceneColorIndex;
+    u32 width;
+    u32 height;
+} RiverCompositePushConstants;
+
 static VulkanPipe pipe;
+static VulkanPipe compositePipe;
 static VulkanBuffer vertexBuffer;
 static VulkanBuffer indexBuffer;
 static u32 vertexCount = 0;
@@ -63,12 +71,10 @@ static VkVertexInputAttributeDescription vertexAttrs[] = {
 
 static void recreatePipelines(void) {
     if (pipe.pipe) vulkanDestroyPipe(&pipe);
+    if (compositePipe.pipe) vulkanDestroyPipe(&compositePipe);
 
-    // The ribbon is a thin ribbon of water drawn after the opaque scene pass.
-    // It must be depth-tested (read-only) against the scene depth buffer so that
-    // closer geometry (the player, props, terrain) correctly occludes it —
-    // otherwise the ribbons render "always on top".  Mirrors the azgaar_props
-    // pass: depth attachment (D32), test-only, GREATER_OR_EQUAL.
+    // Ribbons accumulate into an offscreen layer instead of overwriting one
+    // another in the scene. The compute pass composites their union once.
     pipe = vulkanCreatePipe(
         .name                 = "azgaar_river",
         .vs                   = "shaders/pass/azgaar_river/spv/azgaar_river.vert.spv",
@@ -76,13 +82,16 @@ static void recreatePipelines(void) {
         .colorFormat1         = VK_FORMAT_R16G16B16A16_SFLOAT,
         .colorFormat2         = VK_FORMAT_R8_UNORM,
         .noCull               = 1,
-        .blend               = 1,
-        .clearColor1          = {0, 0, 0, 0}, .clearColor1Enabled = 0,
+        .blendRiver           = 1,
+        .clearColor1          = {0, 0, 0, 0}, .clearColor1Enabled = 1,
         .clearDepth           = {0, 0}, .clearDepthEnabled = 0,
         .vertexAttributes     = vertexAttrs,
         .vertexAttributeCount = 4,
         .vertexBindings       = &vertexBinding,
         .vertexBindingCount   = 1);
+    compositePipe = vulkanCreatePipe(
+        .name = "azgaar_river_composite",
+        .comp = "shaders/pass/azgaar_river/spv/river_composite.comp.spv");
 }
 
 static void swapchainCreated(void*) {
@@ -205,6 +214,7 @@ void VulkanAzgaarRiverPass::update() {
     if (!cmd) return;
 
     VulkanImage* riverCoverage = vulkanFrameResourcesGetRiverCoverage();
+    VulkanImage* riverLayer = vulkanFrameResourcesGetRiverLayer();
     if (riverCoverage) {
         VkClearColorValue zero = {};
         vulkanClearColorImage(cmd, riverCoverage, zero);
@@ -222,7 +232,8 @@ void VulkanAzgaarRiverPass::update() {
     VulkanImage* depthImage  = vulkanFrameResourcesGetDepth();
     VulkanImage* materialImage = vulkanFrameResourcesGetMaterial();
     VulkanImage* sceneCopy = vulkanFrameResourcesGetCompositeColor();
-    if (!sceneColor || !depthImage || !materialImage || !sceneCopy || !riverCoverage) return;
+    if (!sceneColor || !depthImage || !materialImage || !sceneCopy ||
+        !riverCoverage || !riverLayer) return;
 
     Entity* camEntity = cameraGetEntity();
     Camera* cam       = camEntity ? getComponent(camEntity->scene, Camera, camEntity->id) : NULL;
@@ -236,6 +247,7 @@ void VulkanAzgaarRiverPass::update() {
     vulkanTransition(cmd, depthImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
     vulkanTransition(cmd, materialImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
     vulkanTransition(cmd, riverCoverage, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 1);
+    vulkanTransition(cmd, riverLayer, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 1);
 
     // Preserve the opaque scene for refraction.  The composite target is not
     // used again until the later composite pass, so it is a convenient
@@ -245,12 +257,12 @@ void VulkanAzgaarRiverPass::update() {
 
     vulkanBeginRender(.cmd      = cmd,
                       .pipe      = &pipe,
-                      .color1    = sceneColor,
+                      .color1    = riverLayer,
                       .color2    = riverCoverage);
 
-    vulkanViewport(cmd, 0, sceneColor->extent.height, sceneColor->extent.width,
-                   -((i32)sceneColor->extent.height));
-    vulkanScissor(cmd, 0, 0, sceneColor->extent.width, sceneColor->extent.height);
+    vulkanViewport(cmd, 0, riverLayer->extent.height, riverLayer->extent.width,
+                   -((i32)riverLayer->extent.height));
+    vulkanScissor(cmd, 0, 0, riverLayer->extent.width, riverLayer->extent.height);
 
     vulkanBindPipe(cmd, &pipe);
     vulkanBindVertex(cmd, &vbufCopy, 0, NULL, 0, NULL, 0);
@@ -278,6 +290,23 @@ void VulkanAzgaarRiverPass::update() {
 
     vulkanEndRender(cmd);
     vulkanTransition(cmd, riverCoverage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+    vulkanTransition(cmd, riverLayer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+
+    // The layer contains sum(waterColor * coverage) and sum(coverage). Fold it
+    // over the scene once so overlapping ribbons do not shade or blend twice.
+    vulkanTransition(cmd, sceneColor, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
+    vulkanBindPipe(cmd, &compositePipe);
+    RiverCompositePushConstants rpc = {
+        .riverLayerIndex = (u32)riverLayer->sampledPoolIndex,
+        .sceneColorIndex = (u32)sceneColor->storagePoolIndex,
+        .width = sceneColor->extent.width,
+        .height = sceneColor->extent.height,
+    };
+    vulkanPush(cmd, &compositePipe, sizeof(rpc), &rpc);
+    u32 groupsX = (sceneColor->extent.width + 7) / 8;
+    u32 groupsY = (sceneColor->extent.height + 7) / 8;
+    vulkanDispatch(cmd, &compositePipe, groupsX, groupsY, 1);
+    vulkanTransition(cmd, sceneColor, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 1);
 }
 
 void VulkanAzgaarRiverPass::removed() {
@@ -289,5 +318,6 @@ void VulkanAzgaarRiverPass::removed() {
     uploaded = false;
     utils::threadUnlock(&uploadLock);
     vulkanDestroyPipe(&pipe);
+    vulkanDestroyPipe(&compositePipe);
 }
 }  // namespace engine

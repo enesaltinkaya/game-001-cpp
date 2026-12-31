@@ -35,10 +35,13 @@ layout(location = 7) in float inCarveW;
 layout(location = 8) in float inBankNoise;
 layout(location = 9) in float inCarveDepth;
 
-layout(location = 0) out vec4 outColor;  // sceneColor (HDR, R16G16B16A16)
-// Water blend weight for the AO pass: zero keeps terrain AO, one skips it
-// where the river surface was fully composited before AO.
+layout(location = 0) out vec4 outColor;  // premultiplied river layer
+// Summed water coverage for the AO pass. Additive blending clamps this to one
+// where overlapping ribbons cover the same pixel.
 layout(location = 1) out float outRiverCoverage;
+
+// Keep in sync with AZGAAR_RIVER_RIBBON_WIDTH_SCALE in AzgaarWorld.h.
+const float RIBBON_WIDTH_SCALE = 1.85;
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
@@ -515,11 +518,18 @@ void main() {
     // Subtle ripple-driven shading modulation (breaks up the flat body).
     surfaceColor *= 0.94 + 0.12 * smoothstep(-0.02, 0.02, hC);
 
-    vec3 finalColor = mix(refractedScene, surfaceColor, shoreFade);
-    finalColor = mix(finalColor, foamLit, foam * shoreFade);
+    // Fade the geometric ribbon margin as well as the depth-based shoreline.
+    // Otherwise a ribbon ending inside another ribbon leaves a hard edge when
+    // the two surfaces are accumulated into the union layer.
+    float ribbonHalfWidth = max(inCarveW * 0.5 * RIBBON_WIDTH_SCALE, 0.5);
+    float edgeFadeWidth = min(ribbonHalfWidth * 0.20, max(0.25, dpx * 0.5));
+    float edgeFade = smoothstep(0.0, max(edgeFadeWidth, 0.001),
+                                ribbonHalfWidth - abs(inCrossCoord));
+    float waterCoverage = shoreFade * edgeFade;
 
-    if (any(isnan(finalColor)) || any(isinf(finalColor))) finalColor = vec3(0.0);
-    finalColor = clamp(finalColor, vec3(0.0), vec3(65504.0));
-    outColor = vec4(finalColor, 1.0);
-    outRiverCoverage = shoreFade;
+    vec3 finalWaterColor = mix(surfaceColor, foamLit, foam);
+    if (any(isnan(finalWaterColor)) || any(isinf(finalWaterColor))) finalWaterColor = vec3(0.0);
+    finalWaterColor = clamp(finalWaterColor, vec3(0.0), vec3(65504.0));
+    outColor = vec4(finalWaterColor * waterCoverage, waterCoverage);
+    outRiverCoverage = waterCoverage;
 }

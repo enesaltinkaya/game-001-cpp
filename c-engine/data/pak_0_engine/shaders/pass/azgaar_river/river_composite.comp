@@ -1,0 +1,38 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_ARB_shading_language_include : enable
+
+#include "../../includes/utils.shader"
+#include "../../includes/globalset.shader"
+
+// Fold the accumulated river ribbons over the opaque scene once. The layer
+// stores sum(premultiplied water colour) in RGB and sum(coverage) in A.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint riverLayerIndex;
+    uint sceneColorIndex;
+    uint width;
+    uint height;
+} pc;
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= int(pc.width) || coord.y >= int(pc.height)) return;
+
+    vec4 water = texelFetch(
+        sampler2D(textures[nonuniformEXT(pc.riverLayerIndex)],
+                  samplers[SAMPLER_NEAREST]), coord, 0);
+    float weight = max(water.a, 0.0);
+    if (weight <= 0.0001) return;
+
+    vec4 scene = imageLoad(storageImages[nonuniformEXT(pc.sceneColorIndex)], coord);
+    vec3 waterColor = water.rgb / max(weight, 0.00001);
+    float coverage = min(weight, 1.0);
+    vec3 result = waterColor * coverage + scene.rgb * (1.0 - coverage);
+    if (any(isnan(result)) || any(isinf(result))) result = scene.rgb;
+    imageStore(storageImages[nonuniformEXT(pc.sceneColorIndex)], coord,
+               vec4(result, scene.a));
+}
