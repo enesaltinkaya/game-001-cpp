@@ -369,6 +369,20 @@ void azgaarRiverCarveBuild(AzgaarWorld* world);
 // every river footprint.
 float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz);
 
+// Carve the terrain toward a level river bed.  The natural-height callback is
+// evaluated at the projected centerline and at both channel edges; the lowest
+// of those samples becomes the bed reference.  This keeps the bed flat across
+// the channel instead of preserving the terrain's cross-slope.  Returns the
+// final height at (wx, wz), or naturalY when no carve is available.
+float azgaarRiverCarveHeight(const AzgaarWorld* world, float wx, float wz,
+                             float naturalY,
+                             float (*naturalHeightAt)(void* userData, float wx, float wz),
+                             void* userData);
+
+// World-anchored bank-width modulation shared by terrain carving and the
+// water ribbon (the value is interpolated to the river fragment shader).
+float azgaarRiverBankNoiseAt(float wx, float wz);
+
 float azgaarWorldSampleHeightNearest(const AzgaarWorld* world, float xPx, float yPx);
 float azgaarWorldSampleHeightCell(const AzgaarWorld* world, float xPx, float yPx, u32* outCellIndex);
 float azgaarWorldSampleHeightSmooth(const AzgaarWorld* world, float xPx, float yPx);

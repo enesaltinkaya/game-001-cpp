@@ -5,7 +5,7 @@
 // ── Deterministic value noise (world-anchored) ─────────────────────────────
 
 // Geometry-band fBm: broad 128/64 m shapes.  The terrain lattice/physics
-// sample the height grid at ~8 m, so shorter wavelengths would alias; the
+// sample the height grid at ~4 m, so shorter wavelengths would alias; the
 // river bed adds its own 32/16/8 m relief inside the carved channel (see
 // azgaarRiverBedDetail), resolved by the analytic water depth profile.
 namespace game {
@@ -79,9 +79,9 @@ static float azgaarRiverBedDetail(const AzgaarHeightmapSource* src,
 
 // ── HeightmapSource callbacks ──────────────────────────────────────────────
 
-static float azgaarHeightmapHeightAt(void* userData, float wx, float wz) {
-    AzgaarHeightmapSource* src   = (AzgaarHeightmapSource*)userData;
-    const AzgaarWorld* world     = src->world;
+static float azgaarHeightmapNaturalHeight(const AzgaarHeightmapSource* src,
+                                          float wx, float wz) {
+    const AzgaarWorld* world = src->world;
     if (!world) return 0.0f;
 
     // World -> map pixels (inverse of azgaarMapToWorld).
@@ -105,18 +105,26 @@ static float azgaarHeightmapHeightAt(void* userData, float wx, float wz) {
     // settlement radius and the ground under buildings is exactly flatY.
     // (If the detail ran after the plateau, its ±2 m noise would make the
     // houses float above the ground.)
-    meters = azgaarSettlementsPlateauY(world, wx, wz, meters);
+    return azgaarSettlementsPlateauY(world, wx, wz, meters);
+}
 
-    // River channels (workstream C): carve a deterministic trench along the
-    // parsed centerlines so the water ribbon sits in a real channel instead
-    // of floating on top of the terrain.  Applied after the settlement
-    // plateau so a river crossing a town still cuts through it; the carve is
-    // a pure function of (world, wx, wz), so evicted tiles regenerate
-    // bit-identically and physics/grass/render all see the same surface.
-    float riverCarve = azgaarRiverCarveDepth(world, wx, wz);
-    meters -= riverCarve;
+static float azgaarHeightmapNaturalHeightCallback(void* userData, float wx, float wz) {
+    return azgaarHeightmapNaturalHeight((AzgaarHeightmapSource*)userData, wx, wz);
+}
+
+static float azgaarHeightmapHeightAt(void* userData, float wx, float wz) {
+    AzgaarHeightmapSource* src = (AzgaarHeightmapSource*)userData;
+    const AzgaarWorld* world   = src->world;
+    float naturalY = azgaarHeightmapNaturalHeight(src, wx, wz);
+
+    // River channels (workstream C): carve toward a shared centerline/bank
+    // bed instead of subtracting a constant depth from the local terrain.
+    // The natural callback deliberately excludes the river carve, avoiding
+    // recursion while still including detail noise and settlement plateaus.
+    float meters = azgaarRiverCarveHeight(world, wx, wz, naturalY,
+                                          azgaarHeightmapNaturalHeightCallback, src);
+    float riverCarve = naturalY - meters;
     meters += azgaarRiverBedDetail(src, wx, wz, riverCarve);
-
     return meters;
 }
 

@@ -66,7 +66,7 @@ static const VkFormat heightFormat = VK_FORMAT_R32_SFLOAT;
 // Lattice tessellation of the corner VBO/IBO (uniform for every ring, see
 // heightmapRingSegments). A per-ring segment ladder would need per-ring
 // corner data instead of one shared VBO/IBO pair.
-static const i32 LATTICE_SEG = 255;
+static const i32 LATTICE_SEG = 511;
 
 typedef struct HeightmapCornerVertex {
     float pos[3];
@@ -102,7 +102,7 @@ static float latticeBilinear(const float* grid, u32 dim, float sx, float sy) {
     return (1.0f - fy) * x0 + fy * x1;
 }
 
-// Precompute the tile's render lattice: 256^2 world-space corners
+// Precompute the tile's render lattice: 512^2 world-space corners
 // (pos + normal) that replicate, bit-for-bit in f32, what the old implicit
 // vertex shader computed per corner (same cell math, same texel-centre
 // addressing, same border-aware one-sided stencil normals). The render
@@ -143,7 +143,7 @@ static bool latticeIboEnsure(void) {
     return true;
 }
 
-// Fill `corners` (256^2 HeightmapCornerVertex) from the tile's CPU height
+// Fill `corners` (512^2 HeightmapCornerVertex) from the tile's CPU height
 // grid. Replicates the old VS float arithmetic corner-for-corner.
 static void latticeBuildCorners(const HeightmapTileView* v, HeightmapCornerVertex* corners) {
     const u32   tex    = HEIGHTMAP_TEX;
@@ -223,7 +223,7 @@ typedef struct HeightmapGpuTile {
     u64          readyStamp;
     VulkanImage  heightTex;
     VulkanDesc   heightDesc;
-    VulkanBuffer cornerVbo; // (worldPos, normal) per lattice corner, 256^2
+    VulkanBuffer cornerVbo; // (worldPos, normal) per lattice corner, 512^2
 } HeightmapGpuTile;
 
 static std::vector<HeightmapGpuTile> gpuTiles;
@@ -656,20 +656,20 @@ u32 heightmapTerrainSnapshotGpuTiles(HeightmapGpuTileInfo* out, u32 cap) {
 // ── Scene pass ────────────────────────────────────────────────────────────
 
 // Uniform tessellation: every visible tile is drawn with the same
-// 255-segment lattice — exactly the physics heightfield's sample spacing
-// (256 samples over 255 intervals = 8.03 m cells on a 2048 m tile) — so the
+// 511-segment lattice — exactly the physics heightfield's sample spacing
+// (512 samples over 511 intervals = 4.01 m cells on a 2048 m tile) — so the
 // rendered surface is the SAME bilinear surface the character controller
 // walks on at every distance, and adjacent tiles emit bit-identical border
 // vertices (same lattice rate + shared border texels): watertight, no
 // cracks, no LOD pinning, no transition meshes.
 //
-// NOTE: a per-ring segment ladder (255/64/32) cracks at every ring
+// NOTE: a per-ring segment ladder (511/128/64) cracks at every ring
 // boundary. Both tiles sample the same continuous height surface, but
-// their border POLYLINES — chords over 8 m vs 32/64 m spans — are different
+// their border POLYLINES — chords over 4 m vs 16/32 m spans — are different
 // curves, and the wedge between them shows up as a gap (T-junction crack).
 // Making that watertight needs per-edge graded tessellation matched to each
 // neighbour's ring; until then the uniform lattice trades vertex throughput
-// (25 x ~130 k tris) for a seam-free surface.
+// (25 x ~522 k tris) for a seam-free surface.
 static i32 heightmapRingSegments(i32 ring) {
     (void)ring;
     return LATTICE_SEG;

@@ -32,6 +32,7 @@ layout(location = 4) in float inFlowFactor;
 layout(location = 5) in float inCrossCoord;
 layout(location = 6) in float inTargetDepth;
 layout(location = 7) in float inCarveW;
+layout(location = 8) in float inBankNoise;
 
 layout(location = 0) out vec4 outColor;  // sceneColor (HDR, R16G16B16A16)
 
@@ -211,8 +212,7 @@ void main() {
     // Mirrors azgaarRiverCarveDepth(): the carved channel is a rounded trough
     // (flat-ish bed, sloped banks).  This supplies coverage where the scene
     // depth does not identify ground.
-    float bankNoise = sin(inWorldPos.x * 0.17 + inWorldPos.z * 0.11) * 0.60 +
-                      sin(inWorldPos.x * 0.043 - inWorldPos.z * 0.071) * 0.40;
+    float bankNoise = inBankNoise;
     float carveW = max(inCarveW, 0.5);
     float hw = max(carveW * 0.5 * (1.0 + 0.10 * bankNoise), 0.5);
     float dep = clamp(0.9 + 0.04 * carveW, 0.9, 2.6) * (1.0 + 0.06 * bankNoise);

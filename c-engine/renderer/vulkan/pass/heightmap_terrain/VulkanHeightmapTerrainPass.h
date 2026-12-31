@@ -7,9 +7,9 @@
  * -------------------------
  * Renders the engine's HeightmapTerrain (see ecs/system/heightmap/) from a
  * precomputed per-tile indexed corner VBO/IBO: at height-upload time the
- * pass generates the tile's 256^2 render-lattice corners (world pos +
+ * pass generates the tile's 512^2 render-lattice corners (world pos +
  * normal, replicating the old implicit-lattice VS float-for-float) and
- * shares one 255-segment lattice IBO across all tiles.  The vertex shader
+ * shares one 511-segment lattice IBO across all tiles.  The vertex shader
  * is a thin transform of those corners — no lattice enumeration, no
  * height-texel fetches.  The rasterized surface is still exactly the
  * tensor-product bilinear surface the CPU/physics grids define (same
@@ -18,7 +18,7 @@
  * Per-tile descriptor sets carry the tile's height texture (still uploaded
  * and bound; nothing samples it from the VS any more); per-tile push
  * constants carry origin/size and the ring-based LOD segment count
- * (uniform 255 for all rings; a per-ring ladder would need per-ring
+ * (uniform 511 for all rings; a per-ring ladder would need per-ring
  * corner data instead of the shared VBO/IBO pair).
  *
  * One depth/velocity pre-pass pipe renders the same lattice into the

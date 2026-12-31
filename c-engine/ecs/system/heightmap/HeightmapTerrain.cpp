@@ -692,7 +692,7 @@ static void heightmapTerrainSyncPhysics(HeightmapTerrain* ht, float anchorX, flo
         // Sample (x, y) sits at world offset + scale * (x, h, y): anchor the
         // grid's first sample at the tile's min corner with the physics grid's
         // spacing, so the heightfield surface coincides with the CPU grid and
-        // the ring-0 render lattice (255 segments over the same 255 intervals).
+        // the ring-0 render lattice (511 segments over the same 511 intervals).
         float pos[3]    = {0.0f, 0.0f, 0.0f};
         float rot[4]    = {0.0f, 0.0f, 0.0f, 1.0f};
         float offset[3] = {tile->originX, 0.0f, tile->originZ};

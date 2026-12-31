@@ -15,13 +15,12 @@
  * derived from the map name. Tiles therefore regenerate bit-identically
  * after eviction and nothing is ever persisted to disk.
  *
- * The geometry band is limited to wavelengths >= 64 m so it is Nyquist-safe
- * on every view of the surface (4 m CPU grid, 8.03 m physics grid and
- * ring-0 render lattice, coarser far rings). Shorter wavelengths (32/16/8/4
- * m) only perturb fragment normals (shader side) — they must never enter
- * the geometry, or the rendered ring-0 lattice aliases them away while
- * physics/CPU keep them (visible as grass/players floating above the
- * rendered ground).
+ * The general geometry band is limited to wavelengths >= 64 m so it is
+ * Nyquist-safe on every view of the surface (4 m CPU, physics and ring-0
+ * render lattices, coarser far rings). Shorter general wavelengths only
+ * perturb fragment normals (shader side). River-bed relief is the separate
+ * exception: its 32/16/8 m detail is carved into the same 4 m surface so
+ * rendering and physics retain the channel.
  */
 
 namespace game {

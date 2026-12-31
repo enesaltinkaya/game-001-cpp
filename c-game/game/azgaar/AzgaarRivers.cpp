@@ -321,14 +321,7 @@ static void buildCenterlineCache(const AzgaarWorld* world) {
 
 static float riverBedFallbackHeight(const AzgaarWorld* world, float wx, float wz);
 
-// World-anchored bank-width modulation shared by the carve index and the
-// ribbon builder so the channel edge is identical everywhere.
-static inline float riverBankNoiseAt(float wx, float wz) {
-    return sinf(wx * 0.17f + wz * 0.11f) * 0.60f +
-           sinf(wx * 0.043f - wz * 0.071f) * 0.40f;
-}
-
-// Terrain height at a world point, using the same 8 m lattice as the rendered
+// Terrain height at a world point, using the same 4 m lattice as the rendered
 // terrain and physics: active heightmap tile, then the exact heightAt callback,
 // then the direct height-grid fallback.
 static float riverSampleGround(const AzgaarWorld* world, engine::HeightmapTerrain* ht,
@@ -436,7 +429,7 @@ static u32 resampleRiver(const AzgaarWorld* world, const AzgaarRiver* r,
         // bank keeps it from spilling over the downhill side on cross-slopes
         // (the old ±32 m smoothing lifted the surface above the bank and read
         // as a floating sheet).
-        float bankNoise = riverBankNoiseAt(wx, wz);
+        float bankNoise = azgaarRiverBankNoiseAt(wx, wz);
         float hw = carveW * 0.5f * (1.0f + 0.10f * bankNoise);
         if (hw < 0.5f) hw = 0.5f;
         float px = -tz, pz = tx;
@@ -826,9 +819,9 @@ void azgaarRiversInit(const AzgaarWorld* world,
             float halfW = s->ribbonWidthM * 0.5f;
             // The ribbon carries the channel cross-section parameters the
             // fragment shader needs to rebuild a smooth depth profile far
-            // from the camera (where the rendered bed is the coarse 8 m
-            // lattice): carve width in normal.x and target centre depth in
-            // tangent.y (tangent.xz stays the flow direction).
+            // from the camera (where the rendered bed is the coarse 4 m
+            // lattice): carve width and centerline bank noise in normal.x/y,
+            // and target centre depth in tangent.y (tangent.xz is flow).
             float carveW = s->ribbonWidthM / AZGAAR_RIVER_RIBBON_WIDTH_SCALE;
             for (u32 j = 0; j < vertsPerSample; ++j) {
                 float across = (j == 0u ? -halfW : halfW);
@@ -836,7 +829,9 @@ void azgaarRiversInit(const AzgaarWorld* world,
                 v->position[0] = s->wx + px * across;
                 v->position[1] = s->wy;
                 v->position[2] = s->wz + pz * across;
-                v->normal[0] = carveW; v->normal[1] = 1.0f; v->normal[2] = 0.0f;
+                v->normal[0] = carveW;
+                v->normal[1] = azgaarRiverBankNoiseAt(s->wx, s->wz);
+                v->normal[2] = 0.0f;
                 v->tangent[0] = s->tx; v->tangent[1] = s->waterDepth;
                 v->tangent[2] = s->tz;
                 // The river shader uses this signed across-channel distance

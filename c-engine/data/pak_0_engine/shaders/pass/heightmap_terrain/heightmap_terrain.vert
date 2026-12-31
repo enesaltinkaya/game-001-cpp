@@ -7,8 +7,8 @@
 //
 // No implicit lattice enumeration and no height-texel fetches any more: the
 // tile's render lattice is precomputed on the CPU at height-upload time
-// (VulkanHeightmapTerrainPass: 256^2 corners of (worldPos, normal) in a
-// per-tile VBO + a shared 255-segment IBO, geometry-identical to the old
+// (VulkanHeightmapTerrainPass: 512^2 corners of (worldPos, normal) in a
+// per-tile VBO + a shared 511-segment IBO, geometry-identical to the old
 // implicit surface — same cell math, same texel-centre bilinear heights,
 // same border-aware one-sided stencil normals).  This VS is a thin
 // transform of the corner attributes; the fragment shader still refines

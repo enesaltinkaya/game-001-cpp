@@ -682,7 +682,14 @@ void azgaarRiverCarveBuild(AzgaarWorld* world) {
                 static_cast<u32>(idx.segs.size()), static_cast<u32>(cells), running);
 }
 
-float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz) {
+float azgaarRiverBankNoiseAt(float wx, float wz) {
+    return sinf(wx * 0.17f + wz * 0.11f) * 0.60f +
+           sinf(wx * 0.043f - wz * 0.071f) * 0.40f;
+}
+
+static float azgaarRiverCarveDepthImpl(
+    const AzgaarWorld* world, float wx, float wz, float naturalY,
+    float (*naturalHeightAt)(void* userData, float wx, float wz), void* userData) {
     if (!world) return 0.0f;
     const AzgaarRiverCarveIndex& idx = world->riverCarve;
     if (idx.segs.empty()) return 0.0f;
@@ -699,13 +706,6 @@ float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz) {
     u32 start = idx.cellStart[cell];
     u32 end   = idx.cellStart[cell + 1u];
     if (start == end) return 0.0f;
-
-    // World-anchored bank variation keeps the channel from reading as a
-    // sequence of ruler-straight lattice facets.  It is deterministic and
-    // shared by every heightmap tile, so physics and rendering agree.
-    // Hoist it out of the segment loop: it only depends on the query point.
-    float bankNoise = sinf(wx * 0.17f + wz * 0.11f) * 0.60f +
-                      sinf(wx * 0.043f - wz * 0.071f) * 0.40f;
 
     float best = 0.0f;
     for (u32 i = start; i < end; ++i) {
@@ -724,10 +724,17 @@ float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz) {
         float t = len2 > 1e-8f ? ((wx - s.ax) * ex + (wz - s.az) * ez) / len2 : 0.0f;
         if (t < 0.0f) t = 0.0f;
         if (t > 1.0f) t = 1.0f;
-        float dx = wx - (s.ax + ex * t);
-        float dz = wz - (s.az + ez * t);
+        float centerX = s.ax + ex * t;
+        float centerZ = s.az + ez * t;
+        float dx = wx - centerX;
+        float dz = wz - centerZ;
         float d2 = dx * dx + dz * dz;
         float w  = s.widthA + (s.widthB - s.widthA) * t;
+
+        // Evaluate the bank frame at the centerline, not at the query point.
+        // Every point in a cross-section then sees the same width and depth,
+        // which is what makes the carved bed level across the river.
+        float bankNoise = azgaarRiverBankNoiseAt(centerX, centerZ);
         float hw = w * 0.5f * (1.0f + 0.10f * bankNoise);
         if (hw < 0.5f) hw = 0.5f;
         if (d2 >= hw * hw) continue;
@@ -736,18 +743,47 @@ float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz) {
         if (dep < 0.9f) dep = 0.9f;
         if (dep > 2.6f) dep = 2.6f;
         dep *= 1.0f + 0.06f * bankNoise;
-        // Rounded channel: a broad flat-ish bed with a gentler bank
-        // transition than the old 18%-of-half-width wall.  Wider rivers get
-        // a proportionally wider bank slope.  The 8 m terrain grid resolves
-        // the banks; the water pass renders the channel profile analytically.
         float innerFrac = 0.55f + 0.10f * fminf(w / 40.0f, 1.0f) + 0.06f * bankNoise;
         float inner = hw * innerFrac;
         if (inner < 0.0f) inner = 0.0f;
         if (inner > hw) inner = hw;
-        float carve = dep * (1.0f - azgaarRiverSmoothstep(inner, hw, d));
+        float profile = 1.0f - azgaarRiverSmoothstep(inner, hw, d);
+        float carve = dep * profile;
+
+        if (naturalHeightAt && profile > 0.0f) {
+            float len = sqrtf(len2);
+            float px = len > 1e-6f ? -ez / len : 0.0f;
+            float pz = len > 1e-6f ? ex / len : 1.0f;
+            float centerY = naturalHeightAt(userData, centerX, centerZ);
+            float bankL = naturalHeightAt(userData, centerX + px * hw, centerZ + pz * hw);
+            float bankR = naturalHeightAt(userData, centerX - px * hw, centerZ - pz * hw);
+            float bedY = fminf(centerY, fminf(bankL, bankR)) - dep;
+
+            // Blend from the shared bed to the natural bank.  Unlike simply
+            // subtracting dep from every point, this removes the terrain's
+            // cross-slope from the channel bed and never raises the ground.
+            carve = (naturalY - bedY) * profile;
+            if (carve < 0.0f) carve = 0.0f;
+        }
         if (carve > best) best = carve;
     }
     return best;
+}
+
+float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz) {
+    return azgaarRiverCarveDepthImpl(world, wx, wz, 0.0f, nullptr, nullptr);
+}
+
+float azgaarRiverCarveHeight(const AzgaarWorld* world, float wx, float wz,
+                             float naturalY,
+                             float (*naturalHeightAt)(void* userData, float wx, float wz),
+                             void* userData) {
+    if (!naturalHeightAt) {
+        return naturalY - azgaarRiverCarveDepth(world, wx, wz);
+    }
+    float carve = azgaarRiverCarveDepthImpl(world, wx, wz, naturalY,
+                                            naturalHeightAt, userData);
+    return naturalY - carve;
 }
 
 // FMG burg group strings (section 15 "group" field) -> AzgaarBurgGroup.
