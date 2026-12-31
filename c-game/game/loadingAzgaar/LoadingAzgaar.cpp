@@ -96,6 +96,13 @@ static char keepAssetsOnExit;
 // Key of the deferred heavy-init future task (0 = none pending/ran).
 static int startLoadTaskKey;
 
+static void loadingAzgaarRefreshText(void) {
+    snprintf(stageTextBuf, sizeof(stageTextBuf), "%s", stageTexts[loadStage]);
+    snprintf(hintBuf, sizeof(hintBuf), "%s",
+             loadStage == AZGAAR_LOAD_STAGE_ERROR ? "Press ESC to return" : "");
+    if (model) rmlUpdateDirtyAll(model);
+}
+
 static void emitAnimationsLoadedIfTerrainReady(void) {
     if (animationsSignalEmitted) return;
     if (loadStage != AZGAAR_LOAD_STAGE_ANIMATIONS) return;
@@ -489,6 +496,10 @@ void loadingAzgaarOnEnter(void) {
     animationsSignalEmitted = 0;
     keepAssetsOnExit        = 0;
 
+    // The first loading frame can be followed immediately by the deferred
+    // heavy load, so populate the bindings before that work runs.
+    loadingAzgaarRefreshText();
+
     // Drop a pending start from a faster exit/re-enter cycle.
     if (startLoadTaskKey) {
         utils::futureTaskRemove(startLoadTaskKey);
@@ -522,6 +533,7 @@ void LoadingAzgaarSystem::added() {
     rmlBindCharPointer(model, "stage", &stageTextPtr);
     rmlBindCharPointer(model, "hint", &hintPtr);
     rmlLoadDocument(document);
+    loadingAzgaarRefreshText();
     rmlShowDocument(document);
 }
 
@@ -599,10 +611,7 @@ void LoadingAzgaarSystem::update() {
         return;
     }
 
-    snprintf(stageTextBuf, sizeof(stageTextBuf), "%s", stageTexts[loadStage]);
-    snprintf(hintBuf, sizeof(hintBuf), "%s",
-             loadStage == AZGAAR_LOAD_STAGE_ERROR ? "Press ESC to return" : "");
-    rmlUpdateDirtyAll(model);
+    loadingAzgaarRefreshText();
 
     // Transition as soon as everything is ready — no artificial minimum
     // hold on the loading screen.
