@@ -55,6 +55,17 @@ static bool wireFrameEnabled       = false;
 static bool debugHeightRampEnabled = false;
 static bool terrainDefaultsSet     = false;
 
+// Loading-screen prewarm source (upload-only: never drives streaming or draws).
+static HeightmapTerrain* prewarmHt = nullptr;
+static float prewarmAnchorX        = 0.0f;
+static float prewarmAnchorZ        = 0.0f;
+
+void vulkanHeightmapTerrainPrewarm(HeightmapTerrain* ht, float anchorX, float anchorZ) {
+    prewarmHt      = ht;
+    prewarmAnchorX = anchorX;
+    prewarmAnchorZ = anchorZ;
+}
+
 #define HEIGHTMAP_PASS_UPLOADS_PER_FRAME 3 // GPU uploads budgeted per frame
 
 // Heights stay f32 end to end (CPU grid -> R32F texture): R32F linear
@@ -532,7 +543,8 @@ void VulkanHeightmapTerrainPass::preUpdate() {
         }
     }
 
-    HeightmapTerrain* ht = heightmapTerrainGetActive();
+    HeightmapTerrain* activeHt = heightmapTerrainGetActive();
+    HeightmapTerrain* ht       = activeHt ? activeHt : prewarmHt;
 
     if (cachedHt && ht != cachedHt) {
         heightmapPassReset();
@@ -573,15 +585,21 @@ void VulkanHeightmapTerrainPass::preUpdate() {
     }
 
     // 2) Upload tiles the cache is missing, nearest to the camera first so
-    // the visible ring fills before the distant window edge.
-    Entity* cameraEntity = cameraGetEntity();
+    // the visible ring fills before the distant window edge. During loading
+    // prewarm there is no gameplay camera yet; use the spawn anchor instead.
     float anchorX = 0.0f, anchorZ = 0.0f;
-    if (cameraEntity) {
-        Transform* t = getComponent(cameraEntity->scene, Transform, cameraEntity->id);
-        if (t) {
-            anchorX = t->pos[0];
-            anchorZ = t->pos[2];
+    if (activeHt) {
+        Entity* cameraEntity = cameraGetEntity();
+        if (cameraEntity) {
+            Transform* t = getComponent(cameraEntity->scene, Transform, cameraEntity->id);
+            if (t) {
+                anchorX = t->pos[0];
+                anchorZ = t->pos[2];
+            }
         }
+    } else {
+        anchorX = prewarmAnchorX;
+        anchorZ = prewarmAnchorZ;
     }
     i32 anchorTileX = (i32)floorf(anchorX / ht->tileSizeMeters);
     i32 anchorTileZ = (i32)floorf(anchorZ / ht->tileSizeMeters);
@@ -866,6 +884,7 @@ void VulkanHeightmapTerrainPass::added() {
 }
 
 void VulkanHeightmapTerrainPass::removed() {
+    prewarmHt = nullptr;
     heightmapPassReset();
     gpuTiles.clear();
     for (u32 i = 0; i < deferredDescs.size(); i++) vulkanDestroyDesc(&deferredDescs[i].desc);

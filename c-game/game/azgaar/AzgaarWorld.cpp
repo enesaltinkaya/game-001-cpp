@@ -1907,13 +1907,33 @@ std::vector<u8> azgaarWorldPackBiomeColorTexture(const AzgaarWorld* world, u32* 
 // start as nearest-cell Voronoi plateaus and need the same ~0.35 x FMG sample
 // spacing cut-off so their transitions land at the same scale.
 // `envName` optionally overrides sigma in texels for live tuning.
-static void azgaarGaussianBlurGrid(AzgaarWorld* world,
-                                   std::vector<float>& grid,
-                                   u32 w,
-                                   u32 h,
-                                   const char* envName,
-                                   const char* label) {
-    if (grid.empty() || w < 3u || h < 3u) return;
+//
+// Both separable passes are split into disjoint output-row bands so the pool
+// can use every worker. Each texel keeps the original tap order, so results
+// are bit-identical to the serial implementation.
+static constexpr i32 AZGAAR_BLUR_KERNEL_MAX = 2 * 15 + 1;  // ceil(6.0 * 2.5) = 15 max radius
+
+struct AzgaarBlurGrid {
+    std::vector<float>* grid;
+    std::vector<float> tmp;
+    u32 w;
+    u32 h;
+    float spacingTex;
+    float sigma;
+    i32 radius;
+    float kernel[AZGAAR_BLUR_KERNEL_MAX];
+    double t0;
+    const char* label;
+};
+
+static bool azgaarBlurGridPrepare(AzgaarBlurGrid* state,
+                                  AzgaarWorld* world,
+                                  std::vector<float>& grid,
+                                  u32 w,
+                                  u32 h,
+                                  const char* envName,
+                                  const char* label) {
+    if (grid.empty() || w < 3u || h < 3u) return false;
 
     // Average FMG sample spacing, expressed in grid texels.
     const float areaPx     = static_cast<float>(world->widthPx) * static_cast<float>(world->heightPx);
@@ -1936,59 +1956,136 @@ static void azgaarGaussianBlurGrid(AzgaarWorld* world,
     if (sigma > 6.0f) sigma = 6.0f;  // huge maps: don't erase real relief
     const i32 radius = static_cast<i32>(ceilf(sigma * 2.5f));
 
-    enum { AZGAAR_BLUR_KERNEL_MAX = 2 * 15 + 1 };  // ceil(6.0 * 2.5) = 15 max radius
-
-    float kernel[AZGAAR_BLUR_KERNEL_MAX];
-    float sum = 0.0f;
+    state->grid       = &grid;
+    state->w          = w;
+    state->h          = h;
+    state->spacingTex = spacingTex;
+    state->sigma      = sigma;
+    state->radius     = radius;
+    state->label      = label;
+    float sum         = 0.0f;
     for (i32 i = -radius; i <= radius; ++i) {
-        float g            = expf(-(static_cast<float>(i * i)) / (2.0f * sigma * sigma));
-        kernel[i + radius] = g;
+        float g                      = expf(-(static_cast<float>(i * i)) / (2.0f * sigma * sigma));
+        state->kernel[i + radius]    = g;
         sum += g;
     }
-    for (i32 i = 0; i < 2 * radius + 1; ++i) kernel[i] /= sum;
+    for (i32 i = 0; i < 2 * radius + 1; ++i) state->kernel[i] /= sum;
+    state->tmp.resize(static_cast<size_t>(w) * h);
+    state->t0 = utils::nanos();
+    return true;
+}
 
-    std::vector<float> tmp(static_cast<size_t>(w) * h);
-    double t0  = utils::nanos();
+struct AzgaarBlurPassJob {
+    AzgaarBlurGrid* state;
+    u32 rowBegin;
+    u32 rowEnd;
+    bool vertical;
+};
 
-    // Horizontal pass (clamped edges), grid -> tmp.
-    for (u32 y = 0u; y < h; ++y) {
-        const float* row = grid.data() + static_cast<size_t>(y) * w;
-        float* outRow    = tmp.data() + static_cast<size_t>(y) * w;
-        for (u32 x = 0u; x < w; ++x) {
-            float acc = 0.0f;
-            for (i32 k = -radius; k <= radius; ++k) {
-                i32 sx = static_cast<i32>(x) + k;
-                if (sx < 0) sx = 0;
-                if (sx >= static_cast<i32>(w)) sx = static_cast<i32>(w) - 1;
-                acc += row[sx] * kernel[k + radius];
+static void azgaarBlurPassJobFn(void* userData) {
+    AzgaarBlurPassJob* job = static_cast<AzgaarBlurPassJob*>(userData);
+    AzgaarBlurGrid* s      = job->state;
+    const u32 w            = s->w;
+    const i32 wi           = static_cast<i32>(w);
+    const i32 radius       = s->radius;
+    const float* kernel    = s->kernel;
+
+    if (!job->vertical) {
+        // Horizontal pass (clamped edges), grid -> tmp. Interior pixels need
+        // no per-tap bounds clamp; arithmetic order is unchanged.
+        const i32 leftCount  = std::min(wi, radius);
+        const i32 rightStart = std::max(leftCount, wi - radius);
+        for (u32 y = job->rowBegin; y < job->rowEnd; ++y) {
+            const float* row = s->grid->data() + static_cast<size_t>(y) * w;
+            float* outRow    = s->tmp.data() + static_cast<size_t>(y) * w;
+            for (i32 x = 0; x < leftCount; ++x) {
+                float acc = 0.0f;
+                for (i32 k = -radius; k <= radius; ++k) {
+                    i32 sx = x + k;
+                    if (sx < 0) sx = 0;
+                    if (sx >= wi) sx = wi - 1;
+                    acc += row[sx] * kernel[k + radius];
+                }
+                outRow[x] = acc;
             }
-            outRow[x] = acc;
+            for (i32 x = leftCount; x < rightStart; ++x) {
+                float acc = 0.0f;
+                for (i32 k = -radius; k <= radius; ++k) {
+                    acc += row[x + k] * kernel[k + radius];
+                }
+                outRow[x] = acc;
+            }
+            for (i32 x = rightStart; x < wi; ++x) {
+                float acc = 0.0f;
+                for (i32 k = -radius; k <= radius; ++k) {
+                    i32 sx = x + k;
+                    if (sx < 0) sx = 0;
+                    if (sx >= wi) sx = wi - 1;
+                    acc += row[sx] * kernel[k + radius];
+                }
+                outRow[x] = acc;
+            }
         }
-    }
-    // Vertical pass (clamped edges), tmp -> grid.
-    for (u32 y = 0u; y < h; ++y) {
-        float* outRow = grid.data() + static_cast<size_t>(y) * w;
-        for (u32 x = 0u; x < w; ++x) {
-            float acc = 0.0f;
+    } else {
+        // Vertical pass (clamped edges), tmp -> grid. The kernel rows are
+        // resolved once per output row, not per tap/pixel.
+        const i32 hi = static_cast<i32>(s->h);
+        const float* vrows[AZGAAR_BLUR_KERNEL_MAX];
+        for (u32 y = job->rowBegin; y < job->rowEnd; ++y) {
             for (i32 k = -radius; k <= radius; ++k) {
                 i32 sy = static_cast<i32>(y) + k;
                 if (sy < 0) sy = 0;
-                if (sy >= static_cast<i32>(h)) sy = static_cast<i32>(h) - 1;
-                acc += tmp[static_cast<size_t>(sy) * w + x] * kernel[k + radius];
+                if (sy >= hi) sy = hi - 1;
+                vrows[k + radius] = s->tmp.data() + static_cast<size_t>(sy) * w;
             }
-            outRow[x] = acc;
+            float* outRow = s->grid->data() + static_cast<size_t>(y) * w;
+            for (u32 x = 0u; x < w; ++x) {
+                float acc = 0.0f;
+                for (i32 k = -radius; k <= radius; ++k) {
+                    acc += vrows[k + radius][x] * kernel[k + radius];
+                }
+                outRow[x] = acc;
+            }
         }
     }
+}
 
+static void azgaarBlurRunPhase(AzgaarBlurGrid* grids,
+                               u32 gridCount,
+                               bool vertical,
+                               std::vector<AzgaarBlurPassJob>& jobs) {
+    if (gridCount == 0u) return;
+    const u32 cores = static_cast<u32>(std::max(1, utils::numberOfCores() - 1));
+    jobs.clear();
+    jobs.reserve(static_cast<size_t>(gridCount) * cores);
+    for (u32 gi = 0u; gi < gridCount; ++gi) {
+        AzgaarBlurGrid* s  = &grids[gi];
+        const u32 jobCount = std::min(s->h, cores);
+        for (u32 j = 0u; j < jobCount; ++j) {
+            AzgaarBlurPassJob job = {};
+            job.state             = s;
+            job.rowBegin          = static_cast<u32>((static_cast<size_t>(s->h) * j) / jobCount);
+            job.rowEnd            = static_cast<u32>((static_cast<size_t>(s->h) * (j + 1u)) / jobCount);
+            job.vertical          = vertical;
+            if (job.rowBegin < job.rowEnd) jobs.push_back(job);
+        }
+    }
+    for (AzgaarBlurPassJob& job : jobs) {
+        utils::threadPoolAddWork(nullptr, azgaarBlurPassJobFn, &job);
+    }
+    utils::threadPoolWait(nullptr);
+}
+
+static void azgaarBlurGridLog(const AzgaarBlurGrid* s) {
     utils::info("Azgaar %s grid smoothed: %ux%u, spacing=%.1f texels, sigma=%.1f (radius=%d) in %.1f "
          "ms",
-         label,
-         w,
-         h,
-         spacingTex,
-         sigma,
-         radius,
-         (utils::nanos() - t0) / 1e6);
+         s->label,
+         s->w,
+         s->h,
+         s->spacingTex,
+         s->sigma,
+         s->radius,
+         (utils::nanos() - s->t0) / 1e6);
 }
 
 // Low-pass the rasterized height grid.
@@ -2006,21 +2103,8 @@ static void azgaarGaussianBlurGrid(AzgaarWorld* world,
 // cell wide may sink to sandbars.  Water depth sampling shares this grid, so
 // terrain, roads and water all stay consistent.
 //
-// Each blur touches only its own grid vector, so independent grids are run as
-// jobs on the default thread pool (see azgaarBlurJobFn).
-struct AzgaarBlurJob {
-    AzgaarWorld* world;
-    std::vector<float>* grid;
-    u32 w;
-    u32 h;
-    const char* envName;
-    const char* label;
-};
-
-static void azgaarBlurJobFn(void* userData) {
-    AzgaarBlurJob* job = static_cast<AzgaarBlurJob*>(userData);
-    azgaarGaussianBlurGrid(job->world, *job->grid, job->w, job->h, job->envName, job->label);
-}
+// Each blur touches only its own grid vector; all grids' horizontal/vertical
+// row bands are scheduled together in two pool phases.
 
 // Biome-colour counterpart of azgaarSmoothHeightGrid.  The raw colour grid is
 // nearest-cell Voronoi plateaus, so every biome border renders as a pixel-hard
@@ -2069,54 +2153,105 @@ static void azgaarSmoothBiomeColorGrid(AzgaarWorld* world) {
     std::vector<float> tmp(4u * static_cast<size_t>(w) * h);
     double t0  = utils::nanos();
 
-    // Horizontal pass (clamped edges), grid -> tmp.
-    for (u32 y = 0u; y < h; ++y) {
-        for (u32 x = 0u; x < w; ++x) {
-            float accR = 0.0f, accG = 0.0f, accB = 0.0f, accW = 0.0f;
-            for (i32 k = -radius; k <= radius; ++k) {
-                i32 sx = static_cast<i32>(x) + k;
-                if (sx < 0) sx = 0;
-                if (sx >= static_cast<i32>(w)) sx = static_cast<i32>(w) - 1;
-                u32 gi = y * w + static_cast<u32>(sx);
-                if (world->heightGrid[gi] < AZGAAR_SEA_LEVEL_HEIGHT) continue;  // water: no bleed
-                float kk      = kernel[k + radius];
-                const u8* px = world->biomeColorGrid.data() + static_cast<size_t>(gi) * 3u;
-                accR += static_cast<float>(px[0]) * kk;
-                accG += static_cast<float>(px[1]) * kk;
-                accB += static_cast<float>(px[2]) * kk;
-                accW += kk;
-            }
-            float* out = tmp.data() + (static_cast<size_t>(y) * w + x) * 4u;
-            out[0]     = accR;
-            out[1]     = accG;
-            out[2]     = accB;
-            out[3]     = accW;
-        }
-    }
-    // Vertical pass (clamped edges) + renormalization, tmp -> grid.  Only
-    // land texels are written back; water texels keep the Marine colour.
-    for (u32 y = 0u; y < h; ++y) {
-        for (u32 x = 0u; x < w; ++x) {
-            u32 gi = y * w + x;
-            if (world->heightGrid[gi] < AZGAAR_SEA_LEVEL_HEIGHT) continue;
+    struct TintJob {
+        AzgaarWorld* world;
+        u32 w;
+        u32 h;
+        i32 radius;
+        const float* kernel;
+        std::vector<float>* tmp;
+        u32 rowBegin;
+        u32 rowEnd;
+        bool vertical;
+    };
 
-            float accR = 0.0f, accG = 0.0f, accB = 0.0f, accW = 0.0f;
-            for (i32 k = -radius; k <= radius; ++k) {
-                i32 sy = static_cast<i32>(y) + k;
-                if (sy < 0) sy = 0;
-                if (sy >= static_cast<i32>(h)) sy = static_cast<i32>(h) - 1;
-                const float* in = tmp.data() + (static_cast<size_t>(sy) * w + x) * 4u;
-                accR += in[0];
-                accG += in[1];
-                accB += in[2];
-                accW += in[3];
+    auto tintPassJob = [](void* userData) {
+        TintJob* job = static_cast<TintJob*>(userData);
+        AzgaarWorld* world = job->world;
+        const u32 w = job->w;
+        const u32 h = job->h;
+        const i32 radius = job->radius;
+        const float* kernel = job->kernel;
+        std::vector<float>& tmp = *job->tmp;
+
+        if (!job->vertical) {
+            // Horizontal pass (clamped edges), grid -> tmp.
+            for (u32 y = job->rowBegin; y < job->rowEnd; ++y) {
+                for (u32 x = 0u; x < w; ++x) {
+                    float accR = 0.0f, accG = 0.0f, accB = 0.0f, accW = 0.0f;
+                    for (i32 k = -radius; k <= radius; ++k) {
+                        i32 sx = static_cast<i32>(x) + k;
+                        if (sx < 0) sx = 0;
+                        if (sx >= static_cast<i32>(w)) sx = static_cast<i32>(w) - 1;
+                        u32 gi = y * w + static_cast<u32>(sx);
+                        if (world->heightGrid[gi] < AZGAAR_SEA_LEVEL_HEIGHT) continue;  // water: no bleed
+                        float kk      = kernel[k + radius];
+                        const u8* px = world->biomeColorGrid.data() + static_cast<size_t>(gi) * 3u;
+                        accR += static_cast<float>(px[0]) * kk;
+                        accG += static_cast<float>(px[1]) * kk;
+                        accB += static_cast<float>(px[2]) * kk;
+                        accW += kk;
+                    }
+                    float* out = tmp.data() + (static_cast<size_t>(y) * w + x) * 4u;
+                    out[0]     = accR;
+                    out[1]     = accG;
+                    out[2]     = accB;
+                    out[3]     = accW;
+                }
             }
-            // A land texel always accumulates its own weight, so accW > 0.
-            u8* px = world->biomeColorGrid.data() + static_cast<size_t>(gi) * 3u;
-            px[0]  = static_cast<u8>(accR / accW + 0.5f);
-            px[1]  = static_cast<u8>(accG / accW + 0.5f);
-            px[2]  = static_cast<u8>(accB / accW + 0.5f);
+        } else {
+            // Vertical pass (clamped edges) + renormalization, tmp -> grid.
+            // Only land texels are written back; water texels keep the Marine
+            // colour.
+            for (u32 y = job->rowBegin; y < job->rowEnd; ++y) {
+                for (u32 x = 0u; x < w; ++x) {
+                    u32 gi = y * w + x;
+                    if (world->heightGrid[gi] < AZGAAR_SEA_LEVEL_HEIGHT) continue;
+
+                    float accR = 0.0f, accG = 0.0f, accB = 0.0f, accW = 0.0f;
+                    for (i32 k = -radius; k <= radius; ++k) {
+                        i32 sy = static_cast<i32>(y) + k;
+                        if (sy < 0) sy = 0;
+                        if (sy >= static_cast<i32>(h)) sy = static_cast<i32>(h) - 1;
+                        const float* in = tmp.data() + (static_cast<size_t>(sy) * w + x) * 4u;
+                        accR += in[0];
+                        accG += in[1];
+                        accB += in[2];
+                        accW += in[3];
+                    }
+                    // A land texel always accumulates its own weight, so accW > 0.
+                    u8* px = world->biomeColorGrid.data() + static_cast<size_t>(gi) * 3u;
+                    px[0]  = static_cast<u8>(accR / accW + 0.5f);
+                    px[1]  = static_cast<u8>(accG / accW + 0.5f);
+                    px[2]  = static_cast<u8>(accB / accW + 0.5f);
+                }
+            }
         }
+    };
+
+    const u32 cores    = static_cast<u32>(std::max(1, utils::numberOfCores() - 1));
+    const u32 jobCount = std::min(h, cores);
+    std::vector<TintJob> jobs;
+    jobs.reserve(jobCount);
+    for (i32 pass = 0; pass < 2; ++pass) {
+        jobs.clear();
+        for (u32 j = 0u; j < jobCount; ++j) {
+            TintJob job  = {};
+            job.world    = world;
+            job.w        = w;
+            job.h        = h;
+            job.radius   = radius;
+            job.kernel   = kernel;
+            job.tmp      = &tmp;
+            job.rowBegin = static_cast<u32>((static_cast<size_t>(h) * j) / jobCount);
+            job.rowEnd   = static_cast<u32>((static_cast<size_t>(h) * (j + 1u)) / jobCount);
+            job.vertical = pass == 1;
+            if (job.rowBegin < job.rowEnd) jobs.push_back(job);
+        }
+        for (TintJob& job : jobs) {
+            utils::threadPoolAddWork(nullptr, tintPassJob, &job);
+        }
+        utils::threadPoolWait(nullptr);
     }
 
     utils::info(
@@ -2555,37 +2690,56 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     }
     utils::threadPoolWait(nullptr);
 
-    // Low-pass the plateau steps (see azgaarGaussianBlurGrid) so the terrain
-    // doesn't read as an ~800 m period staircase on distant hills.  The four
-    // independent float grids (height + temp/prec/coast) run concurrently on
-    // the default thread pool; the biome-colour blur stays inline because it
-    // must see the FINAL blurred heights as its land/water mask.
-    AzgaarBlurJob heightJob = {.world   = world,
-                               .grid    = &world->heightGrid,
-                               .w       = world->heightGridWidth,
-                               .h       = world->heightGridHeight,
-                               .envName = "ENGINE_AZGAAR_HM_SIGMA",
-                               .label   = "height"};
-    utils::threadPoolAddWork(nullptr, azgaarBlurJobFn, &heightJob);
-
-    // Smooth the climate scalar fields and the desert-biome mask with the
-    // same Gaussian so the snow line / weather fields and the grass->sand
-    // transition don't follow pixel-hard Voronoi borders.  The biome id field
-    // stays nearest (ids are not interpolable).
-    // Declared at function scope (like heightJob): the jobs dereference these
-    // from pool threads while main blocks in threadPoolWait, so the array must
-    // stay in scope across that call (ASan flags it as stack-use-after-scope
-    // otherwise).
-    AzgaarBlurJob climateJobs[4]       = {};
-    if (hasClimate) {
-        const char* climateEnv         = "ENGINE_AZGAAR_CLIMATE_SIGMA";
-        climateJobs[0] = {.world = world, .grid = &world->tempGrid,  .w = world->climateGridWidth, .h = world->climateGridHeight, .envName = climateEnv, .label = "temperature"};
-        climateJobs[1] = {.world = world, .grid = &world->precGrid,  .w = world->climateGridWidth, .h = world->climateGridHeight, .envName = climateEnv, .label = "precipitation"};
-        climateJobs[2] = {.world = world, .grid = &world->coastGrid, .w = world->climateGridWidth, .h = world->climateGridHeight, .envName = climateEnv, .label = "coast"};
-        climateJobs[3] = {.world = world, .grid = &world->desertGrid, .w = world->climateGridWidth, .h = world->climateGridHeight, .envName = climateEnv, .label = "desert mask"};
-        for (u32 i = 0u; i < 4u; ++i) utils::threadPoolAddWork(nullptr, azgaarBlurJobFn, &climateJobs[i]);
+    // Low-pass the plateau steps (see azgaarBlurGridPrepare) so the terrain
+    // doesn't read as an ~800 m period staircase on distant hills.  All
+    // independent float grids (height + temp/prec/coast/desert) are prepared
+    // first, then their horizontal and vertical row bands run as two pool
+    // phases so every worker is used.  The biome-colour blur stays after this
+    // because it must see the FINAL blurred heights as its land/water mask.
+    AzgaarBlurGrid blurGrids[5] = {};
+    u32 blurGridCount           = 0u;
+    if (azgaarBlurGridPrepare(&blurGrids[blurGridCount],
+                              world,
+                              world->heightGrid,
+                              world->heightGridWidth,
+                              world->heightGridHeight,
+                              "ENGINE_AZGAAR_HM_SIGMA",
+                              "height")) {
+        blurGridCount++;
     }
-    utils::threadPoolWait(nullptr);
+    if (hasClimate) {
+        // Smooth the climate scalar fields and the desert-biome mask with the
+        // same Gaussian so the snow line / weather fields and the grass->sand
+        // transition don't follow pixel-hard Voronoi borders.  The biome id
+        // field stays nearest (ids are not interpolable).
+        const char* climateEnv = "ENGINE_AZGAAR_CLIMATE_SIGMA";
+        if (azgaarBlurGridPrepare(&blurGrids[blurGridCount], world, world->tempGrid,
+                                  world->climateGridWidth, world->climateGridHeight,
+                                  climateEnv, "temperature")) {
+            blurGridCount++;
+        }
+        if (azgaarBlurGridPrepare(&blurGrids[blurGridCount], world, world->precGrid,
+                                  world->climateGridWidth, world->climateGridHeight,
+                                  climateEnv, "precipitation")) {
+            blurGridCount++;
+        }
+        if (azgaarBlurGridPrepare(&blurGrids[blurGridCount], world, world->coastGrid,
+                                  world->climateGridWidth, world->climateGridHeight,
+                                  climateEnv, "coast")) {
+            blurGridCount++;
+        }
+        if (azgaarBlurGridPrepare(&blurGrids[blurGridCount], world, world->desertGrid,
+                                  world->climateGridWidth, world->climateGridHeight,
+                                  climateEnv, "desert mask")) {
+            blurGridCount++;
+        }
+    }
+    if (blurGridCount > 0u) {
+        std::vector<AzgaarBlurPassJob> blurJobs;
+        azgaarBlurRunPhase(blurGrids, blurGridCount, false, blurJobs);
+        azgaarBlurRunPhase(blurGrids, blurGridCount, true, blurJobs);
+        for (u32 i = 0u; i < blurGridCount; ++i) azgaarBlurGridLog(&blurGrids[i]);
+    }
 
     // Blend biome colours across cell borders (runs after the height blur so
     // the land/water mask matches the final heights the water pass uses).

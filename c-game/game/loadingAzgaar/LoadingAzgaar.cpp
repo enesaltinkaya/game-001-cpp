@@ -23,6 +23,7 @@
 #include "renderer/vulkan/resources/VulkanBuffer.h"
 #include "renderer/vulkan/resources/VulkanImage.h"
 #include "renderer/vulkan/resources/VulkanResourceManager.h"
+#include "renderer/vulkan/pass/heightmap_terrain/VulkanHeightmapTerrainPass.h"
 #include "rmlui/wrapper/src/crmlui.h"
 #include "timer/Timer.h"
 #include "futuretask/FutureTask.h"
@@ -339,6 +340,7 @@ static void azgaarSnapPlayerToTerrain(void);
 // gameplay frame the engine's heightmap system drives the window from the
 // player camera.
 static void azgaarHeightmapAttach(void) {
+    engine::vulkanHeightmapTerrainPrewarm(nullptr, 0.0f, 0.0f);
     engine::heightmapTerrainSetActive(&loadHeightmap);
 
     utils::info("azgaarHeightmap: activated (tile %.0f m, window %u) seed=0x%08x",
@@ -417,6 +419,7 @@ static void azgaarHeightmapVerifyGrid(void* _) {
 }
 
 static void azgaarHeightmapDetach(void) {
+    engine::vulkanHeightmapTerrainPrewarm(nullptr, 0.0f, 0.0f);
     if (engine::heightmapTerrainGetActive() == &loadHeightmap) {
         engine::heightmapTerrainSetActive(nullptr);
     }
@@ -503,8 +506,11 @@ static void loadingAzgaarStartLoad(void* _) {
     loadCenterTileZ   = centerTileZ;
 
     // Queue the initial window now; its dedicated builder runs while road
-    // decals and the animation/player scenes finish loading.
+    // decals and the animation/player scenes finish loading. Prewarm uploads
+    // ready tiles during the loading frames so the first gameplay frame only
+    // draws them.
     engine::heightmapTerrainUpdateWindow(&loadHeightmap, spawnX, spawnZ);
+    engine::vulkanHeightmapTerrainPrewarm(&loadHeightmap, spawnX, spawnZ);
     azgaarRoadDecalsBuild(&azgaarWorld);
 
     loadStage = AZGAAR_LOAD_STAGE_TERRAIN;

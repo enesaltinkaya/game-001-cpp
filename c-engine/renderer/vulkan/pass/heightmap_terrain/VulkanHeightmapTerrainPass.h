@@ -30,6 +30,7 @@
 
 namespace engine {
 struct VulkanImage;
+struct HeightmapTerrain;
 
 class VulkanHeightmapTerrainPass : public System {
 public:
@@ -47,6 +48,12 @@ void vulkanHeightmapTerrainSetWireFrameEnabled(bool enabled);
 
 bool vulkanHeightmapTerrainIsDebugHeightRampEnabled(void);
 void vulkanHeightmapTerrainSetDebugHeightRampEnabled(bool enabled);
+
+// Pre-upload ready tiles from a heightmap host while a loading screen is up,
+// without making it the active world (streaming/draws stay off until
+// heightmapTerrainSetActive). `anchorX`/`anchorZ` select nearest tiles first.
+// Pass nullptr to clear the prewarm pointer before destroying the host.
+void vulkanHeightmapTerrainPrewarm(HeightmapTerrain* ht, float anchorX, float anchorZ);
 
 // Render the heightmap tiles into the CURRENT render pass' depth/velocity/
 // view-normal attachments.  Called by the depth pre-pass (VulkanDepthPass)
