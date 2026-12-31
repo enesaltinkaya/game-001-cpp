@@ -463,11 +463,37 @@ void main() {
 
     // ── Composition ─────────────────────────────────────────────────────
     vec2 screenUV = gl_FragCoord.xy / vec2(pc.width, pc.height);
-    // At zero coverage, sample the scene exactly.  Otherwise the refraction
-    // offset leaves a visible seam at the ribbon's outer boundary.
-    vec2 refractionOffset = clamp(gradXZ * (0.0018 / max(colorDepth, 0.45)),
-                                  vec2(-0.008), vec2(0.008)) * shoreFade;
+    // Snell refraction of the view ray through the ripple-perturbed surface
+    // down to the carved bed: deeper water displaces the sampled bed pixel
+    // more than shallow water, and the shore fade pins the waterline to the
+    // rendered bed.  At zero coverage, sample the scene exactly so the
+    // ribbon's outer boundary has no refraction seam.
+    vec3 refractDir = refract(-V, N, 1.0 / 1.333);
+    if (dot(refractDir, refractDir) < 0.001) refractDir = -V;
+    float refractRayLen = colorDepth / max(-refractDir.y, 0.25);
+    vec3 bedPos = inWorldPos + refractDir * refractRayLen;
+    vec4 bedClip = sceneBuffer.cameras[0].viewProjectionRender *
+                   vec4(worldToAnchor(bedPos), 1.0);
+    vec2 refractionOffset = vec2(0.0);
+    if (bedClip.w > 0.0) {
+        vec2 bedNdc = bedClip.xy / bedClip.w;
+        vec2 bedUV = vec2(bedNdc.x * 0.5 + 0.5, 0.5 - bedNdc.y * 0.5);
+        refractionOffset = clamp(bedUV - screenUV,
+                                 vec2(-0.012), vec2(0.012)) * shoreFade;
+    }
     vec2 refractionUV = clamp(screenUV + refractionOffset, vec2(0.001), vec2(0.999));
+    // Only let submerged-bed pixels supply the refracted colour; pulling dry
+    // bank or foreground geometry into the lookup would smear their silhouettes
+    // across the water surface.
+    ivec2 refrPixel = clamp(ivec2(refractionUV * vec2(pc.width, pc.height)),
+                            ivec2(0), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    float refrD = texelFetch(sampler2D(textures[nonuniformEXT(pc.depthIndex)],
+                                       samplers[SAMPLER_NEAREST]), refrPixel, 0).r;
+    float refrValid = 0.0;
+    if (refrD > 0.000001) {
+        refrValid = 1.0 - smoothstep(-0.12, 0.12, sceneWorldPosAt(refrPixel).y - waterY);
+    }
+    refractionUV = mix(screenUV, refractionUV, refrValid);
     // The bed colour always comes from the visible scene: where the coarse
     // terrain sits above the water plane inside the analytic channel it is
     // still the ground under the water plane, so sampling it keeps the
