@@ -4,11 +4,11 @@
 
 // ── Tunables ────────────────────────────────────────────────────────────────
 // Corridor half-width must cover the painted road decal. The road decal width
-// is 34 m (AzgaarRoadDecals.c::routeWidth), so 34/2 + a margin.
-#define AZGAAR_ROAD_CORRIDOR_HALF_WIDTH_ROAD  19.0f
-#define AZGAAR_ROAD_CORRIDOR_HALF_WIDTH_TRAIL 12.0f
+// is 8 m (AzgaarRoadDecals.cpp::routeWidth), so 8/2 + a 2 m margin.
+#define AZGAAR_ROAD_CORRIDOR_HALF_WIDTH_ROAD  6.0f
+#define AZGAAR_ROAD_CORRIDOR_HALF_WIDTH_TRAIL 4.0f
 // Width of the soft blend band from the road edge back to natural terrain.
-#define AZGAAR_ROAD_CORRIDOR_BLEND_WIDTH        6.0f
+#define AZGAAR_ROAD_CORRIDOR_BLEND_WIDTH        4.0f
 // Maximum road grade (rise/run). Deliberately below the 45° character
 // controller limit (Player.c) to leave margin for the smootherstep peak inside
 // the corridor and the edge-blend ramp back to natural terrain.
@@ -121,7 +121,10 @@ static void buildGrid(void) {
 
     g_grid.originX = minX;
     g_grid.originZ = minZ;
-    g_grid.size    = fmaxf(reach * 2.0f, 1.0f);  // bucket ~= corridor diameter
+    // Keep bucket allocation stable when the corridor width changes. Segments
+    // are inserted into every overlapping bucket, so query correctness does
+    // not depend on bucket size matching the corridor diameter.
+    g_grid.size    = 50.0f;
     g_grid.invSize = 1.0f / g_grid.size;
     g_grid.cols    = static_cast<u32>(ceilf((maxX - minX) * g_grid.invSize));
     g_grid.rows    = static_cast<u32>(ceilf((maxZ - minZ) * g_grid.invSize));

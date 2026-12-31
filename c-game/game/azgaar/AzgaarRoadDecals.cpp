@@ -22,8 +22,8 @@ static u32 trailNormalTextureId;
 
 static float routeWidth(AzgaarRouteGroup group) {
     switch (group) {
-        case AZGAAR_ROUTE_ROAD: return 34.0f;
-        case AZGAAR_ROUTE_TRAIL: return 12.0f;
+        case AZGAAR_ROUTE_ROAD: return 8.0f;
+        case AZGAAR_ROUTE_TRAIL: return 4.0f;
         default: return 0.0f;
     }
 }
