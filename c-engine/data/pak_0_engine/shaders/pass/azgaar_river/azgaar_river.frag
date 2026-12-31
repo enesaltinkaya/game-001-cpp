@@ -19,12 +19,10 @@
 //   • organic noise-displaced shoreline, plus flow foam streaks in faster
 //     water
 //
-// The ribbon is a flat water plane in the carved channel.  Coverage and
-// absorption use the analytic channel profile (mirroring
-// azgaarRiverCarveDepth), so the shoreline stays smooth even though the
-// rendered bed is the coarse 8 m terrain lattice.  The pre-river scene copy
-// supplies the refracted bed colour; its depth buffer depth-occludes the
-// ribbon outside the channel.
+// The ribbon is a flat water plane in the carved channel.  Ground coverage
+// uses the reconstructed scene depth so the shoreline meets the rendered
+// bank; the analytic channel profile is the fallback without ground depth.
+// The pre-river scene copy supplies the refracted bed colour.
 
 layout(location = 0) in vec3 inWorldPos;
 layout(location = 1) in vec3 inNormal;
@@ -34,7 +32,6 @@ layout(location = 4) in float inFlowFactor;
 layout(location = 5) in float inCrossCoord;
 layout(location = 6) in float inTargetDepth;
 layout(location = 7) in float inCarveW;
-layout(location = 8) in float inCurvature;
 
 layout(location = 0) out vec4 outColor;  // sceneColor (HDR, R16G16B16A16)
 
@@ -212,9 +209,8 @@ void main() {
 
     // ── Smooth analytic channel depth ────────────────────────────────────
     // Mirrors azgaarRiverCarveDepth(): the carved channel is a rounded trough
-    // (flat-ish bed, sloped banks).  Use this analytic profile for coverage
-    // and absorption so the waterline stays smooth even where the rendered
-    // bed is the coarse 8 m lattice.
+    // (flat-ish bed, sloped banks).  This supplies coverage where the scene
+    // depth does not identify ground.
     float bankNoise = sin(inWorldPos.x * 0.17 + inWorldPos.z * 0.11) * 0.60 +
                       sin(inWorldPos.x * 0.043 - inWorldPos.z * 0.071) * 0.40;
     float carveW = max(inCarveW, 0.5);
@@ -225,68 +221,39 @@ void main() {
     float carve = dep * (1.0 - smoothstep(inner, hw, abs(inCrossCoord)));
     float analyticDepth = carve - dep + inTargetDepth;
 
-    // The analytic carve profile is authoritative for the water footprint:
-    // the rendered terrain is the coarse 8 m lattice, which cannot resolve
-    // the carved channel, so the coarse surface can sit above the water plane
-    // inside the analytic channel.  Coverage and absorption follow the
-    // analytic profile; the scene colour only supplies the bed colour.
+    // The analytic profile is the fallback where no ground depth is available.
+    // Ground fragments below override it with their reconstructed scene depth.
     float colorDepth = max(analyticDepth, 0.0);
 
     vec2 flowXZ  = normalize(inFlowDir.xz);
     vec2 crossXZ = vec2(-flowXZ.y, flowXZ.x);
 
-    // Coarse-lattice ground inside the river channel is the bed/bank poking
-    // through the analytic water surface, not an occluder: overpaint it so
-    // the water surface stays smooth.  Ground outside the channel (banks,
-    // terrain between camera and river) and all non-ground geometry still
-    // depth-occlude the ribbon normally.  The analytic profile at the
-    // occluder's own cross-section decides which it is: a point the profile
-    // places above the waterline (the banks) is a real occluder, not a
-    // coarse-lattice poke-through, so it must not be overpainted.
-    //
-    // The occluder is tested against its own channel cross-section: the
-    // centreline of the fragment's frame is extrapolated along the flow by
-    // the occluder's along-flow offset, including the channel curvature (the
-    // river bends away from the fragment's frame over tens of metres).  A
-    // fixed along-flow cutoff must not reject the occluder either: at grazing
-    // angles the coarse bed is hit well back along the view ray (the slide
-    // scales with occluder height over the view elevation), so such a cutoff
-    // made the water vanish behind the coarse terrain at grazing angles while
-    // the top-down view overpainted it.  The occluder's height relative to
-    // the fragment's water plane is irrelevant here: coarse channel ground
-    // that sits below it is still bed the water covers.
-    bool sceneIsChannelGround = false;
+    // Cover both the analytic channel and ground reconstructed below the
+    // water.  The union hides coarse-lattice triangles inside the channel
+    // without letting the analytic bank cut the ribbon off early.
     float sceneDepth = analyticDepth;
     if (hasScene && sceneGround > 0.5) {
-        vec2 centerXZ = inWorldPos.xz - crossXZ * inCrossCoord;
-        vec2 d = scenePos.xz - centerXZ;
-        float alongSigned  = dot(d, flowXZ);
-        float acrossSigned = dot(d, crossXZ) -
-                             0.5 * inCurvature * alongSigned * alongSigned;
-        float sceneAcross = abs(acrossSigned);
-        float sceneCarve  = dep * (1.0 - smoothstep(inner, hw, sceneAcross));
-        sceneDepth = sceneCarve - dep + inTargetDepth;
-        sceneIsChannelGround = sceneDepth > 0.0;
+        sceneDepth = max(analyticDepth, waterY - scenePos.y);
+        colorDepth = max(sceneDepth, 0.0);
     }
 
     // ── Occlusion ────────────────────────────────────────────────────────
     // Non-ground geometry and the player still occlude the ribbon normally.
-    // Ground at the analytic bank gets a soft transition instead of a hard
-    // depth cutoff; at grazing angles the wider footprint keeps that
-    // transition visible instead of collapsing it into a one-pixel line.
+    // Ground at the waterline gets a soft transition instead of a hard depth
+    // cutoff; at grazing angles the wider footprint keeps that transition
+    // visible instead of collapsing it into a one-pixel line.
     float occlusionFade = 1.0;
-    if (hasScene && !sceneIsChannelGround && fragLinZ > sceneLinZ + 0.02) {
+    if (hasScene && fragLinZ > sceneLinZ + 0.02) {
         if (sceneGround < 0.5) discard;
         float occlusionWidth = max(0.35, dpx * 0.75);
         occlusionFade = smoothstep(-occlusionWidth, 0.0, sceneDepth);
         if (occlusionFade <= 0.001) discard;
     }
 
-    // Feather the outer waterline smoothly from the analytic channel profile
-    // so the shore does not follow the coarse lattice triangles.  Widen the
+    // Feather the waterline from the scene or analytic depth and widen the
     // band with the view footprint so it remains soft at grazing angles.
     float channelFadeWidth = max(0.35, dpx * 0.75);
-    float channelFade = smoothstep(-channelFadeWidth, 0.0, analyticDepth);
+    float channelFade = smoothstep(-channelFadeWidth, 0.0, colorDepth);
     if (channelFade <= 0.001) discard;
 
     // ── Organic shoreline ────────────────────────────────────────────────
