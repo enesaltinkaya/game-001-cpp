@@ -1,27 +1,36 @@
 {
   "phases": [
     {
-      "name": "Investigate",
+      "name": "Inspect and capture",
       "tasks": [
         {
-          "content": "Trace settlement building placement and water/terrain height checks",
+          "content": "Read the headless screenshot workflow and capture 4–5 road frames",
           "status": "completed"
         },
         {
-          "content": "Reproduce the invalid house placement and identify the root cause",
+          "content": "Compare the frames and identify the moving sparkle pattern",
           "status": "completed"
         }
       ]
     },
     {
-      "name": "Fix",
+      "name": "Diagnose and fix",
       "tasks": [
         {
-          "content": "Implement the smallest placement or validation fix",
+          "content": "Trace the road material and rendering path causing the sparkle",
           "status": "completed"
         },
         {
-          "content": "Build and capture a screenshot to verify the house is no longer in the water",
+          "content": "Apply the smallest root-cause fix",
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "name": "Verify",
+      "tasks": [
+        {
+          "content": "Build and capture another frame sequence to verify the road is stable",
           "status": "completed"
         }
       ]

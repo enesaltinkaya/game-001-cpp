@@ -17,8 +17,8 @@
 #define ROAD_POM_HEIGHT_SCALE (0.15 * (2048.0 / 7000.0))
 #define ROAD_POM_FADE_START   10.0
 #define ROAD_POM_FADE_END     20.0
-#define ROAD_NORMAL_STRENGTH  5.5
-#define ROAD_MIN_ROUGHNESS    0.04
+#define ROAD_NORMAL_STRENGTH  2.0
+#define ROAD_MIN_ROUGHNESS    0.60
 
 struct DecalGpu {
     mat4 model;
