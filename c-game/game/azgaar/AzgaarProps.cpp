@@ -454,6 +454,8 @@ namespace game {
         bool hasVertexColors = false;
     };
 
+    static void mbEnsureCapacity(MeshBuilder* mb, u32 extraVerts, u32 extraIndices);
+
     static void mbInit(MeshBuilder* mb, u32 vertCap, u32 idxCap) {
         mb->verts.resize(vertCap);
         mb->vertCap   = vertCap;
@@ -969,72 +971,261 @@ namespace game {
         mbBlob(mb, 0.0f, 0.45f, 0.10f, 0.48f, 1.0f, 17);     // adit rock mass
     }
 
-// Plank bridge: arched deck along local +Z, unit length (scale == span m).
-// Deck strip + underside + side skirts + rope railings + support posts.
-#define BRIDGE_SEG 9
+// Timber bridge: arched deck along local +Z, unit length (scale == span m).
+// Separate planks and open railings keep the silhouette readable up close;
+// authored vertex colours prevent the biome/instance tint flattening the wood.
+#define BRIDGE_SEG     12
+#define BRIDGE_PLANKS  24
 
-    static void buildBridge(MeshBuilder* mb) {
+    static void mbSetBridgeColorSince(MeshBuilder* mb,
+                                      u32 start,
+                                      const float color[3],
+                                      u32 texId) {
+        for (u32 i = start; i < mb->vertCount; i++) {
+            mb->verts[i].color[0] = color[0];
+            mb->verts[i].color[1] = color[1];
+            mb->verts[i].color[2] = color[2];
+            mb->verts[i].texId    = texId;
+        }
+        mb->hasVertexColors = true;
+    }
+
+    // Axis-aligned box helper with an optional slope along local Z.  The box
+    // is rotated around X after mbBox emits its flat, outward-facing verts.
+    static void mbBridgeBox(MeshBuilder* mb,
+                            float cx,
+                            float cy,
+                            float cz,
+                            float hx,
+                            float hy,
+                            float hz,
+                            float slope,
+                            const float color[3],
+                            u32 texId) {
+        mbEnsureCapacity(mb, 24, 36);
+        u32 start = mb->vertCount;
+        mbBox(mb, cx, cz, cy - hy, cy + hy, hx, hz);
+        float angle = -atanf(slope);
+        float c     = cosf(angle);
+        float s     = sinf(angle);
+        for (u32 i = start; i < mb->vertCount; i++) {
+            engine::PropsVertex* p = &mb->verts[i];
+            float dy               = p->position[1] - cy;
+            float dz               = p->position[2] - cz;
+            p->position[1]         = cy + dy * c - dz * s;
+            p->position[2]         = cz + dy * s + dz * c;
+            float ny               = p->normal[1];
+            float nz               = p->normal[2];
+            p->normal[1]           = ny * c - nz * s;
+            p->normal[2]           = ny * s + nz * c;
+        }
+        mbSetBridgeColorSince(mb, start, color, texId);
+    }
+
+    // A rectangular member following the arched centreline from z0/y0 to
+    // z1/y1.  hz is measured along the member before the slope rotation.
+    static void mbBridgeSegment(MeshBuilder* mb,
+                                float x,
+                                float z0,
+                                float y0,
+                                float z1,
+                                float y1,
+                                float hx,
+                                float hy,
+                                const float color[3],
+                                u32 texId) {
+        float dz     = z1 - z0;
+        float dy     = y1 - y0;
+        float length = sqrtf(dz * dz + dy * dy);
+        mbBridgeBox(mb,
+                    x,
+                    (y0 + y1) * 0.5f,
+                    (z0 + z1) * 0.5f,
+                    hx,
+                    hy,
+                    length * 0.5f,
+                    dy / dz,
+                    color,
+                    texId);
+    }
+
+    static void mbBridgePile(MeshBuilder* mb,
+                             float x,
+                             float z,
+                             float baseY,
+                             float topY,
+                             float radius,
+                             const float color[3],
+                             u32 texId) {
+        const u32 sides = 8;
+        mbEnsureCapacity(mb, 6 * sides + 2, 12 * sides);
+        u32 start = mb->vertCount;
+        mbCylinder(mb, x, z, baseY, topY, radius, sides);
+        mbSetBridgeColorSince(mb, start, color, texId);
+    }
+
+    static void buildBridge(MeshBuilder* mb, u32 woodTex, u32 stoneTex) {
         const float HW = 0.07f;   // deck half-width (fraction of span)
-        const float TH = 0.012f;  // deck thickness
-        const float RL = 0.045f;  // railing height
+        const float TH = 0.009f;  // deck thickness
+        const float RL = 0.072f;  // railing height (about 0.9 m on a 13 m span)
         float yv[BRIDGE_SEG + 1];
         float zv[BRIDGE_SEG + 1];
-        float tv[BRIDGE_SEG + 1];
+        auto deckY = [](float z) {
+            float q = 2.0f * z;
+            return 0.03f + 0.06f * (1.0f - q * q);
+        };
         for (u32 k = 0; k <= BRIDGE_SEG; k++) {
-            tv[k]      = static_cast<float>(k) / static_cast<float>(BRIDGE_SEG);
-            zv[k]      = tv[k] - 0.5f;
-            float arch = 1.0f - (2.0f * zv[k]) * (2.0f * zv[k]);
-            yv[k]      = 0.03f + 0.06f * arch;
+            zv[k] = static_cast<float>(k) / static_cast<float>(BRIDGE_SEG) - 0.5f;
+            yv[k] = deckY(zv[k]);
         }
-        u32 top[BRIDGE_SEG + 1][2], bot[BRIDGE_SEG + 1][2];
-        for (u32 k = 0; k <= BRIDGE_SEG; k++) {
-            top[k][0] = mbAddVert(mb, -HW, yv[k], zv[k], 0, 1, 0, 0, tv[k]);
-            top[k][1] = mbAddVert(mb, HW, yv[k], zv[k], 0, 1, 0, 1, tv[k]);
-            bot[k][0] = mbAddVert(mb, -HW, yv[k] - TH, zv[k], 0, -1, 0, 0, tv[k]);
-            bot[k][1] = mbAddVert(mb, HW, yv[k] - TH, zv[k], 0, -1, 0, 1, tv[k]);
+
+        const float deckTimber[3]  = {0.30f, 0.17f, 0.075f};
+        const float darkTimber[3]  = {0.16f, 0.085f, 0.035f};
+        const float railTimber[3]  = {0.24f, 0.125f, 0.050f};
+        const float pileTimber[3]  = {0.19f, 0.10f, 0.045f};
+        const float stone[3]       = {0.30f, 0.31f, 0.29f};
+        const u32 pileStations[3]  = {3, 6, 9};
+
+        // Individual planks with narrow gaps and deterministic tone variation.
+        for (u32 p = 0; p < BRIDGE_PLANKS; p++) {
+            float t0 = static_cast<float>(p) / static_cast<float>(BRIDGE_PLANKS);
+            float t1 = static_cast<float>(p + 1) / static_cast<float>(BRIDGE_PLANKS);
+            float z0 = t0 + 0.05f / static_cast<float>(BRIDGE_PLANKS) - 0.5f;
+            float z1 = t1 - 0.05f / static_cast<float>(BRIDGE_PLANKS) - 0.5f;
+            float shade =
+                0.86f + 0.28f * static_cast<float>((p * 17u) % 13u) / 12.0f;
+            const float color[3] = {deckTimber[0] * shade,
+                                    deckTimber[1] * shade,
+                                    deckTimber[2] * shade};
+            mbBridgeSegment(mb,
+                            0.0f,
+                            z0,
+                            deckY(z0) - TH * 0.5f,
+                            z1,
+                            deckY(z1) - TH * 0.5f,
+                            HW,
+                            TH * 0.5f,
+                            color,
+                            woodTex);
         }
-        // Deck top + underside.
-        for (u32 k = 0; k < BRIDGE_SEG; k++) {
-            mbQuad(mb, top[k][0], top[k][1], top[k + 1][1], top[k + 1][0]);
-            mbQuad(mb, bot[k][0], bot[k + 1][0], bot[k + 1][1], bot[k][1]);
-        }
-        // Side skirts (dedicated side-normal verts).
+
+        // Longitudinal edge beams and crossbeams give the deck a real
+        // structural underside instead of a paper-thin strip.
         for (u32 side = 0; side < 2; side++) {
-            float x  = side ? HW : -HW;
-            float nx = side ? 1.0f : -1.0f;
-            for (u32 k = 0; k <= BRIDGE_SEG; k++) {
-                u32 st = mbAddVert(mb, x, yv[k], zv[k], nx, 0, 0, tv[k], 1);
-                u32 sb = mbAddVert(mb, x, yv[k] - TH, zv[k], nx, 0, 0, tv[k], 0);
-                if (k > 0) {
-                    mbQuad(mb, st - 2, st, sb, sb - 2);  // prev top, cur top, cur bot, prev bot
-                }
+            float x = side ? HW : -HW;
+            for (u32 k = 0; k < BRIDGE_SEG; k++) {
+                mbBridgeSegment(mb,
+                                x,
+                                zv[k],
+                                yv[k] - TH - 0.004f,
+                                zv[k + 1],
+                                yv[k + 1] - TH - 0.004f,
+                                0.005f,
+                                0.005f,
+                                darkTimber,
+                                woodTex);
             }
         }
-        // Railings: vertical quads from the deck edge up to a rail top vertex.
-        for (u32 side = 0; side < 2; side++) {
-            float x  = (side ? HW : -HW) + (side ? 0.004f : -0.004f);
-            float nx = side ? 1.0f : -1.0f;
-            for (u32 k = 0; k <= BRIDGE_SEG; k++) {
-                u32 rt = mbAddVert(mb, x, yv[k] + RL, zv[k], nx, 0, 0, tv[k], 1);
-                u32 de = side ? top[k][1] : top[k][0];
-                if (k > 0) {
-                    u32 rtPrev = rt - 1;
-                    u32 dePrev = side ? top[k - 1][1] : top[k - 1][0];
-                    mbQuad(mb, dePrev, de, rt, rtPrev);
-                }
-            }
-        }
-        // Support posts down from the deck at three stations.
         for (u32 g = 0; g < 3; g++) {
-            float z = zv[(g * BRIDGE_SEG) / 2];
-            float y = yv[(g * BRIDGE_SEG) / 2];
+            u32 k = pileStations[g];
+            mbBridgeBox(mb,
+                        0.0f,
+                        yv[k] - TH - 0.006f,
+                        zv[k],
+                        HW + 0.006f,
+                        0.006f,
+                        0.006f,
+                        0.0f,
+                        darkTimber,
+                        woodTex);
+        }
+
+        // Open timber railings: posts plus two rails, never a solid sheet.
+        const u32 railStations = 7;
+        for (u32 s = 0; s < railStations; s++) {
+            u32 k = (s * BRIDGE_SEG) / (railStations - 1);
+            for (u32 side = 0; side < 2; side++) {
+                float x = side ? HW + 0.004f : -HW - 0.004f;
+                mbBridgeBox(mb,
+                            x,
+                            yv[k] + RL * 0.5f,
+                            zv[k],
+                            0.005f,
+                            RL * 0.5f,
+                            0.005f,
+                            0.0f,
+                            railTimber,
+                            woodTex);
+            }
+        }
+        for (u32 side = 0; side < 2; side++) {
+            float x = side ? HW + 0.004f : -HW - 0.004f;
+            for (u32 k = 0; k < BRIDGE_SEG; k++) {
+                for (u32 rail = 0; rail < 2; rail++) {
+                    float h = rail == 0 ? RL : RL * 0.52f;
+                    mbBridgeSegment(mb,
+                                    x,
+                                    zv[k],
+                                    yv[k] + h,
+                                    zv[k + 1],
+                                    yv[k + 1] + h,
+                                    0.0035f,
+                                    0.0035f,
+                                    railTimber,
+                                    woodTex);
+                }
+            }
+        }
+
+        // Rounded timber piles and X-bracing make the supports read as a
+        // bridge structure rather than four unrelated rectangular columns.
+        for (u32 g = 0; g < 3; g++) {
+            u32 k = pileStations[g];
             for (u32 side = 0; side < 2; side++) {
                 float x = side ? HW - 0.012f : -HW + 0.012f;
-                mbBox(mb, x, z, y - 0.10f, y, 0.012f, 0.012f);
+                mbBridgePile(mb, x, zv[k], -0.24f, yv[k] - TH, 0.008f, pileTimber, woodTex);
+            }
+        }
+        for (u32 side = 0; side < 2; side++) {
+            float x = side ? HW - 0.012f : -HW + 0.012f;
+            for (u32 bay = 0; bay < 2; bay++) {
+                u32 k0 = pileStations[bay];
+                u32 k1 = pileStations[bay + 1];
+                float top0 = yv[k0] - TH - 0.015f;
+                float top1 = yv[k1] - TH - 0.015f;
+                mbBridgeSegment(mb, x, zv[k0], -0.20f, zv[k1], top1, 0.0035f, 0.0035f, darkTimber, woodTex);
+                mbBridgeSegment(mb, x, zv[k0], top0, zv[k1], -0.20f, 0.0035f, 0.0035f, darkTimber, woodTex);
+            }
+        }
+
+        // Stacked stone courses avoid a single featureless abutment block.
+        for (u32 end = 0; end < 2; end++) {
+            u32 k = end == 0 ? 0 : BRIDGE_SEG;
+            float z = zv[k] + (end == 0 ? 0.018f : -0.018f);
+            float top = yv[k] - TH;
+            float base = -0.18f;
+            const u32 courses = 3;
+            float courseH = (top - base) / static_cast<float>(courses);
+            for (u32 course = 0; course < courses; course++) {
+                float cbase = base + static_cast<float>(course) * courseH;
+                float ctop = cbase + courseH;
+                float shade = 0.90f + 0.06f * static_cast<float>((end + course) % 3u);
+                const float color[3] = {stone[0] * shade, stone[1] * shade, stone[2] * shade};
+                mbBridgeBox(mb,
+                            0.0f,
+                            (cbase + ctop) * 0.5f,
+                            z + ((course & 1u) ? 0.0015f : -0.0015f),
+                            HW * 1.12f,
+                            courseH * 0.5f,
+                            0.022f,
+                            0.0f,
+                            color,
+                            stoneTex);
             }
         }
     }
 
+#undef BRIDGE_PLANKS
 #undef BRIDGE_SEG
 
     // ── In-engine ProcThreeTree generation ───────────────────────────────────
@@ -1200,6 +1391,67 @@ namespace game {
             engine::createTextureFromRgba(name.data, rgba.data(), width, height, false);
         utils::stringDestroy(&name);
         return texture && texture->id >= 0 ? static_cast<u32>(texture->id) : NO_PROPS_TEX;
+    }
+
+    // Small deterministic grayscale maps keep the bridge's authored part
+    // colours while adding wood grain and stone mottling through the normal
+    // textured-prop path.  The maps multiply the vertex colour, so they also
+    // provide a graceful fallback when texture creation is unavailable.
+    static void createBridgeTextures(u32* outWood, u32* outStone) {
+        const u32 size = 128;
+        std::vector<u8> wood(static_cast<size_t>(size) * size * 4u);
+        std::vector<u8> stone(static_cast<size_t>(size) * size * 4u);
+        const float invSize = 1.0f / static_cast<float>(size - 1);
+        auto hash = [](u32 x, u32 y, u32 seed) {
+            u32 h = x * 374761393u + y * 668265263u + seed * 1442695041u;
+            h = (h ^ (h >> 13)) * 1274126177u;
+            h ^= h >> 16;
+            return static_cast<float>(h & 0xFFFFFFu) / 16777215.0f;
+        };
+        auto noise = [&hash](float x, float y, u32 seed) {
+            u32 x0 = static_cast<u32>(floorf(x));
+            u32 y0 = static_cast<u32>(floorf(y));
+            float tx = x - floorf(x);
+            float ty = y - floorf(y);
+            tx = tx * tx * (3.0f - 2.0f * tx);
+            ty = ty * ty * (3.0f - 2.0f * ty);
+            float a = hash(x0, y0, seed);
+            float b = hash(x0 + 1, y0, seed);
+            float c = hash(x0, y0 + 1, seed);
+            float d = hash(x0 + 1, y0 + 1, seed);
+            float ab = a + (b - a) * tx;
+            float cd = c + (d - c) * tx;
+            return ab + (cd - ab) * ty;
+        };
+        for (u32 y = 0; y < size; y++) {
+            float v = static_cast<float>(y) * invSize;
+            for (u32 x = 0; x < size; x++) {
+                float u = static_cast<float>(x) * invSize;
+                // High frequency across the board, low frequency along it:
+                // elongated grain rather than a regular sine stripe pattern.
+                float grain = noise(u * 36.0f, v * 3.0f, 0x42u);
+                float fine = noise(u * 90.0f, v * 11.0f, 0x43u);
+                float woodShade = fminf(0.76f + 0.18f * grain + 0.06f * fine, 1.0f);
+                float coarse = noise(u * 7.0f, v * 7.0f, 0x52u);
+                float medium = noise(u * 19.0f, v * 19.0f, 0x53u);
+                float stoneFine = noise(u * 47.0f, v * 47.0f, 0x54u);
+                float stoneShade = fminf(
+                    0.72f + 0.18f * coarse + 0.08f * medium + 0.04f * stoneFine, 1.0f);
+                size_t i = (static_cast<size_t>(y) * size + x) * 4u;
+                u8 woodValue = static_cast<u8>(woodShade * 255.0f);
+                u8 stoneValue = static_cast<u8>(stoneShade * 255.0f);
+                wood[i] = woodValue;
+                wood[i + 1] = woodValue;
+                wood[i + 2] = woodValue;
+                wood[i + 3] = 255;
+                stone[i] = stoneValue;
+                stone[i + 1] = stoneValue;
+                stone[i + 2] = stoneValue;
+                stone[i + 3] = 255;
+            }
+        }
+        *outWood = createGeneratedTexture("bridge", 0, "wood", size, size, wood);
+        *outStone = createGeneratedTexture("bridge", 0, "stone", size, size, stone);
     }
 
     // ── Variant disk cache ─────────────────────────────────────────────────────
@@ -1734,7 +1986,7 @@ namespace game {
         static_assert(kGrassTexCount <= kTreeVariants,
                       "grass textures exceed the variant builder slots");
         static const u32 kVertCap = 256;
-        static const u32 kIdxCap  = 640;  // bridge deck + skirts + rails + posts
+        static const u32 kIdxCap  = 640;  // initial procedural-mesh budget; builders may grow
 
         grassLoadTextures();
         memset(g_runtimeTextured, 0, sizeof(g_runtimeTextured));
@@ -1744,6 +1996,11 @@ namespace game {
         // output below and no geometry is ever dropped for lack of room.
         std::vector<PropGeneratedVariant> generated;
         generatePropVariants(generated);
+        u32 bridgeWoodTex = NO_PROPS_TEX;
+        u32 bridgeStoneTex = NO_PROPS_TEX;
+        createBridgeTextures(&bridgeWoodTex, &bridgeStoneTex);
+        g_runtimeTextured[AZGAAR_PROP_BRIDGE] =
+            bridgeWoodTex != NO_PROPS_TEX || bridgeStoneTex != NO_PROPS_TEX;
 
         MeshBuilder builders[AZGAAR_PROP_COUNT][kMaxVariants];
         for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
@@ -1799,7 +2056,7 @@ namespace game {
         buildRuinColumn(&builders[AZGAAR_PROP_RUIN_COLUMN][0]);
         buildRuinArch(&builders[AZGAAR_PROP_RUIN_ARCH][0]);
         buildMineFrame(&builders[AZGAAR_PROP_MINE_FRAME][0]);
-        buildBridge(&builders[AZGAAR_PROP_BRIDGE][0]);
+        buildBridge(&builders[AZGAAR_PROP_BRIDGE][0], bridgeWoodTex, bridgeStoneTex);
 
         // [TEMP DEBUG]
         if (getenv("ENGINE_AZGAAR_PROPS_DUMP")) {

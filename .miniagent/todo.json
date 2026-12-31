@@ -1,27 +1,23 @@
 {
   "phases": [
     {
-      "name": "Inspect and capture",
+      "name": "Inspect",
       "tasks": [
         {
-          "content": "Read the headless screenshot workflow and capture 4–5 road frames",
+          "content": "Capture and inspect the current bridge view",
           "status": "completed"
         },
         {
-          "content": "Compare the frames and identify the moving sparkle pattern",
+          "content": "Trace the bridge geometry, materials, and placement",
           "status": "completed"
         }
       ]
     },
     {
-      "name": "Diagnose and fix",
+      "name": "Improve",
       "tasks": [
         {
-          "content": "Trace the road material and rendering path causing the sparkle",
-          "status": "completed"
-        },
-        {
-          "content": "Apply the smallest root-cause fix",
+          "content": "Make a focused realism improvement to the bridge",
           "status": "completed"
         }
       ]
@@ -30,7 +26,11 @@
       "name": "Verify",
       "tasks": [
         {
-          "content": "Build and capture another frame sequence to verify the road is stable",
+          "content": "Build and capture the updated bridge view",
+          "status": "completed"
+        },
+        {
+          "content": "Restore any changed player transform and summarize results",
           "status": "completed"
         }
       ]
