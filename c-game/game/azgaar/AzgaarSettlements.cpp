@@ -145,6 +145,15 @@ static void settPush(engine::PropInstance* temp, u32 cap, u32* w,
                       float x, float y, float z, float yaw, float scale,
                       u32 species, float colorJit, const AzgaarSettlement* s) {
     if (*w >= cap) return;
+    // Building Y is sampled after the river carve, so a settlement plateau
+    // does not guarantee that the candidate is on dry ground.  Keep ordinary
+    // structures out of the sea and carved river channel; docks are the
+    // intentional exception.  Water settlements retain their stilt height.
+    if (species != AZGAAR_PROP_DOCK && g_world &&
+        (y < azgaarSeaLevelMeters(g_world) + 0.05f ||
+         azgaarRiverCarveDepth(g_world, x, z) > 0.04f)) {
+        return;
+    }
     engine::PropInstance inst = {};
     inst.pos[0] = x;
     inst.pos[1] = y;

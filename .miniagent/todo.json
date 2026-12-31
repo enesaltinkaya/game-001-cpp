@@ -4,33 +4,24 @@
       "name": "Investigate",
       "tasks": [
         {
-          "content": "Inspect the river ribbon rendering and reference screenshot",
+          "content": "Trace settlement building placement and water/terrain height checks",
           "status": "completed"
         },
         {
-          "content": "Identify the cause of visible individual ribbons and loading-time constraints",
+          "content": "Reproduce the invalid house placement and identify the root cause",
           "status": "completed"
         }
       ]
     },
     {
-      "name": "Implement",
+      "name": "Fix",
       "tasks": [
         {
-          "content": "Merge or visually connect river ribbons without increasing load time",
-          "status": "completed"
-        }
-      ]
-    },
-    {
-      "name": "Verify",
-      "tasks": [
-        {
-          "content": "Build and run targeted headless rendering checks",
+          "content": "Implement the smallest placement or validation fix",
           "status": "completed"
         },
         {
-          "content": "Review the resulting change and report verification",
+          "content": "Build and capture a screenshot to verify the house is no longer in the water",
           "status": "completed"
         }
       ]
