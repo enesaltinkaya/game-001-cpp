@@ -74,6 +74,7 @@ static void recreatePipelines(void) {
         .vs                   = "shaders/pass/azgaar_river/spv/azgaar_river.vert.spv",
         .fs                   = "shaders/pass/azgaar_river/spv/azgaar_river.frag.spv",
         .colorFormat1         = VK_FORMAT_R16G16B16A16_SFLOAT,
+        .colorFormat2         = VK_FORMAT_R8_UNORM,
         .noCull               = 1,
         .blend               = 1,
         .clearColor1          = {0, 0, 0, 0}, .clearColor1Enabled = 0,
@@ -200,6 +201,15 @@ void VulkanAzgaarRiverPass::preUpdate() {
 void VulkanAzgaarRiverPass::update() {
     if (vulkan.skipFrame) { return; }
 
+    VulkanCommand* cmd = vulkan.currentCmd;
+    if (!cmd) return;
+
+    VulkanImage* riverCoverage = vulkanFrameResourcesGetRiverCoverage();
+    if (riverCoverage) {
+        VkClearColorValue zero = {};
+        vulkanClearColorImage(cmd, riverCoverage, zero);
+    }
+
     utils::threadLock(&uploadLock);
     bool isUploaded = uploaded;
     VulkanBuffer vbufCopy = vertexBuffer;
@@ -208,14 +218,11 @@ void VulkanAzgaarRiverPass::update() {
     utils::threadUnlock(&uploadLock);
     if (!isUploaded || !vbufCopy.buf || !ibufCopy.buf || idxCount == 0) return;
 
-    VulkanCommand* cmd = vulkan.currentCmd;
-    if (!cmd) return;
-
     VulkanImage* sceneColor  = vulkanFrameResourcesGetSceneColor();
     VulkanImage* depthImage  = vulkanFrameResourcesGetDepth();
     VulkanImage* materialImage = vulkanFrameResourcesGetMaterial();
     VulkanImage* sceneCopy = vulkanFrameResourcesGetCompositeColor();
-    if (!sceneColor || !depthImage || !materialImage || !sceneCopy) return;
+    if (!sceneColor || !depthImage || !materialImage || !sceneCopy || !riverCoverage) return;
 
     Entity* camEntity = cameraGetEntity();
     Camera* cam       = camEntity ? getComponent(camEntity->scene, Camera, camEntity->id) : NULL;
@@ -228,6 +235,7 @@ void VulkanAzgaarRiverPass::update() {
     // the terrain ground flag used by the river shader's occlusion test.
     vulkanTransition(cmd, depthImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
     vulkanTransition(cmd, materialImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+    vulkanTransition(cmd, riverCoverage, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 1);
 
     // Preserve the opaque scene for refraction.  The composite target is not
     // used again until the later composite pass, so it is a convenient
@@ -237,7 +245,8 @@ void VulkanAzgaarRiverPass::update() {
 
     vulkanBeginRender(.cmd      = cmd,
                       .pipe      = &pipe,
-                      .color1    = sceneColor);
+                      .color1    = sceneColor,
+                      .color2    = riverCoverage);
 
     vulkanViewport(cmd, 0, sceneColor->extent.height, sceneColor->extent.width,
                    -((i32)sceneColor->extent.height));
@@ -268,6 +277,7 @@ void VulkanAzgaarRiverPass::update() {
     renderer.triangleCount += idxCount / 3;
 
     vulkanEndRender(cmd);
+    vulkanTransition(cmd, riverCoverage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
 }
 
 void VulkanAzgaarRiverPass::removed() {

@@ -9,6 +9,7 @@ namespace engine {
 struct VulkanFrameResources {
     VulkanImage sceneColor;
     VulkanImage compositeColor;
+    VulkanImage riverCoverage;
     VulkanImage normals;
     VulkanImage material;
     VulkanImage albedo;
@@ -62,6 +63,10 @@ VulkanImage* vulkanFrameResourcesGetSceneColor(void) {
 
 VulkanImage* vulkanFrameResourcesGetCompositeColor(void) {
     return frameResources.compositeColor.img ? &frameResources.compositeColor : nullptr;
+}
+
+VulkanImage* vulkanFrameResourcesGetRiverCoverage(void) {
+    return frameResources.riverCoverage.img ? &frameResources.riverCoverage : nullptr;
 }
 
 VulkanImage* vulkanFrameResourcesGetNormals(void) {
@@ -148,6 +153,15 @@ static void recreate(void) {
                           .usage  = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          .width  = window.renderWidth,
+                          .height = window.renderHeight);
+
+    frameResources.riverCoverage =
+        vulkanCreateImage(.name   = "RiverCoverage",
+                          .format = VK_FORMAT_R8_UNORM,
+                          .usage  = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_SAMPLED_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                           .width  = window.renderWidth,
                           .height = window.renderHeight);
@@ -289,6 +303,7 @@ static void destroyImage(VulkanImage* image) {
 static void destroyAll(void) {
     destroyImage(&frameResources.sceneColor);
     destroyImage(&frameResources.compositeColor);
+    destroyImage(&frameResources.riverCoverage);
     destroyImage(&frameResources.normals);
     destroyImage(&frameResources.material);
     destroyImage(&frameResources.albedo);
@@ -317,6 +332,11 @@ static void transitionInitialLayouts(void) {
     vulkanTransition(cmd,
                      &frameResources.compositeColor,
                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     0,
+                     1);
+    vulkanTransition(cmd,
+                     &frameResources.riverCoverage,
+                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                      0,
                      1);
     vulkanTransition(cmd, &frameResources.normals, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 1);

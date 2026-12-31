@@ -19,6 +19,7 @@ layout(push_constant) uniform PushConstants {
     uint volumetricColorIndex;
     uint weatherMaskIndex;   // 0xFFFFFFFF = no weather pass / no mask
     uint aoIndex;            // 0xFFFFFFFF = AO disabled / no output
+    uint riverCoverageIndex; // 0xFFFFFFFF = no river coverage mask
     uint width;
     uint height;
 } pc;
@@ -121,7 +122,17 @@ void main() {
                 sampler2D(textures[nonuniformEXT(pc.aoIndex)],
                           samplers[SAMPLER_CLAMP_NEAREST]),
                 coord, 0).r;
-            composite *= aoFactor;
+            float riverCoverage = 0.0;
+            if (pc.riverCoverageIndex != 0xFFFFFFFFu) {
+                riverCoverage = texelFetch(
+                    sampler2D(textures[nonuniformEXT(pc.riverCoverageIndex)],
+                              samplers[SAMPLER_CLAMP_NEAREST]),
+                    coord, 0).r;
+            }
+            // River pixels are composited before this pass. Skip the terrain
+            // AO here; otherwise the riverbed's occlusion darkens the water
+            // surface and its reflections.
+            composite *= mix(aoFactor, 1.0, riverCoverage);
         }
 
     }

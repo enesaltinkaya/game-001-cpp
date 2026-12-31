@@ -10,6 +10,7 @@ void vulkanFrameResourcesUpdate(void);
 void vulkanFrameResourcesDestroy(void);
 VulkanImage* vulkanFrameResourcesGetSceneColor(void);
 VulkanImage* vulkanFrameResourcesGetCompositeColor(void);
+VulkanImage* vulkanFrameResourcesGetRiverCoverage(void);
 VulkanImage* vulkanFrameResourcesGetNormals(void);
 VulkanImage* vulkanFrameResourcesGetMaterial(void);
 VulkanImage* vulkanFrameResourcesGetAlbedo(void);

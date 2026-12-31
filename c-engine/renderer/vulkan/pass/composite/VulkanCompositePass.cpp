@@ -29,6 +29,7 @@ typedef struct CompositePushConstants {
     u32 volumetricColorIndex;
     u32 weatherMaskIndex;
     u32 aoIndex;
+    u32 riverCoverageIndex;
     u32 width;
     u32 height;
 } CompositePushConstants;
@@ -58,6 +59,7 @@ void VulkanCompositePass::update() {
     VulkanImage   *normals    = vulkanFrameResourcesGetNormals();
     VulkanImage   *material   = vulkanFrameResourcesGetMaterial();
     VulkanImage   *composite  = vulkanFrameResourcesGetCompositeColor();
+    VulkanImage   *riverCoverage = vulkanFrameResourcesGetRiverCoverage();
     VulkanImage   *volumetric  = vulkanVolumetricPassGetOutput();
     /* Weather particle coverage mask — the weather pass runs earlier in the
      * frame, so this frame's mask is ready.  Used to keep the screen-space
@@ -78,6 +80,9 @@ void VulkanCompositePass::update() {
     }
     if (weatherMask) {
         vulkanTransition(cmd, weatherMask, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+    }
+    if (riverCoverage) {
+        vulkanTransition(cmd, riverCoverage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
     }
     vulkanTransition(cmd, composite, VK_IMAGE_LAYOUT_GENERAL, 0, 1);
 
@@ -101,6 +106,9 @@ void VulkanCompositePass::update() {
                                    : (vulkanAOPassGetOutput()
                                          ? (u32)vulkanAOPassGetOutput()->sampledPoolIndex
                                          : 0xFFFFFFFFu),
+        .riverCoverageIndex   = riverCoverage
+                                   ? (u32)riverCoverage->sampledPoolIndex
+                                   : 0xFFFFFFFFu,
         .width                = composite->extent.width,
         .height               = composite->extent.height,
     };
