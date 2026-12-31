@@ -139,6 +139,7 @@ struct AzgaarRiverCarveSeg {
     float bx, bz;
     float widthA, widthB;
     float bedYA, bedYB; // smoothed bed elevation at each centerline endpoint
+    u32   riverId;      // source river id (for confluence overlap blending)
 };
 
 struct AzgaarRiverCarveIndex {
@@ -353,6 +354,8 @@ float azgaarRiverWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
 // clamped up to AZGAAR_RIVER_MIN_CARVE_WIDTH_M.
 float azgaarRiverCarveWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
                                   float frac);
+void azgaarRiverBankProfile(float w, float bankNoise,
+                            float* outHw, float* outDep, float* outInner);
 
 // Build the immutable river segment index and smoothed centerline bed
 // elevations used for channel carving and water level queries.  Called once

@@ -568,15 +568,18 @@ static inline float azgaarRiverSmoothstep(float edge0, float edge1, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 
-static inline void azgaarRiverBankProfile(float w, float bankNoise,
-                                           float* outHw, float* outDep, float* outInner) {
+void azgaarRiverBankProfile(float w, float bankNoise,
+                            float* outHw, float* outDep, float* outInner) {
     // Bank falloff is at least 8 m (>= 2 heightmap texels on the 4 m lattice),
     // so the carved trough resolves smoothly instead of stepping across cells.
     float hw = w * 0.5f * (1.0f + 0.10f * bankNoise);
     if (hw < 10.0f) hw = 10.0f;
-    float dep = 0.9f + 0.04f * w;
-    if (dep < 0.9f) dep = 0.9f;
-    if (dep > 2.6f) dep = 2.6f;
+    // Deep enough that the coarse 4 m terrain lattice cannot poke through
+    // the water plane; the water follows the bank while the bed stays well
+    // below it.
+    float dep = 2.0f + 0.06f * w;
+    if (dep < 2.4f) dep = 2.4f;
+    if (dep > 4.5f) dep = 4.5f;
     dep *= 1.0f + 0.06f * bankNoise;
     float falloff = 8.0f + 0.10f * w;
     float inner = hw - falloff;
@@ -692,6 +695,7 @@ void azgaarRiverCarveBuild(AzgaarWorld* world,
             s.widthB = azgaarRiverCarveWidthMeters(world, river, fracB);
             s.bedYA  = bedSmooth[i];
             s.bedYB  = bedSmooth[i + 1u];
+            s.riverId = river->id;
             idx.segs.push_back(s);
         }
     }
@@ -779,6 +783,8 @@ static float azgaarRiverCarveDepthImpl(
     if (start == end) return 0.0f;
 
     float best = 0.0f;
+    float overlap = 0.0f;
+    u32 bestRiverId = 0xFFFFFFFFu;
     for (u32 i = start; i < end; ++i) {
         const AzgaarRiverCarveSeg& s = idx.segs[idx.cellSegs[i]];
         // Bounding-box reject with the full minimum half-width (10 m bank
@@ -814,11 +820,44 @@ static float azgaarRiverCarveDepthImpl(
         if (useBedY) {
             float bedY = s.bedYA + (s.bedYB - s.bedYA) * t;
             carve = (naturalY - bedY) * profile;
+            // Organic shoreline on the 4 m lattice: perturb the bank falloff
+            // instead of the flat bed centre so the waterline notches and
+            // curves instead of following straight mesh facets.
+            float edgeNoise = sinf(wx * 0.35f + wz * 0.21f) * 0.60f +
+                              sinf(wx * 0.09f - wz * 0.27f) * 0.40f;
+            carve += edgeNoise * 0.45f * (1.0f - profile);
             if (carve < 0.0f) carve = 0.0f;
         } else {
             carve = dep * profile;
         }
-        if (carve > best) best = carve;
+        if (carve > best) {
+            if (s.riverId != bestRiverId) overlap = best;
+            best = carve;
+            bestRiverId = s.riverId;
+        } else if (s.riverId != bestRiverId && carve > overlap) {
+            overlap = carve;
+        }
+    }
+    // At river confluences, blend intersecting tributaries into a single
+    // basin so the coarse 4 m lattice cannot leave a visible ridge.
+    if (useBedY && best > 0.1f) {
+        float nearOther = 0.0f;
+        for (u32 i = start; i < end; ++i) {
+            const AzgaarRiverCarveSeg& s = idx.segs[idx.cellSegs[i]];
+            if (s.riverId == bestRiverId) continue;
+            float ex = s.bx - s.ax, ez = s.bz - s.az;
+            float len2 = ex * ex + ez * ez;
+            float t = len2 > 1e-8f ? ((wx - s.ax) * ex + (wz - s.az) * ez) / len2 : 0.0f;
+            t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+            float dx = wx - (s.ax + ex * t), dz = wz - (s.az + ez * t);
+            float d2 = dx * dx + dz * dz;
+            float reach = fmaxf(fmaxf(s.widthA, s.widthB) * 0.55f, 11.0f) * 1.25f;
+            if (d2 < reach * reach) {
+                float w = 1.0f - azgaarRiverSmoothstep(0.0f, reach, sqrtf(d2));
+                if (w > nearOther) nearOther = w;
+            }
+        }
+        best += 1.2f * overlap + 1.5f * nearOther;
     }
     return best;
 }

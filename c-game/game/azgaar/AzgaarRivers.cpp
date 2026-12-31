@@ -406,50 +406,50 @@ static u32 resampleRiverRange(const AzgaarWorld* world, const AzgaarRiver* r,
             hPxY = r->pointsPx[i * 2 + 1] + (r->pointsPx[(i + 1u) * 2 + 1] - r->pointsPx[i * 2 + 1]) * t;
         }
 
-        // The heightmap source already carved the channel, so the sampled
-        // height is the channel bed.  Keep the water a controlled depth above
-        // that bed instead of tying it to the center bank height: on sloping
-        // terrain the old bank-relative level flooded the downhill side and
-        // ended at a hard ribbon edge.
-        float carve = azgaarRiverCarveDepth(world, wx, wz);
-        float bedY;
+        // Undo the combined river carving to recover the uncarved natural
+        // ground.  At confluences the deepest carve of intersecting rivers
+        // can sit at this river's channel edge; referencing that trough as
+        // a bank pushed the water below its own bed and cut the junction.
+        float carveMax = azgaarRiverCarveDepth(world, wx, wz);
+        float groundY;
         if (ht) {
-            bedY = engine::heightmapTerrainSamplePhysics(ht, wx, wz);
+            groundY = engine::heightmapTerrainSamplePhysics(ht, wx, wz);
         } else if (groundAt) {
-            bedY = groundAt(groundUserData, wx, wz);
+            groundY = groundAt(groundUserData, wx, wz);
         } else {
-            bedY = azgaarHeightToMeters(world, azgaarDirectHeight(world, hPxX, hPxY)) - carve;
+            groundY = azgaarHeightToMeters(world, azgaarDirectHeight(world, hPxX, hPxY)) - carveMax;
         }
+        float naturalY = groundY + carveMax;
         // Width profile at fraction s/lengthM (shared with the carve index).
         float frac = lengthM > 1e-6f ? target / lengthM : 0.0f;
         float widthM = azgaarRiverWidthMeters(world, r, frac);
         float carveW = azgaarRiverCarveWidthMeters(world, r, frac);
         float ribbonWidthM = carveW * AZGAAR_RIVER_RIBBON_WIDTH_SCALE;
 
-        // Fill the carved channel to a realistic bank freeboard instead of
-        // a fixed shallow depth above the bed centre.  The old 0.45-0.9 m
-        // depth left the channel mostly dry and read as a trench; tying the
-        // surface to the carve depth (minus a small freeboard) puts the
-        // waterline near the channel edge while still following the bed
-        // profile downstream.
-        float freeboard = 0.55f + 0.10f * carve;
-        float waterDepth = carve - freeboard;
+        // Derive this river's own carve profile so crossing rivers do not
+        // disturb its bed level or water surface.
+        float bankNoise = azgaarRiverBankNoiseAt(wx, wz);
+        float hw, ownDep, inner;
+        azgaarRiverBankProfile(carveW, bankNoise, &hw, &ownDep, &inner);
+        float bedY = naturalY - ownDep;
+
+        // Fill the carved channel to a realistic bank freeboard; tying the
+        // surface to the own carve depth (minus a small freeboard) puts the
+        // waterline near the channel edge while following the natural valley.
+        float freeboard = 0.55f + 0.10f * ownDep;
+        float waterDepth = ownDep - freeboard;
         if (waterDepth < AZGAAR_RIVER_WATER_DEPTH_MIN_M) waterDepth = AZGAAR_RIVER_WATER_DEPTH_MIN_M;
         if (waterDepth > AZGAAR_RIVER_WATER_DEPTH_MAX_M) waterDepth = AZGAAR_RIVER_WATER_DEPTH_MAX_M;
 
-        // Lower of the two channel-edge bank heights.  The ribbon is a flat
-        // plane across the channel, so clamping the surface below the lower
-        // bank keeps it from spilling over the downhill side on cross-slopes
-        // (the old ±32 m smoothing lifted the surface above the bank and read
-        // as a floating sheet).
-        float bankNoise = azgaarRiverBankNoiseAt(wx, wz);
-        float hw = carveW * 0.5f * (1.0f + 0.10f * bankNoise);
-        if (hw < 0.5f) hw = 0.5f;
+        // Lower of the two uncarved channel-edge bank heights, so an
+        // overlapping tributary channel cannot lower the bank clamp.
         float px = -tz, pz = tx;
-        float bankL = riverSampleGround(world, ht, groundAt, groundUserData,
-                                        wx + px * hw, wz + pz * hw);
-        float bankR = riverSampleGround(world, ht, groundAt, groundUserData,
-                                        wx - px * hw, wz - pz * hw);
+        auto bankNaturalAt = [&](float bx, float bz) {
+            return riverSampleGround(world, ht, groundAt, groundUserData, bx, bz) +
+                   azgaarRiverCarveDepth(world, bx, bz);
+        };
+        float bankL = bankNaturalAt(wx + px * hw, wz + pz * hw);
+        float bankR = bankNaturalAt(wx - px * hw, wz - pz * hw);
         float bankY = fminf(bankL, bankR);
 
         out[k].wx = wx; out[k].wz = wz; out[k].wy = bedY + waterDepth;
@@ -909,9 +909,11 @@ void azgaarRiversBuildCpu(const AzgaarWorld* world,
             // The ribbon carries the channel cross-section parameters the
             // fragment shader needs to rebuild a smooth depth profile far
             // from the camera (where the rendered bed is the coarse 4 m
-            // lattice): carve width and centerline bank noise in normal.x/y,
-            // and target centre depth in tangent.y (tangent.xz is flow).
+            // lattice): carve width, bank noise and centre carve depth in
+            // normal.x/y/z, and target water depth in tangent.y (tangent.xz is flow).
             float carveW = s->ribbonWidthM / AZGAAR_RIVER_RIBBON_WIDTH_SCALE;
+            float bankNoiseV = azgaarRiverBankNoiseAt(s->wx, s->wz);
+            float profileDep = azgaarRiverCarveDepth(world, s->wx, s->wz);
             for (u32 j = 0; j < vertsPerSample; ++j) {
                 float across = (j == 0u ? -halfW : halfW);
                 engine::SceneVertex* v = &g_verts[g_vertCount++];
@@ -919,8 +921,8 @@ void azgaarRiversBuildCpu(const AzgaarWorld* world,
                 v->position[1] = s->wy;
                 v->position[2] = s->wz + pz * across;
                 v->normal[0] = carveW;
-                v->normal[1] = azgaarRiverBankNoiseAt(s->wx, s->wz);
-                v->normal[2] = 0.0f;
+                v->normal[1] = bankNoiseV;
+                v->normal[2] = profileDep;
                 v->tangent[0] = s->tx; v->tangent[1] = s->waterDepth;
                 v->tangent[2] = s->tz;
                 // The river shader uses this signed across-channel distance

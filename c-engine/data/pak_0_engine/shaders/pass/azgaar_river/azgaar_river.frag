@@ -33,6 +33,7 @@ layout(location = 5) in float inCrossCoord;
 layout(location = 6) in float inTargetDepth;
 layout(location = 7) in float inCarveW;
 layout(location = 8) in float inBankNoise;
+layout(location = 9) in float inCarveDepth;
 
 layout(location = 0) out vec4 outColor;  // sceneColor (HDR, R16G16B16A16)
 // Water blend weight for the AO pass: zero keeps terrain AO, one skips it
@@ -217,7 +218,7 @@ void main() {
     float bankNoise = inBankNoise;
     float carveW = max(inCarveW, 0.5);
     float hw = max(carveW * 0.5 * (1.0 + 0.10 * bankNoise), 10.0);
-    float dep = clamp(0.9 + 0.04 * carveW, 0.9, 2.6) * (1.0 + 0.06 * bankNoise);
+    float dep = max(inCarveDepth, 0.5);
     float falloff = 8.0 + 0.10 * carveW;
     float inner = clamp(hw - falloff, 0.0, hw);
     float carve = dep * (1.0 - smoothstep(inner, hw, abs(inCrossCoord)));

@@ -8,7 +8,8 @@
 // space, so there is no camera-following recentering.  Per-vertex attributes
 // (SceneVertex layout):
 //   loc0 position  = lifted world position (terrain height + 3 cm)
-//   loc1 normal    = x = carved channel width (m), y = centerline bank noise
+//   loc1 normal    = x = carved channel width (m), y = centerline bank noise,
+//                    z = analytic centre carve depth (m)
 //   loc2 tangent   = xz flow direction, y = target centre water depth (m),
 //                    w signed across-channel distance (m)
 //   loc3 uv        = x arc length (for scrolling ripples), y flow factor
@@ -31,6 +32,7 @@ layout(location = 5) out float outCrossCoord;
 layout(location = 6) out float outTargetDepth;
 layout(location = 7) out float outCarveW;
 layout(location = 8) out float outBankNoise;
+layout(location = 9) out float outCarveDepth;
 
 void main() {
     // Match the terrain's anchored clip-space path to avoid losing precision
@@ -51,4 +53,5 @@ void main() {
     outTargetDepth = inTangent.y;
     outCarveW      = inNormal.x;
     outBankNoise   = inNormal.y;
+    outCarveDepth  = inNormal.z;
 }
