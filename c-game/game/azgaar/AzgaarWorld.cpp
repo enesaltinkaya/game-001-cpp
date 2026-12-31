@@ -696,6 +696,9 @@ void azgaarRiverCarveBuild(AzgaarWorld* world,
             s.bedYA  = bedSmooth[i];
             s.bedYB  = bedSmooth[i + 1u];
             s.riverId = river->id;
+            s.riverIndex = r;
+            s.pointA = i;
+            s.pointB = i + 1u;
             idx.segs.push_back(s);
         }
     }

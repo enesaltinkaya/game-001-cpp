@@ -140,6 +140,9 @@ struct AzgaarRiverCarveSeg {
     float widthA, widthB;
     float bedYA, bedYB; // smoothed bed elevation at each centerline endpoint
     u32   riverId;      // source river id (for confluence overlap blending)
+    u32   riverIndex;   // index into AzgaarWorld::rivers
+    u32   pointA;       // centerline point indices for water-surface lookup
+    u32   pointB;
 };
 
 struct AzgaarRiverCarveIndex {

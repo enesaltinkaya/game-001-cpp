@@ -95,6 +95,12 @@ struct VulkanTerrainData {
     u32 _pad[2];
 };
 
+struct VulkanRiverWetnessData {
+    vec4 bounds = {};  // minX, minZ, sizeX, sizeZ
+    u32 maskIndex = 0xFFFFFFFFu;
+    u32 pad[3] = {};
+};
+
 struct VulkanCameraOccluderData {
     u32   entityIds[VULKAN_MAX_CAMERA_OCCLUDERS];
     float alphas[VULKAN_MAX_CAMERA_OCCLUDERS];
@@ -121,6 +127,7 @@ struct VulkanSceneBuffer {
     VulkanWaterData water;
     VulkanAzgaarPropsData props;
     VulkanWeatherData weather;
+    VulkanRiverWetnessData riverWetness;
 };
 
 struct VulkanAddressBuffer {
@@ -250,6 +257,8 @@ static VulkanWeatherData weatherData = {
     .tint   = {1.0f, 1.0f, 1.0f, 0.0f},
 };
 
+static VulkanRiverWetnessData riverWetnessData;
+
 static void swapchainCreated(void*) {
     updateSamplerMipBias();
 }
@@ -361,6 +370,7 @@ void writeAddressBuffer(int i) {
     // Zero-initialize to ensure terrain splatGroups and other optional fields
     // start as clean zeros rather than VMA allocator garbage.
     memset(sceneBuffer[i].vmaInfo.pMappedData, 0, sizeof(VulkanSceneBuffer));
+    static_cast<VulkanSceneBuffer*>(sceneBuffer[i].vmaInfo.pMappedData)->riverWetness = riverWetnessData;
 
     VulkanDesc* desc = &vulkanResources.globalSet0[i];
     char* name       = utils::strtmp("addressBuffer %i", i);
@@ -420,6 +430,9 @@ void vulkanResourceUpdate(void) {
 
     // Upload weather params every frame
     scene->weather = weatherData;
+
+    // Near-field river mask shared with terrain wetness shading.
+    scene->riverWetness = riverWetnessData;
 
     UploadQueue* queue = &uploadQueue[flightIndex];
     if (queue->hasCamera) {
@@ -1532,6 +1545,20 @@ void vulkanResourceSetWeather(const VulkanWeatherData* data) {
 
 VulkanWeatherData vulkanResourceGetWeatherData(void) {
     return weatherData;
+}
+
+void vulkanResourceSetRiverWetnessMask(u32 maskIndex, float minX, float minZ,
+                                       float maxX, float maxZ) {
+    riverWetnessData.bounds[0] = minX;
+    riverWetnessData.bounds[1] = minZ;
+    riverWetnessData.bounds[2] = maxX - minX;
+    riverWetnessData.bounds[3] = maxZ - minZ;
+    riverWetnessData.maskIndex = maskIndex;
+    for (i32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+        if (!sceneBuffer[i].vmaInfo.pMappedData) continue;
+        static_cast<VulkanSceneBuffer*>(sceneBuffer[i].vmaInfo.pMappedData)->riverWetness =
+            riverWetnessData;
+    }
 }
 
 void vulkanResourceSetCameraOccluders(const u32* entities, const float* alphas, u32 count) {

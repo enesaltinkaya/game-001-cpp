@@ -319,10 +319,11 @@ float grassClearMask(vec2 worldXZ) {
                              samplers[SAMPLER_CLAMP_LINEAR]), uv).r;
 }
 
-// One inside the carved river channel (near-field mask uploaded by the game,
-// sampled linearly).  The full-world vegetation mask texel is ~20 m, so its
-// feather still leaves blades standing in the water; this one follows the
-// channel footprint at a couple of metres.
+// One inside the carved river channel (near-field RGBA mask uploaded by the
+// game, sampled linearly; R is channel coverage, G is terrain wetness).  The
+// full-world vegetation mask texel is ~20 m, so its feather still leaves blades
+// standing in the water; this one follows the channel footprint at a couple of
+// metres.
 float grassRiverMask(vec2 worldXZ) {
     if (riverMaskIndex == 0xFFFFFFFFu) return 0.0;
     vec2 uv = (worldXZ - vec2(riverMaskMinX, riverMaskMinZ)) /

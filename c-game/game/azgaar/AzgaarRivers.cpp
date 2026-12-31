@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <atomic>
+#include <algorithm>
 
 namespace game {
 static vec3 Y_UP = {0.0f, 1.0f, 0.0f};
@@ -89,6 +90,14 @@ static const AzgaarWorld* g_riverWorld = nullptr;
 static const AzgaarWorld* g_buildWorld = nullptr;
 static std::atomic<bool> g_riverReady{false};
 static std::vector<u8> g_grassMask;
+struct RiverSegmentWater {
+    float a = 0.0f;
+    float b = 0.0f;
+    bool valid = false;
+};
+static std::vector<RiverSegmentWater> g_segmentWater;
+static float (*g_maskGroundAt)(void*, float, float) = nullptr;
+static void* g_maskGroundUserData = nullptr;
 static double g_buildStartMs = 0.0;
 static u32 g_riverWithGeom = 0;
 static bool   g_grassMaskValid = false;
@@ -250,6 +259,9 @@ void azgaarRiversClear(void) {
     g_riverWorld = nullptr;
     g_buildWorld = nullptr;
     g_grassMask.clear();
+    g_segmentWater.clear();
+    g_maskGroundAt = nullptr;
+    g_maskGroundUserData = nullptr;
     g_grassMaskValid = false;
     g_grassMaskAnchorX = g_grassMaskAnchorZ = 0.0f;
 }
@@ -673,6 +685,61 @@ static float riverBedFallbackHeight(const AzgaarWorld* world, float wx, float wz
            azgaarRiverCarveDepth(world, wx, wz);
 }
 
+// Sample the finalized river water surface at an arc-length position.  The
+// carve segments retain their original point indices, so confluences never
+// borrow another river's water level.
+static float riverWaterAtArc(const RiverCenterlineCache* c, float arc) {
+    if (!c || c->waterS.empty() || c->waterY.empty()) return 0.0f;
+    const size_t n = std::min(c->waterS.size(), c->waterY.size());
+    if (n == 0u) return 0.0f;
+    if (arc <= c->waterS[0]) return c->waterY[0];
+    if (arc >= c->waterS[n - 1u]) return c->waterY[n - 1u];
+
+    auto it = std::lower_bound(c->waterS.begin(), c->waterS.begin() + n, arc);
+    const size_t hi = static_cast<size_t>(it - c->waterS.begin());
+    const size_t lo = hi - 1u;
+    const float span = c->waterS[hi] - c->waterS[lo];
+    const float t = span > 1e-6f ? (arc - c->waterS[lo]) / span : 0.0f;
+    return c->waterY[lo] + (c->waterY[hi] - c->waterY[lo]) * t;
+}
+
+static void buildSegmentWater(const AzgaarWorld* world) {
+    g_segmentWater.clear();
+    if (!world) return;
+    const std::vector<AzgaarRiverCarveSeg>& segs = world->riverCarve.segs;
+    g_segmentWater.resize(segs.size());
+    for (size_t i = 0; i < segs.size(); ++i) {
+        const AzgaarRiverCarveSeg& s = segs[i];
+        RiverSegmentWater& out = g_segmentWater[i];
+        if (s.riverIndex >= g_centerlines.size()) continue;
+        const RiverCenterlineCache* c = &g_centerlines[s.riverIndex];
+        if (s.pointA >= c->cum.size() || s.pointB >= c->cum.size() ||
+            c->waterS.empty() || c->waterY.empty()) {
+            continue;
+        }
+        out.a = riverWaterAtArc(c, c->cum[s.pointA]);
+        out.b = riverWaterAtArc(c, c->cum[s.pointB]);
+        out.valid = true;
+    }
+}
+
+static float riverMaskGround(const AzgaarWorld* world, float wx, float wz) {
+    if (g_maskGroundAt) return g_maskGroundAt(g_maskGroundUserData, wx, wz);
+    engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
+    if (ht) return engine::heightmapTerrainSamplePhysics(ht, wx, wz);
+    return riverBedFallbackHeight(world, wx, wz);
+}
+
+static float riverMaskSmoothstep(float edge0, float edge1, float x) {
+    float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static u8 riverMaskByte(float value) {
+    value = std::clamp(value, 0.0f, 1.0f);
+    return static_cast<u8>(value * 255.0f + 0.5f);
+}
+
 // Rasterize the full river ribbon footprint into the near-field mask the
 // grass generator samples.  Walks the carve index cell grid overlapping the
 // mask rect (cheap: only segments near the field), stamping each segment's
@@ -708,7 +775,8 @@ void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius)
     const float minZ = floorf((centerZ - half) / texel) * texel;
     const float maxX = minX + maskSize;
     const float maxZ = minZ + maskSize;
-    g_grassMask.assign(static_cast<size_t>(res) * res, 0u);
+    // RGBA8: R = grass-channel coverage, G = baked river-bank wetness.
+    g_grassMask.assign(static_cast<size_t>(res) * res * 4u, 0u);
 
     if (!idx.segs.empty() && idx.cellsX > 0u && idx.cellsZ > 0u && idx.cellSize > 0.0f) {
         i32 cx0 = static_cast<i32>(floorf((minX - idx.minX) / idx.cellSize));
@@ -726,12 +794,16 @@ void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius)
                 const u32 start = idx.cellStart[cell];
                 const u32 end   = idx.cellStart[cell + 1u];
                 for (u32 k = start; k < end; ++k) {
-                    const AzgaarRiverCarveSeg& s = idx.segs[idx.cellSegs[k]];
+                    const u32 segmentIndex = idx.cellSegs[k];
+                    const AzgaarRiverCarveSeg& s = idx.segs[segmentIndex];
+                    const RiverSegmentWater water = segmentIndex < g_segmentWater.size()
+                        ? g_segmentWater[segmentIndex] : RiverSegmentWater{};
                     const float wMax = fmaxf(s.widthA, s.widthB);
                     // Cover the full ribbon, not just the carved channel:
                     // blades in its shoreline margin otherwise occlude the water.
                     // Add one texel of stamp slack so the bilinear edge stays clean.
-                    const float pad = wMax * 0.5f * AZGAAR_RIVER_RIBBON_WIDTH_SCALE + texel;
+                    const float wetPad = 2.0f;
+                    const float pad = wMax * 0.5f * AZGAAR_RIVER_RIBBON_WIDTH_SCALE + texel + wetPad;
                     const float sMinX = fminf(s.ax, s.bx) - pad;
                     const float sMaxX = fmaxf(s.ax, s.bx) + pad;
                     const float sMinZ = fminf(s.az, s.bz) - pad;
@@ -764,8 +836,22 @@ void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius)
                             const float dz = wz - (s.az + ez * t);
                             const float w  = s.widthA + (s.widthB - s.widthA) * t;
                             const float hw = w * 0.5f * AZGAAR_RIVER_RIBBON_WIDTH_SCALE;
-                            if (dx * dx + dz * dz <= hw * hw) {
-                                g_grassMask[static_cast<size_t>(z) * res + static_cast<size_t>(x)] = 255u;
+                            const float d2 = dx * dx + dz * dz;
+                            const size_t maskIndex =
+                                (static_cast<size_t>(z) * res + static_cast<size_t>(x)) * 4u;
+                            if (d2 <= hw * hw) {
+                                g_grassMask[maskIndex] = 255u;
+                            }
+
+                            const float stampHw = hw + wetPad;
+                            if (d2 > stampHw * stampHw || !water.valid) continue;
+                            const float groundY = riverMaskGround(world, wx, wz);
+                            const float waterY = water.a + (water.b - water.a) * t;
+                            float wet = 1.0f - riverMaskSmoothstep(0.05f, 0.9f, groundY - waterY);
+                            wet *= 1.0f - riverMaskSmoothstep(hw, stampHw, sqrtf(d2));
+                            const u8 wetByte = riverMaskByte(wet);
+                            if (wetByte > g_grassMask[maskIndex + 1u]) {
+                                g_grassMask[maskIndex + 1u] = wetByte;
                             }
                         }
                     }
@@ -786,6 +872,9 @@ void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius)
 void azgaarRiversBuildCpu(const AzgaarWorld* world,
                           float (*groundAt)(void* userData, float wx, float wz),
                           void* groundUserData) {
+    g_segmentWater.clear();
+    g_maskGroundAt = nullptr;
+    g_maskGroundUserData = nullptr;
     const char* env = getenv("ENGINE_AZGAAR_RIVERS_DISABLED");
     if (env && atoi(env)) {
         utils::info("Azgaar rivers: disabled via ENGINE_AZGAAR_RIVERS_DISABLED");
@@ -797,6 +886,8 @@ void azgaarRiversBuildCpu(const AzgaarWorld* world,
     }
 
     g_buildWorld = world;
+    g_maskGroundAt = groundAt;
+    g_maskGroundUserData = groundUserData;
     g_buildStartMs = utils::millies();
 
     buildCenterlineCache(world);
@@ -997,6 +1088,7 @@ void azgaarRiversBuildCpu(const AzgaarWorld* world,
 
     // Build the spatial hash from the collected centerline points.
     buildHash();
+    buildSegmentWater(world);
     g_riverWithGeom = riverWithGeom;
 }
 

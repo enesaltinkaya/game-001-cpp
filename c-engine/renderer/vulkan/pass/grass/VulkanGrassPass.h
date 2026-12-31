@@ -62,10 +62,11 @@ int vulkanGrassDebugMode(void);
 void vulkanGrassSetClearMask(const u8* pixels, u32 width, u32 height,
                              float minX, float minZ, float maxX, float maxZ);
 
-// World-space R8 river-channel mask covering the grass field (255 = carved
-// channel, 0 = land), sampled linearly like the clear mask. Unlike the
-// full-world vegetation mask this is rasterized at high resolution around the
-// field, so blades do not grow through the river surface. NULL clears it.
+// World-space RGBA8 river mask covering the grass field. R = carved-channel
+// coverage (grass), G = baked bank wetness (terrain), sampled linearly like the
+// clear mask. Unlike the full-world vegetation mask this is rasterized at high
+// resolution around the field, so blades do not grow through the river surface.
+// NULL clears it.
 void vulkanGrassSetRiverMask(const u8* pixels, u32 width, u32 height,
                              float minX, float minZ, float maxX, float maxZ);
 // Read-only access for passes that need to suppress effects inside the river.

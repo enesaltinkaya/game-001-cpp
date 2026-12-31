@@ -256,6 +256,7 @@ static void riverMaskDestroy(void) {
         riverMaskImage = VulkanImage{};
     }
     riverMaskIndex = 0xFFFFFFFFu;
+    vulkanResourceSetRiverWetnessMask(0xFFFFFFFFu, 0.0f, 0.0f, 1.0f, 1.0f);
 }
 
 static GrassBandPc bands[GRASS_BAND_COUNT];
@@ -739,7 +740,7 @@ void vulkanGrassSetRiverMask(const u8* pixels, u32 width, u32 height,
     if (!reuse) {
         riverMaskDestroy();
         VulkanImage img = vulkanCreateImage(.name   = "grass_river_mask",
-                                            .format = VK_FORMAT_R8_UNORM,
+                                            .format = VK_FORMAT_R8G8B8A8_UNORM,
                                             .usage  = VK_IMAGE_USAGE_SAMPLED_BIT |
                                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                             .width  = static_cast<int>(width),
@@ -756,7 +757,7 @@ void vulkanGrassSetRiverMask(const u8* pixels, u32 width, u32 height,
     vulkanCopy(.cmd = cmd,
                .source.data = (void*)pixels,
                .target.img = &riverMaskImage,
-               .size = static_cast<u32>(static_cast<u64>(width) * height));
+               .size = static_cast<u32>(static_cast<u64>(width) * height * 4u));
     vulkanTransition(cmd, &riverMaskImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
     vulkanTransientEnd(cmd, 1);
 
@@ -765,6 +766,7 @@ void vulkanGrassSetRiverMask(const u8* pixels, u32 width, u32 height,
     riverMaskMinZ  = minZ;
     riverMaskSizeX = maxX - minX;
     riverMaskSizeZ = maxZ - minZ;
+    vulkanResourceSetRiverWetnessMask(riverMaskIndex, minX, minZ, maxX, maxZ);
 }
 
 u32 vulkanGrassGetRiverMask(float* minX, float* minZ, float* sizeX, float* sizeZ) {

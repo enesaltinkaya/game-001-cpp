@@ -111,6 +111,19 @@ vec3 terrainSafeNormalize(vec3 v, vec3 fallback) {
     return v / sqrt(len2);
 }
 
+// Near-field river mask baked by the game. R is grass coverage; G is the
+// wetness of the ground at the local river waterline.
+float terrainRiverWetness(vec2 worldXZ) {
+    uint maskIndex = sceneBuffer.riverWetness.maskIndex;
+    if (maskIndex == 0xFFFFFFFFu) return 0.0;
+    vec4 bounds = sceneBuffer.riverWetness.bounds;
+    if (bounds.z <= 0.0 || bounds.w <= 0.0) return 0.0;
+    vec2 uv = (worldXZ - bounds.xy) / bounds.zw;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 0.0;
+    return texture(sampler2D(textures[nonuniformEXT(maskIndex)],
+                             samplers[SAMPLER_CLAMP_LINEAR]), uv).g;
+}
+
 vec3 terrainTriplanarWeights(vec3 worldNormal, float sharpness) {
     vec3 w = abs(worldNormal);
     w      = pow(w, vec3(sharpness));
@@ -482,6 +495,15 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing, 
     roughness = mix(roughness, 0.6, snowT);
     roughness = mix(roughness, 0.85, beachT);
 
+    // Wet river banks are darker and glossy, with the dry micro-normal
+    // flattened so the specular response reads as a water film.
+    float riverWet = terrainRiverWetness(worldPos.xz);
+    if (riverWet > 0.001) {
+        baseColor *= mix(1.0, 0.58, riverWet);
+        roughness = mix(roughness, 0.28, riverWet);
+        N = terrainSafeNormalize(mix(N, geometryNormal, riverWet * 0.65), geometryNormal);
+    }
+
     // ── Turf density ────────────────────────────────────────────
     // The blades grow out of this surface, so they thin out exactly where the
     // ground stops being soil: parched straw keeps a fraction, sand keeps a
@@ -494,6 +516,7 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing, 
     grassMask *= mix(1.0, TERRAIN_GRASS_SNOW_FLOOR,
                      smoothstep(TERRAIN_GRASS_SNOW_CUT_LO, TERRAIN_GRASS_SNOW_CUT_HI, snowT));
     grassMask *= landMask;
+    grassMask *= mix(1.0, 0.25, riverWet);
 
     ts.albedo     = baseColor;
     ts.roughness  = roughness;

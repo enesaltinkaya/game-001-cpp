@@ -220,6 +220,12 @@ struct VulkanWeatherData {
 void vulkanResourceSetWeather(const VulkanWeatherData* data);
 VulkanWeatherData vulkanResourceGetWeatherData(void);
 
+// Near-field RGBA river mask shared by grass and terrain wetness shading.
+// The image's R channel is grass coverage and G is baked wetness.  Passing
+// 0xFFFFFFFFu clears the terrain mask.
+void vulkanResourceSetRiverWetnessMask(u32 maskIndex, float minX, float minZ,
+                                       float maxX, float maxZ);
+
 #define VULKAN_MAX_CAMERA_OCCLUDERS 16
 void vulkanResourceSetCameraOccluders(const u32* entities, const float* alphas, u32 count);
 

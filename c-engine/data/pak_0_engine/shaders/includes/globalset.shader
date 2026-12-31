@@ -256,6 +256,12 @@ struct IblData {
     mat4 envRotation; // inverse of sun rotation; applied to IBL sample dirs
 };
 
+struct RiverWetnessData {
+    vec4 bounds;   // minX, minZ, sizeX, sizeZ
+    uint maskIndex;
+    uint pad[3];
+};
+
 layout(buffer_reference, std430) buffer SceneBuffer {
     Camera cameras[4];
     DirectionalLight directionalLight;
@@ -273,6 +279,7 @@ layout(buffer_reference, std430) buffer SceneBuffer {
     WaterData water;
     AzgaarPropsData props;
     WeatherData weather;
+    RiverWetnessData riverWetness;
 };
 
 #define MAT_HAS_TEXTURE_COLOR 0
