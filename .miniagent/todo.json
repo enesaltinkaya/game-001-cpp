@@ -1,0 +1,34 @@
+{
+  "phases": [
+    {
+      "name": "Investigate",
+      "tasks": [
+        {
+          "content": "Inspect the screenshots and reproduce/isolate the pop-in conditions",
+          "status": "completed"
+        },
+        {
+          "content": "Trace grass blade generation, culling, and terrain streaming around the reported coordinates",
+          "status": "completed"
+        },
+        {
+          "content": "Identify and fix the root cause",
+          "status": "completed"
+        },
+        {
+          "content": "Build and run targeted verification",
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "name": "Report",
+      "tasks": [
+        {
+          "content": "Summarize the cause, change, and verification results",
+          "status": "completed"
+        }
+      ]
+    }
+  ]
+}

@@ -694,14 +694,20 @@ void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius)
     if (fieldRadius <= 0.0f) fieldRadius = AZGAAR_RIVER_GRASS_MASK_DEFAULT_FIELD_M;
     const float half = fieldRadius + AZGAAR_RIVER_GRASS_MASK_SLACK_M;
     const float size = half * 2.0f;
-    u32 res = static_cast<u32>(ceilf(size / AZGAAR_RIVER_GRASS_MASK_TEXEL_M));
+    // Keep the raster grid anchored to world space.  Recentring the mask by an
+    // arbitrary player movement must not move its texel centres: the grass
+    // generator makes a deterministic coverage roll at each tuft, so a changed
+    // bilinear river-mask value can make that tuft pop in or out.
+    const float texel = fmaxf(AZGAAR_RIVER_GRASS_MASK_TEXEL_M,
+                              size / static_cast<float>(AZGAAR_RIVER_GRASS_MASK_MAX_RES));
+    u32 res = static_cast<u32>(ceilf(size / texel));
     if (res < AZGAAR_RIVER_GRASS_MASK_MIN_RES) res = AZGAAR_RIVER_GRASS_MASK_MIN_RES;
     if (res > AZGAAR_RIVER_GRASS_MASK_MAX_RES) res = AZGAAR_RIVER_GRASS_MASK_MAX_RES;
-    const float texel = size / static_cast<float>(res);
-    const float minX = centerX - half;
-    const float minZ = centerZ - half;
-    const float maxX = minX + size;
-    const float maxZ = minZ + size;
+    const float maskSize = texel * static_cast<float>(res);
+    const float minX = floorf((centerX - half) / texel) * texel;
+    const float minZ = floorf((centerZ - half) / texel) * texel;
+    const float maxX = minX + maskSize;
+    const float maxZ = minZ + maskSize;
     g_grassMask.assign(static_cast<size_t>(res) * res, 0u);
 
     if (!idx.segs.empty() && idx.cellsX > 0u && idx.cellsZ > 0u && idx.cellSize > 0.0f) {
