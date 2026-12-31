@@ -36,9 +36,9 @@
 // lifted into a (LATTICE_SEG+1)^2 render lattice of corners.
 #define GRASS_HEIGHT_TEX    512.0
 #define GRASS_HEIGHT_TEX_I  512
-#define GRASS_LATTICE_SEG   255.0
-// Texel-space position of lattice corner i: localX = i * size / 255 maps to
-// texel space sx = localX / size * (TEX - 1) = i * 511 / 255.
+#define GRASS_LATTICE_SEG   511.0
+// Texel-space position of lattice corner i: localX = i * size / 511 maps to
+// texel space sx = localX / size * (TEX - 1) = i * 511 / 511 = i.
 #define GRASS_CORNER_TEXEL (511.0 / GRASS_LATTICE_SEG)
 
 // Player parting (matches the instanced props' reaction so both react alike).
@@ -368,7 +368,11 @@ float grassLatticeHeight(uint idx, vec2 l) {
     float h10 = grassGridBilinear(idx, vec2(s1.x, s0.y));
     float h01 = grassGridBilinear(idx, vec2(s0.x, s1.y));
     float h11 = grassGridBilinear(idx, vec2(s1.x, s1.y));
-    return mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+    // Match the terrain's a-d triangle split (see latticeIboEnsure and
+    // heightmapTerrainSamplePhysics), rather than bilinearly blending the quad.
+    return f.x >= f.y
+         ? (1.0 - f.x) * h00 + (f.x - f.y) * h10 + f.y * h11
+         : (1.0 - f.y) * h00 + (f.y - f.x) * h01 + f.x * h11;
 }
 
 // Geometry normal of the height field at texel-space `s`, from the same
