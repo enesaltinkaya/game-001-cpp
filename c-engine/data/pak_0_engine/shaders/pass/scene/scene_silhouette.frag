@@ -25,13 +25,19 @@ layout(push_constant) uniform PushConstants {
     uint silhouetteCount;
     uint silhouetteEntities[MAX_SILHOUETTE_ENTITIES];
     uint sceneDepthIndex;
+    uint64_t silhouetteStatsBufferAddress;
+};
+
+layout(buffer_reference, std430) buffer SilhouetteStatsBuffer {
+    uint values[];
 };
 
 // Drawn with an EQUAL depth test against the entity-only depth image written
 // by scene_silhouette_depth.frag, so only the entity's own front-most fragment
 // reaches this shader (self-occluded fragments behind it are rejected).  The
 // scene depth is sampled here: in reversed-Z, a larger scene depth means
-// another surface sits in front of the entity, i.e. the silhouette is visible.
+// another surface sits in front of the entity. Black output is enabled only
+// when strictly more than half of the registered silhouette pixels are hidden.
 void main() {
     bool isSilhouette = false;
     uint count = min(silhouetteCount, uint(MAX_SILHOUETTE_ENTITIES));
@@ -42,6 +48,11 @@ void main() {
         }
     }
     if (!isSilhouette) discard;
+
+    SilhouetteStatsBuffer stats = SilhouetteStatsBuffer(silhouetteStatsBufferAddress);
+    uint totalPixels            = stats.values[0];
+    uint occludedPixels         = stats.values[1];
+    if (totalPixels == 0u || occludedPixels * 2u <= totalPixels) discard;
 
     Material material = materialBuffer.materials[inMaterialId];
 
@@ -75,7 +86,7 @@ void main() {
         ivec2(gl_FragCoord.xy),
         0).r;
     // Reversed-Z: scene depth greater than our own depth means the entity is
-    // hidden behind another surface.  Equal (or nearer) means the entity is
+    // hidden behind another surface. Equal (or nearer) means the entity is
     // the visible surface at this pixel, so no silhouette.
     if (gl_FragCoord.z >= sceneDepth - 1e-6) discard;
 

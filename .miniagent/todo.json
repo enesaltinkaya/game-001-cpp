@@ -4,28 +4,33 @@
       "name": "Investigate",
       "tasks": [
         {
-          "content": "Inspect the screenshots and reproduce/isolate the pop-in conditions",
+          "content": "Trace player black-silhouette rendering and available camera/depth data",
           "status": "completed"
         },
         {
-          "content": "Trace grass blade generation, culling, and terrain streaming around the reported coordinates",
-          "status": "completed"
-        },
-        {
-          "content": "Identify and fix the root cause",
-          "status": "completed"
-        },
-        {
-          "content": "Build and run targeted verification",
+          "content": "Design an occlusion measurement that distinguishes character visibility from scene occlusion",
           "status": "completed"
         }
       ]
     },
     {
-      "name": "Report",
+      "name": "Implement",
       "tasks": [
         {
-          "content": "Summarize the cause, change, and verification results",
+          "content": "Implement occlusion-aware silhouette behavior with minimal rendering changes",
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "name": "Verify",
+      "tasks": [
+        {
+          "content": "Build and run targeted headless checks or screenshots",
+          "status": "completed"
+        },
+        {
+          "content": "Review the final diff and report any verification limits",
           "status": "completed"
         }
       ]

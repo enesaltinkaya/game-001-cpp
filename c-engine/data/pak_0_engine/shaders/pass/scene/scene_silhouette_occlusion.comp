@@ -1,0 +1,50 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_ARB_shading_language_include : enable
+
+#include "../../includes/globalset.shader"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint64_t statsBufferAddress;
+    uint entityDepthIndex;
+    uint sceneDepthIndex;
+    uint width;
+    uint height;
+};
+
+layout(buffer_reference, std430) buffer SilhouetteStatsBuffer {
+    uint values[];
+};
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= int(width) || coord.y >= int(height)) {
+        return;
+    }
+
+    // The entity pre-pass uses reversed-Z and clears to zero. A nonzero value
+    // therefore marks a pixel covered by the front-most silhouette surface.
+    float entityDepth = texelFetch(
+        sampler2D(textures[nonuniformEXT(entityDepthIndex)], samplers[SAMPLER_NEAREST]),
+        coord,
+        0).r;
+    if (entityDepth <= 0.0) {
+        return;
+    }
+
+    float sceneDepth = texelFetch(
+        sampler2D(textures[nonuniformEXT(sceneDepthIndex)], samplers[SAMPLER_NEAREST]),
+        coord,
+        0).r;
+
+    SilhouetteStatsBuffer stats = SilhouetteStatsBuffer(statsBufferAddress);
+    atomicAdd(stats.values[0], 1u);
+    // In reversed-Z the closer scene surface has the larger depth value.
+    if (entityDepth < sceneDepth - 1e-6) {
+        atomicAdd(stats.values[1], 1u);
+    }
+}

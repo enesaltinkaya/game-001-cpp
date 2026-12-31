@@ -476,8 +476,8 @@ namespace game {
 
                 playerReady = true;
 
-                // WoW-style silhouette: keep the player visible as a black
-                // outline when geometry sits between the camera and her.
+                // WoW-style silhouette: show the black occlusion outline only
+                // when geometry hides more than half of the player.
                 engine::rendererSetSilhouetteEntity(scene, entityId);
 
                 combatSetPlayerEntity(scene, entityId);

@@ -5,6 +5,7 @@
 #include "renderer/vulkan/Vulkan.h"
 #include "renderer/vulkan/command/VulkanCommand.h"
 #include "renderer/vulkan/pipeline/VulkanPipe.h"
+#include "renderer/vulkan/resources/VulkanBuffer.h"
 #include "renderer/vulkan/resources/VulkanFrameResources.h"
 #include "renderer/vulkan/resources/VulkanImage.h"
 #include "renderer/vulkan/scene/VulkanScene.h"
@@ -13,7 +14,9 @@
 namespace engine {
 static VulkanPipe  silhouettePipe;
 static VulkanPipe  silhouetteDepthPipe;
+static VulkanPipe  silhouetteStatsPipe;
 static VulkanImage silhouetteDepth;
+static VulkanBuffer silhouetteStatsBuffer[FRAMES_IN_FLIGHT];
 static u32         silhouetteDepthWidth;
 static u32         silhouetteDepthHeight;
 static double      elapsedCPU;
@@ -33,7 +36,21 @@ typedef struct SilhouettePushConstants {
     u32 silhouetteCount;
     u32 silhouetteEntities[MAX_SILHOUETTE_ENTITIES];
     u32 sceneDepthIndex;
+    u64 silhouetteStatsBufferAddress;
 } SilhouettePushConstants;
+
+typedef struct SilhouetteStats {
+    u32 totalPixels;
+    u32 occludedPixels;
+} SilhouetteStats;
+
+typedef struct SilhouetteOcclusionPushConstants {
+    u64 statsBufferAddress;
+    u32 entityDepthIndex;
+    u32 sceneDepthIndex;
+    u32 width;
+    u32 height;
+} SilhouetteOcclusionPushConstants;
 
 static VkVertexInputBindingDescription silhouetteVertexBinding = {
     .binding   = 0,
@@ -54,6 +71,9 @@ static void recreatePipelines(void) {
     if (silhouettePipe.pipe) {
         vulkanDestroyPipe(&silhouettePipe);
         vulkanDestroyPipe(&silhouetteDepthPipe);
+    }
+    if (silhouetteStatsPipe.pipe) {
+        vulkanDestroyPipe(&silhouetteStatsPipe);
     }
 
     // Entity-only depth pre-pass.  Reversed depth test (reverse-Z: closer =
@@ -88,6 +108,10 @@ static void recreatePipelines(void) {
                                       .vertexAttributeCount = 6,
                                       .vertexBindings       = &silhouetteVertexBinding,
                                       .vertexBindingCount   = 1);
+
+    silhouetteStatsPipe = vulkanCreatePipe(
+        .name = "scene_silhouette_occlusion",
+        .comp = "shaders/pass/scene/spv/scene_silhouette_occlusion.comp.spv");
 }
 
 static void destroyDepthImage(void) {
@@ -110,11 +134,11 @@ static void recreateDepthImage(u32 width, u32 height) {
     silhouetteDepth =
         vulkanCreateImage(.name   = "SilhouetteDepth",
                           .format = VK_FORMAT_D32_SFLOAT,
-                          .usage  = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                          .usage  = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_SAMPLED_BIT,
                           .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
                           .width  = static_cast<int>(width),
-                          .height = static_cast<int>(height),
-                          .noPool = 1);
+                          .height = static_cast<int>(height));
     silhouetteDepthWidth  = width;
     silhouetteDepthHeight = height;
 }
@@ -127,6 +151,12 @@ static void swapchainCreated(void*) {
 void VulkanSilhouettePass::added() {
     utils::signalSubscribe("swapchainCreated", swapchainCreated);
     recreatePipelines();
+    for (i32 f = 0; f < FRAMES_IN_FLIGHT; f++) {
+        silhouetteStatsBuffer[f] = vulkanCreateGpuBuffer(
+            "silhouette occlusion stats",
+            sizeof(SilhouetteStats),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    }
 }
 
 void VulkanSilhouettePass::preUpdate() {
@@ -152,7 +182,8 @@ static void pushSilhouetteConstants(VulkanCommand* cmd,
     for (u32 i = 0; i < pc.silhouetteCount; i++) {
         pc.silhouetteEntities[i] = vs->silhouetteEntities[i];
     }
-    pc.sceneDepthIndex = sceneDepthIndex;
+    pc.sceneDepthIndex              = sceneDepthIndex;
+    pc.silhouetteStatsBufferAddress = silhouetteStatsBuffer[fi].address;
     vulkanPush(cmd, pipe, sizeof(pc), &pc);
 }
 
@@ -227,6 +258,10 @@ void VulkanSilhouettePass::update() {
 
     u32 fi           = renderer.flightIndex;
     u32 sceneDepthIx = (u32)sceneDepth->sampledPoolIndex;
+    if (!silhouetteStatsBuffer[fi].buf) {
+        elapsedCPU = utils::nanos() - elapsedCPU;
+        return;
+    }
 
     vulkanTransition(cmd, &silhouetteDepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, 1);
     vulkanTransition(cmd, sceneDepth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
@@ -253,7 +288,60 @@ void VulkanSilhouettePass::update() {
     }
     vulkanEndRender(cmd);
 
-    // ── 2. Silhouette color pass ──────────────────────────────────────────
+    // ── 2. Occlusion coverage reduction ───────────────────────────────────
+    vkCmdFillBuffer(cmd->cmd,
+                    silhouetteStatsBuffer[fi].buf,
+                    0,
+                    sizeof(SilhouetteStats),
+                    0);
+    VkMemoryBarrier2 statsClearBarrier = {
+        .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .pNext         = nullptr,
+        .srcStageMask  = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        .dstStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+    };
+    VkDependencyInfo statsClearDependency = {};
+    statsClearDependency.sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    statsClearDependency.memoryBarrierCount = 1;
+    statsClearDependency.pMemoryBarriers    = &statsClearBarrier;
+    vkCmdPipelineBarrier2(cmd->cmd, &statsClearDependency);
+
+    // The entity depth and scene depth are both sampled by the reduction.
+    vulkanTransition(cmd, &silhouetteDepth, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+
+    SilhouetteOcclusionPushConstants occlusionPc = {
+        .statsBufferAddress = silhouetteStatsBuffer[fi].address,
+        .entityDepthIndex   = (u32)silhouetteDepth.sampledPoolIndex,
+        .sceneDepthIndex    = sceneDepthIx,
+        .width              = silhouetteDepth.extent.width,
+        .height             = silhouetteDepth.extent.height,
+    };
+    vulkanBindPipe(cmd, &silhouetteStatsPipe);
+    vulkanPush(cmd, &silhouetteStatsPipe, sizeof(occlusionPc), &occlusionPc);
+    vulkanDispatch(cmd,
+                   &silhouetteStatsPipe,
+                   (silhouetteDepth.extent.width + 7) / 8,
+                   (silhouetteDepth.extent.height + 7) / 8,
+                   1);
+
+    VkMemoryBarrier2 statsReadBarrier = {
+        .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .pNext         = nullptr,
+        .srcStageMask  = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+        .dstStageMask  = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+    };
+    VkDependencyInfo statsReadDependency = {};
+    statsReadDependency.sType              = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    statsReadDependency.memoryBarrierCount = 1;
+    statsReadDependency.pMemoryBarriers    = &statsReadBarrier;
+    vkCmdPipelineBarrier2(cmd->cmd, &statsReadDependency);
+    vulkanTransition(cmd, &silhouetteDepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0, 1);
+
+    // ── 3. Silhouette color pass ──────────────────────────────────────────
     vulkanTransition(cmd, compositeColor, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, 0, 1);
     vulkanBeginRender(.cmd    = cmd,
                       .pipe   = &silhouettePipe,
@@ -292,5 +380,11 @@ void VulkanSilhouettePass::removed() {
     destroyDepthImage();
     vulkanDestroyPipe(&silhouetteDepthPipe);
     vulkanDestroyPipe(&silhouettePipe);
+    vulkanDestroyPipe(&silhouetteStatsPipe);
+    for (i32 f = 0; f < FRAMES_IN_FLIGHT; f++) {
+        if (silhouetteStatsBuffer[f].buf) {
+            vulkanDestroyBuffer(&silhouetteStatsBuffer[f], VK_NULL_HANDLE);
+        }
+    }
 }
 }  // namespace engine

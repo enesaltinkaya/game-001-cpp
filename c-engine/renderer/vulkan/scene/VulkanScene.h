@@ -116,7 +116,8 @@ struct VulkanScene {
     u32 totalDraws;
 
     // Scene-local mesh entities drawn as a black silhouette where geometry
-    // occludes them (see vulkanSceneSetSilhouetteEntity).
+    // occludes them once the majority-occlusion threshold is passed
+    // (see vulkanSceneSetSilhouetteEntity).
     u32 silhouetteEntities[MAX_SILHOUETTE_ENTITIES];
     u32 silhouetteEntityCount;
 };
@@ -130,6 +131,6 @@ void vulkanSceneFlushTransforms(struct VulkanScene* vs);
 void vulkanSceneInitSkinning(struct Scene* scene);
 void vulkanSceneFlushJoints(struct Scene* scene);
 // Collect the mesh entities in the subtree rooted at entityId and mark them as
-// silhouette targets (occluded fragments draw black over the occluder).
+// silhouette targets (hidden fragments draw black after the majority gate).
 void vulkanSceneSetSilhouetteEntity(struct Scene* scene, u32 entityId);
 }  // namespace engine

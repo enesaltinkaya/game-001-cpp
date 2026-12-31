@@ -149,10 +149,9 @@ void rendererDestroyMaterial(Material* material);
 void rendererSceneCreate(Scene* scene);
 void rendererSceneDestroy(Scene* scene);
 
-/* WoW-style occlusion silhouette.  Marks an entity subtree (the player root;
- * its mesh descendants are collected) as always visible: when geometry lies
- * between the camera and the marked meshes, their hidden fragments are drawn
- * black over the occluder instead of disappearing. */
+/* WoW-style occlusion silhouette. Marks an entity subtree (the player root;
+ * its mesh descendants are collected) for black occlusion rendering when
+ * strictly more than half of its projected geometry is hidden by scene depth. */
 void rendererSetSilhouetteEntity(struct Scene* scene, u32 entityId);
 
 /////////////////////

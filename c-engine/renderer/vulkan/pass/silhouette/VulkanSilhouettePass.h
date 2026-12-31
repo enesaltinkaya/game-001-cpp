@@ -3,14 +3,14 @@
 #include "ecs/system/System.h"
 
 namespace engine {
-/* WoW-style occlusion silhouette.
+/* WoW-style occlusion silhouette with a majority-occlusion gate.
  *
  * Runs after the composite pass and re-draws the scenes' silhouette entities
- * (see rendererSetSilhouetteEntity) into the composite color buffer.  Its
- * pipeline uses a reversed depth test (LESS on reverse-Z: the fragment is
- * farther than the stored depth), so only fragments hidden behind geometry
- * pass, and they write flat black over the occluder.  Visible fragments keep
- * their normal shaded pixel because they fail the reversed test. */
+ * (see rendererSetSilhouetteEntity) into the composite color buffer. An
+ * entity-only depth pre-pass and a GPU reduction measure how much of the
+ * registered geometry is hidden by scene depth. Hidden fragments write flat
+ * black over the occluder only when strictly more than half of the projected
+ * geometry is occluded; visible fragments keep their normal shaded pixel. */
 class VulkanSilhouettePass : public System {
 public:
     VulkanSilhouettePass();
