@@ -978,8 +978,18 @@ namespace game {
 #define BRIDGE_PLANKS  24
 
     static constexpr u32 kBridgeColliderSegments = BRIDGE_SEG;
+    static constexpr u32 kBridgeRailStations     = 7;
+    static constexpr u32 kBridgeRailStationStep  = BRIDGE_SEG / (kBridgeRailStations - 1);
     static constexpr float kBridgeHalfWidth      = AZGAAR_BRIDGE_HALF_WIDTH;
     static constexpr float kBridgeThickness      = 0.009f;
+    static constexpr float kBridgeRailHeight     = 0.060f;
+    static constexpr float kBridgeRailHalfThickness = 0.0035f;
+    static constexpr float kBridgePostHalfWidth  = 0.005f;
+    static constexpr float kBridgePostHalfDepth  = 0.005f;
+    static constexpr float kBridgePostInset      = kBridgePostHalfWidth * 2.0f;
+    static constexpr u32 kBridgeBodiesPerSegment = 1 + 2 * 2;  // deck + two rails per side
+    static constexpr u32 kBridgeColliderBodyCount =
+        kBridgeColliderSegments * kBridgeBodiesPerSegment;
 
     // The underside at both deck endpoints is local y=0.  The flat end
     // tangent keeps the approach planks from cutting into the banks.
@@ -1114,13 +1124,13 @@ namespace game {
     static void buildBridge(MeshBuilder* mb, u32 woodTex) {
         const float HW = kBridgeHalfWidth;
         const float TH = kBridgeThickness;
-        const float RL = 0.060f;  // railing height (about 0.8 m on a 13 m span)
-        const float railHalfThickness = 0.0035f;
-        const float postHalfWidth = 0.005f;
-        const float postHalfDepth = 0.005f;
+        const float RL = kBridgeRailHeight;  // railing height (about 0.8 m on a 13 m span)
+        const float railHalfThickness = kBridgeRailHalfThickness;
+        const float postHalfWidth = kBridgePostHalfWidth;
+        const float postHalfDepth = kBridgePostHalfDepth;
         const float plankEndGap = 0.05f / static_cast<float>(BRIDGE_PLANKS);
         const float endPostZOffset = postHalfDepth * 2.0f + plankEndGap;
-        const float postInset = postHalfWidth * 2.0f;
+        const float postInset = kBridgePostInset;
         float yv[BRIDGE_SEG + 1];
         float zv[BRIDGE_SEG + 1];
         auto deckY = [](float z) { return bridgeDeckY(z); };
@@ -1192,8 +1202,8 @@ namespace game {
         }
 
         // Open timber railings: posts plus two rails, never a solid sheet.
-        const u32 railStations = 7;
-        const u32 railStationStep = BRIDGE_SEG / (railStations - 1);
+        const u32 railStations = kBridgeRailStations;
+        const u32 railStationStep = kBridgeRailStationStep;
         const float endPostBaseY = -0.24f; // continue into the bank like the piles
         const float endPostTopExtension = 0.015f; // slightly taller end caps
         for (u32 s = 0; s < railStations; s++) {
@@ -3441,7 +3451,7 @@ namespace game {
     // vegetation proxies instead of allocating collision for the whole map.
     struct PropsBridgeCollider {
         engine::PropInstance instance;
-        std::array<JoltBody*, kBridgeColliderSegments> bodies = {};
+        std::array<JoltBody*, kBridgeColliderBodyCount> bodies = {};
         bool active = false;
     };
 
@@ -3484,16 +3494,19 @@ namespace game {
                   });
     }
 
-    // One continuous box per deck segment.  The small length overlap hides
-    // seams between the angled boxes; the top follows the rendered planks.
-    static JoltBody* propsBridgeCreateBody(const engine::PropInstance& inst, u32 segment) {
+    // Create a box in bridge-local coordinates, then apply the same pitch,
+    // roll/twist, yaw, scale, and translation as the rendered prop.
+    static JoltBody* propsBridgeCreateBox(const engine::PropInstance& inst,
+                                          u32 segment,
+                                          float x,
+                                          float z0,
+                                          float y0,
+                                          float z1,
+                                          float y1,
+                                          float hx,
+                                          float hy,
+                                          float halfLengthScale) {
         if (inst.scale <= 0.0f) return nullptr;
-        const float z0 = static_cast<float>(segment) /
-                             static_cast<float>(kBridgeColliderSegments) - 0.5f;
-        const float z1 = static_cast<float>(segment + 1u) /
-                             static_cast<float>(kBridgeColliderSegments) - 0.5f;
-        const float y0 = bridgeDeckY(z0) - kBridgeThickness * 0.5f;
-        const float y1 = bridgeDeckY(z1) - kBridgeThickness * 0.5f;
         const float dz = z1 - z0;
         const float dy = y1 - y0;
         const float length = sqrtf(dz * dz + dy * dy);
@@ -3504,21 +3517,26 @@ namespace game {
         versor qYaw, qPitch, qRoll, qYawPitch, qInstance, qSegment, qFinal;
         glm_quatv(qYaw, inst.yaw, yAxis);
         glm_quatv(qPitch, inst.pitch, xAxis);
-        const float segmentRoll = inst.roll + inst.twist * ((z0 + z1) * 0.5f + 0.5f);
+        const float segmentZ0 = static_cast<float>(segment) /
+                                    static_cast<float>(kBridgeColliderSegments) - 0.5f;
+        const float segmentZ1 = static_cast<float>(segment + 1u) /
+                                    static_cast<float>(kBridgeColliderSegments) - 0.5f;
+        const float segmentRoll =
+            inst.roll + inst.twist * ((segmentZ0 + segmentZ1) * 0.5f + 0.5f);
         glm_quatv(qRoll, segmentRoll, zAxis);
         glm_quat_mul(qYaw, qPitch, qYawPitch);
         glm_quat_mul(qYawPitch, qRoll, qInstance);
         glm_quat_normalize(qInstance);
 
-        vec3 local = {0.0f, (y0 + y1) * 0.5f, (z0 + z1) * 0.5f};
+        vec3 local = {x, (y0 + y1) * 0.5f, (z0 + z1) * 0.5f};
         vec3 rotated;
         glm_quat_rotatev(qInstance, local, rotated);
         float pos[3] = {inst.pos[0] + rotated[0] * inst.scale,
                         inst.pos[1] + rotated[1] * inst.scale,
                         inst.pos[2] + rotated[2] * inst.scale};
-        float halfExtents[3] = {kBridgeHalfWidth * inst.scale,
-                                kBridgeThickness * inst.scale * 0.5f,
-                                length * inst.scale * 0.51f};
+        float halfExtents[3] = {hx * inst.scale,
+                                hy * inst.scale,
+                                length * inst.scale * halfLengthScale};
         glm_quatv(qSegment, angle, xAxis);
         glm_quat_mul(qInstance, qSegment, qFinal);
         glm_quat_normalize(qFinal);
@@ -3530,6 +3548,64 @@ namespace game {
                                   0.6f,
                                   0.0f,
                                   engine::PHYSICS_PROP_USER_DATA);
+    }
+
+    // One continuous box per deck segment.  The small length overlap hides
+    // seams between the angled boxes; the top follows the rendered planks.
+    static JoltBody* propsBridgeCreateDeckBody(const engine::PropInstance& inst, u32 segment) {
+        const float z0 = static_cast<float>(segment) /
+                             static_cast<float>(kBridgeColliderSegments) - 0.5f;
+        const float z1 = static_cast<float>(segment + 1u) /
+                             static_cast<float>(kBridgeColliderSegments) - 0.5f;
+        const float y0 = bridgeDeckY(z0) - kBridgeThickness * 0.5f;
+        const float y1 = bridgeDeckY(z1) - kBridgeThickness * 0.5f;
+        return propsBridgeCreateBox(inst,
+                                    segment,
+                                    0.0f,
+                                    z0,
+                                    y0,
+                                    z1,
+                                    y1,
+                                    kBridgeHalfWidth,
+                                    kBridgeThickness * 0.5f,
+                                    0.51f);
+    }
+
+    // Match the two open rails on each side.  The end extensions at post
+    // stations mirror the rendered members and keep the collision continuous.
+    static JoltBody* propsBridgeCreateRailBody(const engine::PropInstance& inst,
+                                               u32 segment,
+                                               u32 side,
+                                               u32 rail) {
+        float z0 = static_cast<float>(segment) /
+                       static_cast<float>(kBridgeColliderSegments) - 0.5f;
+        float z1 = static_cast<float>(segment + 1u) /
+                       static_cast<float>(kBridgeColliderSegments) - 0.5f;
+        const float h = rail == 0 ? kBridgeRailHeight : kBridgeRailHeight * 0.52f;
+        float y0 = bridgeDeckY(z0) + h;
+        float y1 = bridgeDeckY(z1) + h;
+        const float slope = (y1 - y0) / (z1 - z0);
+        if (segment > 0 && segment % kBridgeRailStationStep == 0) {
+            z0 -= kBridgePostHalfDepth;
+            y0 -= slope * kBridgePostHalfDepth;
+        }
+        if (segment + 1u < kBridgeColliderSegments &&
+            (segment + 1u) % kBridgeRailStationStep == 0) {
+            z1 += kBridgePostHalfDepth;
+            y1 += slope * kBridgePostHalfDepth;
+        }
+        const float x = side ? kBridgeHalfWidth - kBridgePostInset
+                             : -kBridgeHalfWidth + kBridgePostInset;
+        return propsBridgeCreateBox(inst,
+                                    segment,
+                                    x,
+                                    z0,
+                                    y0,
+                                    z1,
+                                    y1,
+                                    kBridgePostHalfWidth,
+                                    kBridgeRailHalfThickness,
+                                    0.5f);
     }
 
     static u32 propsBridgeCollidersSync(float playerX,
@@ -3569,20 +3645,29 @@ namespace game {
                 return x < c.instance.pos[0];
             });
         for (auto it = first;
-             it != last && *budget >= kBridgeColliderSegments;
+             it != last && *budget >= kBridgeColliderBodyCount;
              ++it) {
             if (it->active) continue;
             const float dx = it->instance.pos[0] - playerX;
             const float dz = it->instance.pos[2] - playerZ;
             if (dx * dx + dz * dz > radiusSq) continue;
             for (u32 s = 0; s < kBridgeColliderSegments; ++s) {
-                JoltBody* body = propsBridgeCreateBody(it->instance, s);
-                it->bodies[s] = body;
+                const u32 deckIndex = s * kBridgeBodiesPerSegment;
+                JoltBody* body = propsBridgeCreateDeckBody(it->instance, s);
+                it->bodies[deckIndex] = body;
                 if (body) created++;
+                for (u32 side = 0; side < 2; side++) {
+                    for (u32 rail = 0; rail < 2; rail++) {
+                        const u32 index = deckIndex + 1 + side * 2 + rail;
+                        body = propsBridgeCreateRailBody(it->instance, s, side, rail);
+                        it->bodies[index] = body;
+                        if (body) created++;
+                    }
+                }
             }
             it->active = true;
             g_activeBridgeColliders.push_back(&*it);
-            *budget -= kBridgeColliderSegments;
+            *budget -= kBridgeColliderBodyCount;
         }
         return created;
     }

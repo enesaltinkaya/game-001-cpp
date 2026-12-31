@@ -1,23 +1,19 @@
 {
   "phases": [
     {
-      "name": "Inspect",
+      "name": "Investigate",
       "tasks": [
         {
-          "content": "Inspect the latest screenshot and identify the protruding end-post portion",
+          "content": "Inspect the bridge rails and identify why player collision is missing",
           "status": "completed"
         }
       ]
     },
     {
-      "name": "Fix",
+      "name": "Implement",
       "tasks": [
         {
-          "content": "Remove the remaining end-post protrusion while preserving rail alignment",
-          "status": "completed"
-        },
-        {
-          "content": "Trim the longitudinal edge beams to the actual plank ends",
+          "content": "Add physical collision to the bridge side rails",
           "status": "completed"
         }
       ]
@@ -26,7 +22,7 @@
       "name": "Verify",
       "tasks": [
         {
-          "content": "Build and capture a headless screenshot to verify the correction",
+          "content": "Build and verify the collision change without disturbing the player location",
           "status": "completed"
         }
       ]
