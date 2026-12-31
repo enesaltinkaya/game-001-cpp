@@ -1,15 +1,15 @@
 {
   "phases": [
     {
-      "name": "Observe",
+      "name": "Diagnose",
       "tasks": [
         {
-          "content": "Capture and inspect the road/bridge transition screenshot",
-          "status": "completed"
+          "content": "Compare the screenshots and identify the grazing-angle rendering failure",
+          "status": "in_progress"
         },
         {
-          "content": "Identify the road/bridge rendering or geometry code",
-          "status": "completed"
+          "content": "Trace the water and bridge rendering path to determine the root cause",
+          "status": "pending"
         }
       ]
     },
@@ -17,21 +17,12 @@
       "name": "Fix",
       "tasks": [
         {
-          "content": "Improve the road-to-bridge transition without changing unrelated visuals",
-          "status": "completed"
-        }
-      ]
-    },
-    {
-      "name": "Verify",
-      "tasks": [
-        {
-          "content": "Build and capture a comparison screenshot",
-          "status": "completed"
+          "content": "Implement the smallest rendering fix",
+          "status": "pending"
         },
         {
-          "content": "Report any remaining limitation or player-location restoration needed",
-          "status": "completed"
+          "content": "Build and verify the affected rendering behavior",
+          "status": "pending"
         }
       ]
     }
