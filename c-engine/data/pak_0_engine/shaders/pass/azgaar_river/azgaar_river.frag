@@ -244,11 +244,17 @@ void main() {
     // Ground at the waterline gets a soft transition instead of a hard depth
     // cutoff; at grazing angles the wider footprint keeps that transition
     // visible instead of collapsing it into a one-pixel line.
+    // The fade must key on the view-depth gap, not on the height difference
+    // between the water plane and the occluder: an upstream reach of the
+    // ribbon can sit higher than a nearer bank, so `waterY - scenePos.y` is
+    // positive even though the bank is in front of the water and must hide
+    // it.  The gap is ~0 only where the terrain surface actually crosses the
+    // water plane (the shoreline).
     float occlusionFade = 1.0;
     if (hasScene && fragLinZ > sceneLinZ + 0.02) {
         if (sceneGround < 0.5) discard;
         float occlusionWidth = max(0.35, dpx * 0.75);
-        occlusionFade = smoothstep(-occlusionWidth, 0.0, sceneDepth);
+        occlusionFade = 1.0 - smoothstep(0.0, occlusionWidth, fragLinZ - sceneLinZ);
         if (occlusionFade <= 0.001) discard;
     }
 
