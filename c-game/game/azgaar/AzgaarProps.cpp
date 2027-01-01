@@ -26,6 +26,7 @@
 #include <cfloat>
 #include <cmath>
 #include <math.h>
+#include <memory>
 #include <span>
 #include <thread>
 #include <stdlib.h>
@@ -3800,15 +3801,22 @@ namespace game {
         bool active  = false;
     };
 
+    // Immutable scatter output shared by the main thread and cull workers.
+    // Workers retain a shared_ptr, so replacing or dropping a tile never
+    // invalidates the source data used by an in-flight compaction.
+    struct PropsSourceSet {
+        std::vector<engine::PropInstance> instances;
+        std::vector<engine::PropTileRange> ranges;
+    };
+    using PropsSourcePtr = std::shared_ptr<const PropsSourceSet>;
+
     struct PropsTileState {
         i32 tileX = 0, tileZ = 0;
         u64 readyStamp = 0;  // readyStamp this tile was built for
         bool inUse = false;
         bool building = false;  // a scatter job is in flight for this tile
-        std::vector<engine::PropInstance> instances =
-            {};  // grouped-by-species, persistent (uploaded)
+        PropsSourcePtr source = {};
         u32 instanceCount                               = 0;
-        std::vector<engine::PropTileRange> ranges       = {};
         u32 rangeCount                                  = 0;
         u32 perSpecies[AZGAAR_PROP_COUNT]               = {};  // debug counts
         std::vector<engine::PropInstance> cullInstances = {};
@@ -3817,7 +3825,10 @@ namespace game {
         u32 cullRangeCount                              = 0;
         bool needsCull      = false;  // a cull is pending (fresh scatter)
         u32 cullHold        = 0;  // frames a pending cull has waited for the planes to settle
-        bool culling        = false;  // a cull job is in flight
+        bool culling        = false;  // a cull job is in flight through completion
+        u64 cullActiveId    = 0;  // request owned by the in-flight job
+        float cullMoveMargin = 0.0f;
+        float cullCapMargin = 0.0f;
         float cullCamPos[3] = {};
         float cullYaw = 0.0f, cullPitch = 0.0f;
         bool cullCamValid = false;
@@ -3869,9 +3880,10 @@ namespace game {
     }
 
     // Build the tile's solid-instance cell table from the full scatter set
-    // (tile->instances / tile->ranges, not the camera-culled copy).  Main
-    // thread only, under g_stateLock.
+    // (tile->source->instances / tile->source->ranges, not the camera-culled
+    // copy).  Main thread only, under g_stateLock.
     static void propsColliderBuildTile(PropsTileState* tile) {
+        if (!tile->source) return;
         tile->collidersBuilt = true;
         tile->colliderDescs.clear();
         tile->colliderCells.clear();
@@ -3887,10 +3899,10 @@ namespace game {
         std::array<u32, kPropColliderCellCount> counts = {};
         u32 total                                      = 0;
         for (u32 r = 0; r < tile->rangeCount; r++) {
-            const engine::PropTileRange& range = tile->ranges[r];
+            const engine::PropTileRange& range = tile->source->ranges[r];
             if (!propsSpeciesIsSolidCollider(range.species)) continue;
             for (u32 i = 0; i < range.count; i++) {
-                const engine::PropInstance& inst = tile->instances[range.start + i];
+                const engine::PropInstance& inst = tile->source->instances[range.start + i];
                 u32 cx, cz;
                 propsColliderCellOf(inst.pos[0], inst.pos[2], originX, originZ, cellSize, &cx, &cz);
                 counts[cz * kPropColliderCellsPerSide + cx]++;
@@ -3911,11 +3923,11 @@ namespace game {
 
         std::array<u32, kPropColliderCellCount> cursor = {};
         for (u32 r = 0; r < tile->rangeCount; r++) {
-            const engine::PropTileRange& range = tile->ranges[r];
+            const engine::PropTileRange& range = tile->source->ranges[r];
             if (!propsSpeciesIsSolidCollider(range.species)) continue;
             const u32 rowBase = g_variantBase[range.species];
             for (u32 i = 0; i < range.count; i++) {
-                const engine::PropInstance& inst = tile->instances[range.start + i];
+                const engine::PropInstance& inst = tile->source->instances[range.start + i];
                 u32 cx, cz;
                 propsColliderCellOf(inst.pos[0], inst.pos[2], originX, originZ, cellSize, &cx, &cz);
                 const u32 cell = cz * kPropColliderCellsPerSide + cx;
@@ -4385,8 +4397,8 @@ namespace game {
     // The scatter produces the full per-tile instance set (source of truth); the
     // cull stage compacts it to what the current camera can see (frustum +
     // per-species distance cap) and uploads the compacted set.  Re-culling is
-    // dirty-checked: only when the camera has moved more than PROPS_CULL_MOVE or
-    // rotated more than PROPS_CULL_ROT since the last cull, and only for tiles
+    // dirty-checked: only when the camera has moved beyond its speed-aware travel
+    // budget or rotated more than PROPS_CULL_ROT since the last cull, and only for tiles
     // whose inflated AABB actually straddles the frustum edge or a distance cap.
     // The margin keeps stale culls between re-culls from popping (screen-space
     // error shrinks with distance, so the far field is safe).
@@ -4487,13 +4499,16 @@ namespace game {
     }
 
 #define PROPS_CULL_MARGIN 40.0f  // conservative margin on frustum + caps
-#define PROPS_CULL_MOVE 8.0f     // re-cull when the camera moves more than this
+#define PROPS_CULL_MOVE 8.0f     // base re-cull travel threshold
+#define PROPS_CULL_MAX_MOVE 32.0f
+#define PROPS_CULL_GLOBAL_MOVE 64.0f
+#define PROPS_CULL_GLOBAL_MAX_MOVE 256.0f
+#define PROPS_CULL_TILE_SPEED_SCALE 0.10f
+#define PROPS_CULL_GLOBAL_SPEED_SCALE 0.50f
 // Whole-map global sets (settlements / landmarks) are expensive to compact
 // (~50 ms for the full map) and only their 2000 m distance caps depend on the
-// camera position.  Re-compacting every PROPS_CULL_MOVE of travel saturates a
-// pool worker and starves the frame while flying fast, so they use a much
-// larger threshold; the 2000 m cap + PROPS_CULL_MARGIN absorb the error.
-#define PROPS_CULL_GLOBAL_MOVE 64.0f
+// camera position.  Their threshold therefore grows faster with speed than
+// the per-tile threshold; cap margins below cover the additional travel.
 // Re-culling every tile on every ~5 deg turn meant a tile compaction + GPU
 // upload every few frames while mouse-turning.  A wider rotation budget keeps
 // the number of re-culls low; the sweep margin below grows with it so trees
@@ -4504,10 +4519,6 @@ namespace game {
 // test so distant trees stay "warm" and don't pop as the frustum sweeps.  The
 // 1.2 factor covers one frame of rotation quantization past PROPS_CULL_ROT.
 #define PROPS_CULL_ROT_SWEEP sinf(PROPS_CULL_ROT * 1.2f)
-// A tile's compacted upload stays valid while the camera is within this
-// rotation of the camera that produced it.  Kept below PROPS_CULL_ROT so a new
-// dirty frame re-culls once instead of skipping and overshooting the sweep.
-#define PROPS_CULL_TILE_ROT (PROPS_CULL_ROT * 0.85f)
 // Upper bound on how many frames a pending cull may wait for the frustum planes
 // to stop moving (see propsCullUpdate).  Normally 1-2; the cap is the safety
 // valve so a camera that never converges bit-exactly cannot starve props.
@@ -4546,7 +4557,7 @@ namespace game {
 // instances within [SWITCH-margin, SWITCH+margin] so both sides are uploaded
 // across the dithered fade band and a tree at the boundary does not flicker as
 // the camera moves between re-culls.  It must cover the fade half-width plus
-// the max camera movement between re-culls (PROPS_CULL_MOVE): a tier culled for
+// the max camera movement between re-culls (the runtime move margin): a tier culled for
 // sitting outside SWITCH-margin can still become visible in the fade band
 // before the next re-cull, leaving dithered holes in the tree.
 #define PROPS_LOD_CULL_MARGIN 24.0f
@@ -4560,6 +4571,8 @@ static_assert(PROPS_LOD_FADE <= PROPS_LOD_CULL_MARGIN,
               "PROPS_LOD_FADE must stay inside PROPS_LOD_CULL_MARGIN");
 static_assert(PROPS_LOD_CULL_MARGIN >= PROPS_LOD_FADE + PROPS_CULL_MOVE,
               "PROPS_LOD_CULL_MARGIN must cover the fade band plus camera travel between re-culls");
+static_assert(PROPS_LOD_SWITCH > PROPS_LOD_FADE + PROPS_CULL_MAX_MOVE,
+              "PROPS_LOD_SWITCH must cover the maximum high-speed travel margin");
 static_assert(PROPS_LOD_FAR2_SWITCH - PROPS_LOD_SWITCH > 2.0f * PROPS_LOD_FADE,
               "PROPS_LOD_FADE bands must not overlap");
 static_assert(PROPS_IMPOSTOR_SWITCH - PROPS_LOD_FAR2_SWITCH > 2.0f * PROPS_LOD_FADE,
@@ -4592,21 +4605,62 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
 
     struct CullCam {
         float pos[3];
-        float planes[6][4];
         float yaw, pitch;
         bool valid;
     };
 
     static CullCam g_cullCam = {};
 
+    struct PropsCullMotion {
+        float tileMove;
+        float globalMove;
+        float tileCapMargin;
+        float globalCapMargin;
+    };
+
+    static float g_motionPrevPos[3] = {};
+    static bool g_motionHavePrev = false;
+    static u64 g_cullJobId = 0;
+
+    static void propsCullMotionReset() {
+        g_cullCam = {};
+        g_motionHavePrev = false;
+    }
+
+    // azgaarPropsUpdate runs in the fixed ECS update.  Estimate speed from the
+    // actual camera displacement and the fixed dt, rather than assuming a
+    // particular fast-fly speed.  The first sample uses the conservative base
+    // thresholds; subsequent samples scale the travel budget with speed.
+    static PropsCullMotion propsCullMotionForCamera(const float camPos[3]) {
+        float distance = 0.0f;
+        if (g_motionHavePrev) {
+            const float dx = camPos[0] - g_motionPrevPos[0];
+            const float dy = camPos[1] - g_motionPrevPos[1];
+            const float dz = camPos[2] - g_motionPrevPos[2];
+            distance = sqrtf(dx * dx + dy * dy + dz * dz);
+        }
+        const float dt = utils::timer.dt > 0.0f ? utils::timer.dt : 1.0f / 60.0f;
+        const float speed = g_motionHavePrev ? distance / dt : 0.0f;
+        memcpy(g_motionPrevPos, camPos, sizeof(g_motionPrevPos));
+        g_motionHavePrev = true;
+
+        PropsCullMotion motion = {};
+        motion.tileMove = std::clamp(speed * PROPS_CULL_TILE_SPEED_SCALE,
+                                     PROPS_CULL_MOVE, PROPS_CULL_MAX_MOVE);
+        motion.globalMove = std::clamp(speed * PROPS_CULL_GLOBAL_SPEED_SCALE,
+                                       PROPS_CULL_GLOBAL_MOVE, PROPS_CULL_GLOBAL_MAX_MOVE);
+        motion.tileCapMargin = fmaxf(PROPS_CULL_MARGIN, motion.tileMove);
+        motion.globalCapMargin = fmaxf(PROPS_CULL_MARGIN, motion.globalMove);
+        return motion;
+    }
+
     // Whole-map global instance sets (settlement buildings / landmarks).  The
     // owning module registers its full set once; the cull stage compacts it like
     // the tiles and re-uploads it as the camera moves.
     struct PropsGlobalSet {
         bool inUse;
-        std::vector<engine::PropInstance> instances;
+        PropsSourcePtr source;
         u32 instanceCount;
-        std::vector<engine::PropTileRange> ranges;
         u32 rangeCount;
         float aabbMin[3], aabbMax[3];
         std::vector<engine::PropInstance> cullInstances;
@@ -4615,7 +4669,10 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         u32 cullRangeCount;
         bool needsCull;
         u32 cullHold;  // frames a pending cull has waited for the planes to settle
-        bool culling;
+        bool culling;  // a cull job is in flight through completion
+        u64 cullActiveId;
+        float cullMoveMargin;
+        float cullCapMargin;
         // Camera that produced the current compacted set.  Whole-map sets keep
         // all instances within the distance caps and rely on their bucketed
         // range AABBs for frustum culling, so rotation alone never invalidates
@@ -4627,16 +4684,18 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
     static PropsGlobalSet g_globalSet   = {};  // settlement buildings
     static PropsGlobalSet g_landmarkSet = {};  // landmarks
 
-    // One cull job (runs on the pool thread).  The instance data is SNAPSHOTTED
-    // under g_stateLock and the compaction itself runs AFTER releasing it:
-    // a whole-map global compaction takes ~50 ms, and holding the lock for that
-    // long stalls the main thread inside azgaarPropsUpdate().  Lock order when
-    // both are needed: g_stateLock → uploadLock.
+    // One cull job (runs on the pool thread).  It owns a shared immutable
+    // source snapshot; compaction and upload never hold g_stateLock.  Lock
+    // order when both are needed: g_stateLock → uploadLock.
     struct CullJob {
         bool isGlobal;
         bool landmarks;
         i32 tileX, tileZ;
         u64 readyStamp;
+        u64 requestId;
+        PropsSourcePtr source;
+        float moveMargin;
+        float capMargin;
         float camPos[3];
         float planes[6][4];
         float yaw, pitch;
@@ -4713,6 +4772,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                                  const float camPos[3],
                                  const float planes[6][4],
                                  bool clipFrustum,
+                                 float moveMargin,
+                                 float capMargin,
                                  u32* outCount,
                                  u32* outRangeCount) {
         u32 base[AZGAAR_PROP_COUNT];
@@ -4722,6 +4783,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             a += g_variantCount[s];
         }
 
+        const float lodMargin = fmaxf(PROPS_LOD_CULL_MARGIN, PROPS_LOD_FADE + moveMargin);
         std::vector<PropsSurvivor> surv;
         u32 w = 0, rc = 0;
         for (u32 r = 0; r < rangeCount; r++) {
@@ -4730,7 +4792,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             if (sp >= AZGAAR_PROP_COUNT) continue;
             const u32 variant = rng->variant;
             u32 c0 = rng->start, c1 = rng->start + rng->count;
-            float cap = propsCullDist(sp) + PROPS_CULL_MARGIN;
+            float cap = propsCullDist(sp) + capMargin;
             cap *= cap;
             // LOD gate (XZ distance, matching propsLodRange in globalset.shader):
             // the hidden LOD side collapses to a point on the GPU, so it needs no
@@ -4751,28 +4813,28 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                     if (variant < kImpostorVariantSlots &&
                         (g_impostorAtlasMask[cardSp].load(std::memory_order_relaxed) &
                          (1u << variant)) != 0) {
-                        float m  = g_impostorNearOnlyM + PROPS_LOD_CULL_MARGIN;
+                        float m  = g_impostorNearOnlyM + lodMargin;
                         lodMaxSq = m * m;
                     }
                 } else {
-                    float m  = PROPS_LOD_SWITCH + PROPS_LOD_CULL_MARGIN;
+                    float m  = PROPS_LOD_SWITCH + lodMargin;
                     lodMaxSq = m * m;
                 }
             } else if (role == 1) {
                 // Near-only cards drop the far mesh tier entirely.
                 if (nearOnly) continue;
-                float m  = PROPS_LOD_SWITCH - PROPS_LOD_CULL_MARGIN;
+                float m  = PROPS_LOD_SWITCH - lodMargin;
                 lodMinSq = m * m;
-                float m2 = PROPS_LOD_FAR2_SWITCH + PROPS_LOD_CULL_MARGIN;
+                float m2 = PROPS_LOD_FAR2_SWITCH + lodMargin;
                 lodMaxSq = m2 * m2;
             } else if (role == 3) {
                 // far2 rows feed the card tier; in near-only mode they are needed
                 // from the card switch out instead of from the far2 switch.
                 float sw = nearOnly ? g_impostorNearOnlyM : PROPS_LOD_FAR2_SWITCH;
-                float m  = sw - PROPS_LOD_CULL_MARGIN;
+                float m  = sw - lodMargin;
                 lodMinSq = m * m;
             } else if (role == 4) {
-                float m  = PROPS_LOD_SWITCH - PROPS_LOD_CULL_MARGIN;
+                float m  = PROPS_LOD_SWITCH - lodMargin;
                 lodMinSq = m * m;
             }
             surv.clear();
@@ -4805,7 +4867,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                     float cdy   = sy - camPos[1];
                     float cdz   = sz - camPos[2];
                     float cdist = sqrtf(cdx * cdx + cdy * cdy + cdz * cdz);
-                    float rad   = sr + cdist * PROPS_CULL_ROT_SWEEP + PROPS_CULL_MOVE;
+                    float rad   = sr + cdist * PROPS_CULL_ROT_SWEEP + moveMargin;
                     bool out    = false;
                     for (int p = 0; p < 6; p++) {
                         const float* pl = planes[p];
@@ -4867,157 +4929,163 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         *outRangeCount = rc;
     }
 
-    // One cull job.  The instance data is snapshotted under g_stateLock, the
-    // compaction runs AFTER releasing it (a whole-map global compaction takes
-    // ~50 ms and must never block the main thread), the GPU upload runs
-    // WITHOUT the lock on this worker thread (non-blocking submit; the pass
-    // adopts it once its fence signals), and the compacted buffers are
-    // job-owned until the hand-over (the tile could be evicted mid-upload).
+    // One cull job.  Compaction runs on the worker using the job-owned shared
+    // source, and the GPU upload runs without g_stateLock.  The active ID is
+    // retained through the hand-off so a newer job cannot overtake it.
+    // Called with g_stateLock held.  A compacted set remains valid while the
+    // camera is inside the translation/rotation sweep used to build it.
+    static bool propsCullPoseCurrent(const CullJob* job) {
+        if (!g_cullCam.valid) return false;
+        const float dx = g_cullCam.pos[0] - job->camPos[0];
+        const float dy = g_cullCam.pos[1] - job->camPos[1];
+        const float dz = g_cullCam.pos[2] - job->camPos[2];
+        const float move = fmaxf(PROPS_CULL_MOVE, job->moveMargin);
+        if (dx * dx + dy * dy + dz * dz > move * move) return false;
+        if (job->isGlobal) return true;
+        const float dyaw = g_cullCam.yaw - job->yaw;
+        const float dpitch = g_cullCam.pitch - job->pitch;
+        return dyaw * dyaw + dpitch * dpitch <= PROPS_CULL_ROT * PROPS_CULL_ROT;
+    }
+
+    static PropsTileState* propsCullTileFind(const CullJob* job) {
+        for (u32 i = 0; i < g_tiles.size(); i++) {
+            PropsTileState& tile = g_tiles[i];
+            if (tile.tileX == job->tileX && tile.tileZ == job->tileZ &&
+                tile.readyStamp == job->readyStamp && tile.cullActiveId == job->requestId) {
+                return &tile;
+            }
+        }
+        return nullptr;
+    }
+
     static void propsCullJob(void* userData) {
         CullJob* job        = (CullJob*)userData;
         double cT0          = utils::nanos();
         static int cHitchOn = -1;
         if (cHitchOn < 0) cHitchOn = getenv("ENGINE_HITCH_DEBUG") != nullptr;
+
+        std::vector<engine::PropInstance> cullOut;
+        std::vector<engine::PropTileRange> cullRO;
+        u32 w = 0, rc = 0;
+        if (job->source && !job->source->instances.empty()) {
+            cullOut.resize(job->source->instances.size());
+            cullRO.resize(job->source->instances.size());
+            propsCullCompact(job->source->instances.data(),
+                             job->source->ranges.data(),
+                             static_cast<u32>(job->source->ranges.size()),
+                             cullOut.data(),
+                             cullRO.data(),
+                             job->camPos,
+                             job->planes,
+                             !job->isGlobal,
+                             job->moveMargin,
+                             job->capMargin,
+                             &w,
+                             &rc);
+        }
+
         if (job->isGlobal) {
             PropsGlobalSet* gs = job->landmarks ? &g_landmarkSet : &g_globalSet;
-            std::vector<engine::PropInstance> cullOut;
-            std::vector<engine::PropTileRange> cullRO;
-            u32 w = 0, rc = 0;
             float aabbMin[3], aabbMax[3];
-            bool valid = false;
-            std::vector<engine::PropInstance> src;
-            std::vector<engine::PropTileRange> srcRanges;
+            bool upload = false;
             utils::threadLock(&g_stateLock);
-            if (gs->inUse && gs->culling) {
-                gs->culling = false;
-                if (gs->instanceCount > 0) {
-                    src       = gs->instances;  // snapshot; compaction runs unlocked
-                    srcRanges = gs->ranges;
-                    memcpy(aabbMin, gs->aabbMin, sizeof(aabbMin));
-                    memcpy(aabbMax, gs->aabbMax, sizeof(aabbMax));
-                    valid = true;
+            memcpy(aabbMin, gs->aabbMin, sizeof(aabbMin));
+            memcpy(aabbMax, gs->aabbMax, sizeof(aabbMax));
+            if (gs->culling && gs->cullActiveId == job->requestId) {
+                if (gs->source == job->source && gs->inUse &&
+                    propsCullPoseCurrent(job) && gs->instanceCount > 0) {
+                    upload = true;
+                } else {
+                    gs->culling = false;
+                    gs->cullActiveId = 0;
+                    gs->needsCull = gs->inUse;
                 }
             }
             utils::threadUnlock(&g_stateLock);
 
-            if (valid) {
-                cullOut.resize(src.size());
-                cullRO.resize(src.size());
-                propsCullCompact(src.data(),
-                                 srcRanges.data(),
-                                 static_cast<u32>(srcRanges.size()),
-                                 cullOut.data(),
-                                 cullRO.data(),
-                                 job->camPos,
-                                 job->planes,
-                                 false,
-                                 &w,
-                                 &rc);
+            if (upload) {
                 if (g_propsDebug) {
                     utils::info("azgaarProps: cull %s: %u -> %u instances",
                                 job->landmarks ? "landmarks" : "settlements",
-                                static_cast<unsigned>(src.size()),
-                                w);
+                                static_cast<unsigned>(job->source->instances.size()), w);
                 }
                 if (job->landmarks) {
-                    engine::vulkanAzgaarPropsSetLandmarks(cullOut.data(),
-                                                          w,
-                                                          cullRO.data(),
-                                                          rc,
-                                                          aabbMin,
-                                                          aabbMax);
+                    engine::vulkanAzgaarPropsSetLandmarks(cullOut.data(), w, cullRO.data(), rc,
+                                                          aabbMin, aabbMax);
                 } else {
-                    engine::vulkanAzgaarPropsSetGlobal(cullOut.data(),
-                                                       w,
-                                                       cullRO.data(),
-                                                       rc,
-                                                       aabbMin,
-                                                       aabbMax);
+                    engine::vulkanAzgaarPropsSetGlobal(cullOut.data(), w, cullRO.data(), rc,
+                                                       aabbMin, aabbMax);
                 }
+
                 utils::threadLock(&g_stateLock);
-                if (gs->inUse) {
-                    gs->cullInstances  = std::move(cullOut);
-                    gs->cullRanges     = std::move(cullRO);
-                    gs->cullCount      = w;
-                    gs->cullRangeCount = rc;
-                    memcpy(gs->cullCamPos, job->camPos, sizeof(gs->cullCamPos));
-                    gs->cullCamValid = true;
+                if (gs->culling && gs->cullActiveId == job->requestId) {
+                    const bool current = gs->source == job->source && gs->inUse &&
+                                         propsCullPoseCurrent(job);
+                    gs->culling = false;
+                    gs->cullActiveId = 0;
+                    if (current) {
+                        gs->cullInstances  = std::move(cullOut);
+                        gs->cullRanges     = std::move(cullRO);
+                        gs->cullCount      = w;
+                        gs->cullRangeCount = rc;
+                        memcpy(gs->cullCamPos, job->camPos, sizeof(gs->cullCamPos));
+                        gs->cullMoveMargin = job->moveMargin;
+                        gs->cullCapMargin = job->capMargin;
+                        gs->cullCamValid = true;
+                        gs->needsCull = false;
+                    } else {
+                        gs->needsCull = gs->inUse;
+                    }
                 }
                 utils::threadUnlock(&g_stateLock);
             }
         } else {
-            std::vector<engine::PropInstance> cullOut;
-            std::vector<engine::PropTileRange> cullRO;
-            u32 w = 0, rc = 0;
-            bool valid = false;
-            std::vector<engine::PropInstance> src;
-            std::vector<engine::PropTileRange> srcRanges;
+            bool upload = false;
             utils::threadLock(&g_stateLock);
-            PropsTileState* tile = nullptr;
-            for (u32 i = 0; i < g_tiles.size(); i++) {
-                if (g_tiles[i].inUse && g_tiles[i].tileX == job->tileX &&
-                    g_tiles[i].tileZ == job->tileZ) {
-                    tile = &g_tiles[i];
-                    break;
+            PropsTileState* tile = propsCullTileFind(job);
+            if (tile && tile->culling) {
+                if (tile->source == job->source && tile->inUse && !tile->building &&
+                    propsCullPoseCurrent(job) && tile->instanceCount > 0) {
+                    upload = true;
+                } else {
+                    tile->culling = false;
+                    tile->cullActiveId = 0;
+                    tile->needsCull = tile->inUse;
                 }
-            }
-            if (tile && tile->inUse && !tile->building && tile->readyStamp == job->readyStamp &&
-                tile->instanceCount > 0) {
-                tile->culling = false;
-                src       = tile->instances;  // snapshot; compaction runs unlocked
-                srcRanges = tile->ranges;
-                valid     = true;
-            } else if (tile) {
-                tile->culling = false;
             }
             utils::threadUnlock(&g_stateLock);
 
-            if (valid) {
-                cullOut.resize(src.size());
-                cullRO.resize(src.size());
-                propsCullCompact(src.data(),
-                                 srcRanges.data(),
-                                 static_cast<u32>(srcRanges.size()),
-                                 cullOut.data(),
-                                 cullRO.data(),
-                                 job->camPos,
-                                 job->planes,
-                                 true,
-                                 &w,
-                                 &rc);
+            if (upload) {
                 if (g_propsDebug) {
                     utils::info("azgaarProps: cull tile(%d,%d): %u -> %u instances",
-                                job->tileX,
-                                job->tileZ,
-                                static_cast<unsigned>(src.size()),
-                                w);
+                                job->tileX, job->tileZ,
+                                static_cast<unsigned>(job->source->instances.size()), w);
                 }
-                engine::vulkanAzgaarPropsSetTile(job->tileX,
-                                                 job->tileZ,
-                                                 job->readyStamp,
-                                                 cullOut.data(),
-                                                 w,
-                                                 cullRO.data(),
-                                                 rc);
+                engine::vulkanAzgaarPropsSetTile(job->tileX, job->tileZ, job->readyStamp,
+                                                 cullOut.data(), w, cullRO.data(), rc);
+
                 utils::threadLock(&g_stateLock);
-                PropsTileState* t2 = nullptr;
-                for (u32 i = 0; i < g_tiles.size(); i++) {
-                    if (g_tiles[i].inUse && g_tiles[i].tileX == job->tileX &&
-                        g_tiles[i].tileZ == job->tileZ &&
-                        g_tiles[i].readyStamp == job->readyStamp && !g_tiles[i].building) {
-                        t2 = &g_tiles[i];
-                        break;
+                tile = propsCullTileFind(job);
+                if (tile && tile->culling) {
+                    const bool current = tile->source == job->source && tile->inUse &&
+                                         !tile->building && propsCullPoseCurrent(job);
+                    tile->culling = false;
+                    tile->cullActiveId = 0;
+                    if (current) {
+                        tile->cullInstances  = std::move(cullOut);
+                        tile->cullRanges     = std::move(cullRO);
+                        tile->cullCount      = w;
+                        tile->cullRangeCount = rc;
+                        memcpy(tile->cullCamPos, job->camPos, sizeof(job->camPos));
+                        tile->cullYaw = job->yaw;
+                        tile->cullPitch = job->pitch;
+                        tile->cullMoveMargin = job->moveMargin;
+                        tile->cullCapMargin = job->capMargin;
+                        tile->cullCamValid = true;
+                        tile->needsCull = false;
+                    } else {
+                        tile->needsCull = tile->inUse;
                     }
-                }
-                if (t2) {
-                    t2->cullInstances  = std::move(cullOut);
-                    t2->cullRanges     = std::move(cullRO);
-                    t2->cullCount      = w;
-                    t2->cullRangeCount = rc;
-                    memcpy(t2->cullCamPos, job->camPos, sizeof(job->camPos));
-                    t2->cullYaw      = job->yaw;
-                    t2->cullPitch    = job->pitch;
-                    t2->cullCamValid = true;
                 }
                 utils::threadUnlock(&g_stateLock);
             }
@@ -5036,7 +5104,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
     // uploaded set no longer matches what is visible.
     static void propsCullUpdate(engine::HeightmapTerrain* ht,
                                 const engine::HeightmapTileView* views,
-                                u32 n) {
+                                u32 n,
+                                const PropsCullMotion& motion) {
         engine::Entity* camEntity = engine::cameraGetEntity();
         if (!camEntity) return;
         engine::Camera* cam = getComponent(camEntity->scene, engine::Camera, camEntity->id);
@@ -5047,17 +5116,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
 
         const bool cameraCurrent = engine::cameraIsCurrent();
 
-        // Dirty check: re-cull only when the camera moved / rotated enough.
-        bool dirty = !g_cullCam.valid;
-        if (!dirty) {
-            float dx     = camPos[0] - g_cullCam.pos[0];
-            float dy     = camPos[1] - g_cullCam.pos[1];
-            float dz     = camPos[2] - g_cullCam.pos[2];
-            float dyaw   = cam->yaw - g_cullCam.yaw;
-            float dpitch = cam->pitch - g_cullCam.pitch;
-            dirty        = (dx * dx + dy * dy + dz * dz >= PROPS_CULL_MOVE * PROPS_CULL_MOVE) ||
-                           (dyaw * dyaw + dpitch * dpitch >= PROPS_CULL_ROT * PROPS_CULL_ROT);
-        }
+        // Each set is dirty-checked against its own uploaded camera pose.
+        // The latest pose is published under g_stateLock for worker completion.
 
         float planes[6][4];
         for (int i = 0; i < 6; i++) {
@@ -5101,7 +5161,6 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         // tile and both global sets on every mouse-look frame.
         if (!cameraCurrent) planesStable = false;
         const bool planesChanged = !cameraCurrent;
-        if (planesChanged) dirty = true;
         float tileSize = ht->tileSizeMeters;
         float yMax = (g_world && g_world->maxLandHeightM > 0.0f) ? g_world->maxLandHeightM + 64.0f
                                                                  : 64.0f;
@@ -5113,12 +5172,31 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         const bool impostorDirty = g_impostorCullDirty;
         g_impostorCullDirty      = false;
         utils::threadLock(&g_stateLock);
+        g_cullCam.pos[0] = camPos[0];
+        g_cullCam.pos[1] = camPos[1];
+        g_cullCam.pos[2] = camPos[2];
+        g_cullCam.yaw = cam->yaw;
+        g_cullCam.pitch = cam->pitch;
+        g_cullCam.valid = cameraCurrent;
         for (u32 k = 0; k < g_tiles.size(); k++) {
             PropsTileState* tile = &g_tiles[k];
-            if (!tile->inUse || tile->building || tile->instanceCount == 0 || tile->culling)
+            if (!tile->inUse || tile->building || tile->instanceCount == 0 || !tile->source)
                 continue;
             if (planesChanged || impostorDirty) tile->needsCull = true;
-            if (!dirty && !tile->needsCull) continue;
+            bool tileDirty = planesChanged || !tile->cullCamValid;
+            if (!tileDirty) {
+                const float dx = camPos[0] - tile->cullCamPos[0];
+                const float dy = camPos[1] - tile->cullCamPos[1];
+                const float dz = camPos[2] - tile->cullCamPos[2];
+                const float dyaw = cam->yaw - tile->cullYaw;
+                const float dpitch = cam->pitch - tile->cullPitch;
+                const float moveLimit = fminf(motion.tileMove,
+                                              fmaxf(PROPS_CULL_MOVE, tile->cullMoveMargin));
+                tileDirty = (dx * dx + dy * dy + dz * dz >= moveLimit * moveLimit) ||
+                            (dyaw * dyaw + dpitch * dpitch >= PROPS_CULL_ROT * PROPS_CULL_ROT);
+            }
+            if (tile->culling) continue;
+            if (!tileDirty && !tile->needsCull) continue;
             bool resident = false;
             for (u32 v = 0; v < n; v++) {
                 if (views[v].tileX == tile->tileX && views[v].tileZ == tile->tileZ) {
@@ -5146,7 +5224,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
                 if (tile->perSpecies[s] > 0 && propsCullDist(s) > maxCap) maxCap = propsCullDist(s);
             }
-            maxCap += PROPS_CULL_MARGIN;
+            maxCap += tile->cullCamValid ? fmaxf(PROPS_CULL_MARGIN, tile->cullCapMargin)
+                                         : motion.tileCapMargin;
             if (propsAabbNearDistSq(camPos, bmin, bmax) > maxCap * maxCap) {
                 if (tile->cullCount != 0) {
                     tile->cullCount      = 0;
@@ -5159,6 +5238,12 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                                                      nullptr,
                                                      0);
                 }
+                memcpy(tile->cullCamPos, camPos, sizeof(tile->cullCamPos));
+                tile->cullYaw = cam->yaw;
+                tile->cullPitch = cam->pitch;
+                tile->cullMoveMargin = motion.tileMove;
+                tile->cullCapMargin = motion.tileCapMargin;
+                tile->cullCamValid = true;
                 tile->needsCull = false;
                 continue;
             }
@@ -5173,22 +5258,6 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                 tile->needsCull = false;
                 continue;
             }
-            // (3b) A non-empty partial upload captured for a camera close enough
-            //      to the current one (position AND rotation within the re-cull
-            //      thresholds): the compact's sweep margins already cover the
-            //      delta → keep it, no re-cull.
-            if (!tile->needsCull && tile->cullCount > 0 && tile->cullCamValid) {
-                float fx   = camPos[0] - tile->cullCamPos[0];
-                float fy   = camPos[1] - tile->cullCamPos[1];
-                float fz   = camPos[2] - tile->cullCamPos[2];
-                float dyaw = cam->yaw - tile->cullYaw;
-                float dpit = cam->pitch - tile->cullPitch;
-                if (fx * fx + fy * fy + fz * fz <= PROPS_CULL_MOVE * PROPS_CULL_MOVE &&
-                    dyaw * dyaw + dpit * dpit <= PROPS_CULL_TILE_ROT * PROPS_CULL_TILE_ROT) {
-                    tile->needsCull = false;
-                    continue;
-                }
-            }
             // (4) Straddling the frustum edge / a cap, or a stale partial upload →
             //     enqueue a per-instance cull.  A pending needsCull is a fresh
             //     scatter's provisional cull waiting for its corrective pass: hold
@@ -5199,12 +5268,17 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             tile->needsCull = false;
             tile->cullHold  = 0;
             tile->culling   = true;
+            tile->cullActiveId = ++g_cullJobId;
             CullJob* job    = new CullJob{};
             job->isGlobal   = false;
             job->landmarks  = false;
             job->tileX      = tile->tileX;
             job->tileZ      = tile->tileZ;
             job->readyStamp = tile->readyStamp;
+            job->requestId  = tile->cullActiveId;
+            job->source     = tile->source;
+            job->moveMargin = motion.tileMove;
+            job->capMargin  = motion.tileCapMargin;
             memcpy(job->camPos, camPos, sizeof(camPos));
             memcpy(job->planes, planes, sizeof(planes));
             job->yaw   = cam->yaw;
@@ -5217,22 +5291,19 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         PropsGlobalSet* sets[2] = {&g_globalSet, &g_landmarkSet};
         for (u32 s = 0; s < 2; s++) {
             PropsGlobalSet* gs = sets[s];
-            if (!gs->inUse || gs->instanceCount == 0 || gs->culling) continue;
+            if (!gs->inUse || gs->instanceCount == 0 || !gs->source) continue;
             if (planesChanged) gs->needsCull = true;
-            if (!dirty && !gs->needsCull) continue;
-            // Rotation does not change the distance caps, and the compacted
-            // set's bucketed range AABBs handle frustum culling on the GPU, so
-            // a whole-map set only needs a new compact when the camera moved.
-            // The threshold is much larger than the per-tile one: compacting a
-            // whole-map set costs ~50 ms, and re-doing it every few metres of
-            // camera travel (fast flight) keeps a worker saturated.
-            if (!gs->needsCull && gs->cullCamValid) {
-                float dx = camPos[0] - gs->cullCamPos[0];
-                float dy = camPos[1] - gs->cullCamPos[1];
-                float dz = camPos[2] - gs->cullCamPos[2];
-                if (dx * dx + dy * dy + dz * dz <= PROPS_CULL_GLOBAL_MOVE * PROPS_CULL_GLOBAL_MOVE)
-                    continue;
+            bool globalDirty = planesChanged || !gs->cullCamValid;
+            if (!globalDirty) {
+                const float dx = camPos[0] - gs->cullCamPos[0];
+                const float dy = camPos[1] - gs->cullCamPos[1];
+                const float dz = camPos[2] - gs->cullCamPos[2];
+                const float moveLimit = fminf(motion.globalMove,
+                                              fmaxf(PROPS_CULL_GLOBAL_MOVE, gs->cullMoveMargin));
+                globalDirty = dx * dx + dy * dy + dz * dz >= moveLimit * moveLimit;
             }
+            if (gs->culling) continue;
+            if (!globalDirty && !gs->needsCull) continue;
             float bmin[3] = {gs->aabbMin[0] - PROPS_CULL_MARGIN,
                              gs->aabbMin[1] - PROPS_CULL_MARGIN,
                              gs->aabbMin[2] - PROPS_CULL_MARGIN};
@@ -5245,10 +5316,11 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             }
             float maxCap = 0.0f;
             for (u32 r = 0; r < gs->rangeCount; r++) {
-                u32 sp = gs->ranges[r].species;
+                u32 sp = gs->source->ranges[r].species;
                 if (sp < AZGAAR_PROP_COUNT && propsCullDist(sp) > maxCap) maxCap = propsCullDist(sp);
             }
-            maxCap += PROPS_CULL_MARGIN;
+            maxCap += gs->cullCamValid ? fmaxf(PROPS_CULL_MARGIN, gs->cullCapMargin)
+                                       : motion.globalCapMargin;
             if (propsAabbNearDistSq(camPos, bmin, bmax) > maxCap * maxCap) {
                 if (gs->cullCount != 0) {
                     gs->cullCount      = 0;
@@ -5271,10 +5343,12 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                 }
                 gs->needsCull = false;
                 memcpy(gs->cullCamPos, camPos, sizeof(gs->cullCamPos));
+                gs->cullMoveMargin = motion.globalMove;
+                gs->cullCapMargin = motion.globalCapMargin;
                 gs->cullCamValid = true;
                 continue;
             }
-            if (propsAabbInsideFrustum(bmin, bmax, planes) &&
+            if (!gs->needsCull && propsAabbInsideFrustum(bmin, bmax, planes) &&
                 propsAabbFarDistSq(camPos, bmin, bmax) <= maxCap * maxCap &&
                 gs->cullCount == gs->instanceCount) {
                 gs->needsCull = false;
@@ -5287,11 +5361,16 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             gs->needsCull   = false;
             gs->cullHold    = 0;
             gs->culling     = true;
+            gs->cullActiveId = ++g_cullJobId;
             CullJob* job    = new CullJob{};
             job->isGlobal   = true;
             job->landmarks  = (gs == &g_landmarkSet);
             job->tileX      = 0;
             job->tileZ      = 0;
+            job->requestId  = gs->cullActiveId;
+            job->source     = gs->source;
+            job->moveMargin = motion.globalMove;
+            job->capMargin  = motion.globalCapMargin;
             memcpy(job->camPos, camPos, sizeof(camPos));
             memcpy(job->planes, planes, sizeof(planes));
             job->yaw   = cam->yaw;
@@ -5301,17 +5380,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         }
         utils::threadUnlock(&g_stateLock);
 
-        if (dirty) {
-            g_cullCam.pos[0] = camPos[0];
-            g_cullCam.pos[1] = camPos[1];
-            g_cullCam.pos[2] = camPos[2];
-            memcpy(g_cullCam.planes, planes, sizeof(planes));
-            g_cullCam.yaw   = cam->yaw;
-            g_cullCam.pitch = cam->pitch;
-            g_cullCam.valid = true;
-        }
         if (g_propsDebug && enqueued > 0) {
-            utils::info("azgaarProps: cull: %u jobs enqueued (dirty=%d)", enqueued, (int)dirty);
+            utils::info("azgaarProps: cull: %u jobs enqueued", enqueued);
         }
     }
 
@@ -5322,12 +5392,16 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                                    const float aabbMin[3],
                                    const float aabbMax[3],
                                    bool landmarks) {
+        auto source = std::make_shared<PropsSourceSet>();
+        if (instanceCount > 0) source->instances.assign(instances, instances + instanceCount);
+        if (rangeCount > 0) source->ranges.assign(ranges, ranges + rangeCount);
+
         PropsGlobalSet* gs = landmarks ? &g_landmarkSet : &g_globalSet;
         utils::threadLock(&g_stateLock);
-        gs->instances.assign(instances, instances + instanceCount);
-        gs->instanceCount = instanceCount;
-        gs->ranges.assign(ranges, ranges + rangeCount);
-        gs->rangeCount = rangeCount;
+        const bool wasCulling = gs->culling;
+        gs->source         = std::move(source);
+        gs->instanceCount  = instanceCount;
+        gs->rangeCount     = rangeCount;
         memcpy(gs->aabbMin, aabbMin, sizeof(gs->aabbMin));
         memcpy(gs->aabbMax, aabbMax, sizeof(gs->aabbMax));
         gs->cullInstances.clear();
@@ -5335,9 +5409,13 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         gs->cullCount      = instanceCount;
         gs->cullRangeCount = rangeCount;
         gs->cullCamValid   = false;
+        gs->cullMoveMargin = 0.0f;
+        gs->cullCapMargin = 0.0f;
         gs->inUse          = true;
         gs->needsCull      = true;
-        gs->culling        = false;
+        if (!wasCulling) {
+            gs->cullActiveId = 0;
+        }
         if (landmarks) propsBridgeCollidersBuild(instances, instanceCount);
         utils::threadUnlock(&g_stateLock);
         if (landmarks) {
@@ -5363,7 +5441,11 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         if (landmarks) propsBridgeCollidersClear();
         bool wasInUse = gs->inUse;
         if (wasInUse) {
+            const bool wasCulling = gs->culling;
+            const u64 activeId = gs->cullActiveId;
             *gs = PropsGlobalSet{};
+            gs->culling = wasCulling;
+            gs->cullActiveId = activeId;
         }
         utils::threadUnlock(&g_stateLock);
         if (wasInUse) {
@@ -5379,6 +5461,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
     struct ScatterJob {
         i32 tileX, tileZ;
         u64 readyStamp;
+        float moveMargin;
+        float capMargin;
         float camPos[3];     // camera position at enqueue (cull capture)
         float planes[6][4];  // build-time frustum planes (cull capture)
         float yaw, pitch;    // build-time camera rotation (cull capture)
@@ -6129,6 +6213,14 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                 }
             }
             if (tile && tile->readyStamp != job->readyStamp) {
+                if (tile->building || tile->culling) {
+                    // Defer this scatter until the older hand-off finishes.  The
+                    // update loop will retry with the new terrain stamp.
+                    utils::threadUnlock(&g_stateLock);
+                    placedHashFree(&ph);
+                    delete job;
+                    return;
+                }
                 // Tile was regenerated while the job ran; drop the stale entry so it
                 // is re-scattered (the update loop will re-enqueue it).
                 propsTileDrop(tile);
@@ -6238,7 +6330,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         // costs tens of ms per frame in depth/props/shadow while flying fast).
         // The sweep margins inside propsCullCompact cover camera motion up to the
         // next re-cull, and the cull camera stored below lets propsCullUpdate keep
-        // the compacted set until the camera moves past PROPS_CULL_MOVE.  With a
+        // the compacted set until the camera moves past its travel margin.  With a
         // stale UBO (load, teleport) the full set is uploaded and needsCull is
         // left set so the per-frame cull replaces it once the planes settle.
         std::vector<engine::PropInstance> uploadInsts;
@@ -6260,6 +6352,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                              job->camPos,
                              job->planes,
                              true,
+                             job->moveMargin,
+                             job->capMargin,
                              &w,
                              &rc);
             uploadInsts.resize(w);
@@ -6276,6 +6370,10 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                                          scatterCullValid ? uploadRanges.data() : rangesArr.data(),
                                          uploadRangeCount);
 
+        auto source = std::make_shared<PropsSourceSet>();
+        source->instances = std::move(grouped);
+        source->ranges = std::move(rangesArr);
+
         utils::threadLock(&g_stateLock);
         PropsTileState* tile = nullptr;
         for (u32 i = 0; i < g_tiles.size(); i++) {
@@ -6287,8 +6385,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             }
         }
         if (tile) {
-            tile->instances     = std::move(grouped);
-            tile->ranges        = std::move(rangesArr);
+            tile->source        = std::move(source);
             tile->rangeCount    = pairCount;
             tile->instanceCount = n;
             for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
@@ -6301,6 +6398,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             tile->needsCull      = !scatterCullValid;
             tile->cullHold       = 0;
             tile->cullCamValid   = false;
+            tile->cullMoveMargin = job->moveMargin;
+            tile->cullCapMargin = job->capMargin;
             if (scatterCullValid) {
                 tile->cullInstances = std::move(uploadInsts);
                 tile->cullRanges    = std::move(uploadRanges);
@@ -6631,14 +6730,15 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             if (camPos[2] < z0) tdz = z0 - camPos[2];
             else if (camPos[2] > z0 + 2048.0f) tdz = camPos[2] - (z0 + 2048.0f);
             if (tdx * tdx + tdz * tdz > bandMaxSq) continue;
+            if (!tile.source) continue;
             for (u32 r = 0; r < tile.rangeCount; r++) {
-                const engine::PropTileRange& range = tile.ranges[r];
+                const engine::PropTileRange& range = tile.source->ranges[r];
                 if (range.count == 0 || range.species >= AZGAAR_PROP_COUNT) continue;
                 if (range.variant >= kImpostorVariantSlots) continue;
                 if (propsImpostorAtlasSpecies(range.species) == NO_IMPOSTOR_SPECIES) continue;
                 const i32 def = g_impostorVariantLookup[range.species][range.variant];
                 if (def < 0) continue;
-                const engine::PropInstance* inst = &tile.instances[range.start];
+                const engine::PropInstance* inst = &tile.source->instances[range.start];
                 float best = FLT_MAX;
                 for (u32 i = 0; i < range.count; i++) {
                     const float dx = inst[i].pos[0] - camPos[0];
@@ -6727,10 +6827,11 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
     void azgaarPropsInit(const AzgaarWorld* world) {
         if (!world) return;
         azgaarPropsDestroy();  // idempotent
+        propsCullMotionReset();
         // Landmarks are registered during world load, before props init.  The
         // cleanup above owns their collision bodies, so rebuild the index from
         // the still-live global render set.
-        propsBridgeCollidersBuild(g_landmarkSet.instances.data(),
+        propsBridgeCollidersBuild(g_landmarkSet.source ? g_landmarkSet.source->instances.data() : nullptr,
                                   g_landmarkSet.instanceCount);
 
         g_world         = world;
@@ -6912,11 +7013,13 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         float planes[6][4] = {};
         float camYaw = 0.0f, camPitch = 0.0f;
         bool havePlanes           = false;
+        bool haveCamPos           = false;
         engine::Entity* camEntity = engine::cameraGetEntity();
         if (camEntity) {
             engine::Transform* t = getComponent(camEntity->scene, engine::Transform, camEntity->id);
             if (t) {
                 memcpy(camPos, t->pos, sizeof(camPos));
+                haveCamPos = true;
             }
             engine::Camera* cam = getComponent(camEntity->scene, engine::Camera, camEntity->id);
             if (cam) {
@@ -6928,6 +7031,10 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                 havePlanes = true;
             }
         }
+
+        PropsCullMotion cullMotion = {PROPS_CULL_MOVE, PROPS_CULL_GLOBAL_MOVE,
+                                      PROPS_CULL_MARGIN, PROPS_CULL_GLOBAL_MOVE};
+        if (haveCamPos) cullMotion = propsCullMotionForCamera(camPos);
 
         for (u32 i = 0; i < n; i++) {
             engine::HeightmapTileView* v = &views[i];
@@ -6945,7 +7052,10 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                 // Tile scatter is deterministic, so it only rebuilds for a new
                 // terrain tile stamp, never because the camera moved.
                 bool needsBuild = (!tile || tile->readyStamp != v->readyStamp || !tile->inUse);
+                const bool deferBuild = tile && tile->readyStamp != v->readyStamp &&
+                                        (tile->building || tile->culling);
                 utils::threadUnlock(&g_stateLock);
+                if (deferBuild) continue;
                 if (needsBuild) {
                     utils::threadLock(&g_stateLock);
                     // Re-check + claim the tile (avoid double-claim by the poll).
@@ -6974,6 +7084,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                         job->tileX        = v->tileX;
                         job->tileZ        = v->tileZ;
                         job->readyStamp = v->readyStamp;
+                        job->moveMargin = cullMotion.tileMove;
+                        job->capMargin  = cullMotion.tileCapMargin;
                         memcpy(job->camPos, camPos, sizeof(camPos));
                         memcpy(job->planes, planes, sizeof(planes));
                         job->yaw        = camYaw;
@@ -7019,7 +7131,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         // Per-instance culling (dirty-checked): compact the full tile / global
         // sets to what the current camera can see and re-upload.
         if (!g_propsDisabled) {
-            propsCullUpdate(ht, views.data(), n);
+            propsCullUpdate(ht, views.data(), n, cullMotion);
         }
 
         // Lazy impostor atlas requests (Phase 4): rescan when the camera moved
@@ -7055,6 +7167,14 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         }
         utils::threadLock(&g_stateLock);
         propsBridgeCollidersClear();
+        g_globalSet.cullCamValid = false;
+        g_landmarkSet.cullCamValid = false;
+        g_globalSet.needsCull = true;
+        g_landmarkSet.needsCull = true;
+        g_globalSet.culling = false;
+        g_landmarkSet.culling = false;
+        g_globalSet.cullActiveId = 0;
+        g_landmarkSet.cullActiveId = 0;
         for (u32 i = 0; i < g_tiles.size(); i++) {
             if (g_tiles[i].inUse || !g_tiles[i].colliderBodies.empty()) {
                 propsTileDrop(&g_tiles[i]);
@@ -7101,6 +7221,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         g_variantSphereRows = 0;
         memset(g_runtimeTextured, 0, sizeof(g_runtimeTextured));
 
+        propsCullMotionReset();
         g_world       = nullptr;
         g_initialized = false;
     }
