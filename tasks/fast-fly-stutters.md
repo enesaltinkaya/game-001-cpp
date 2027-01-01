@@ -53,13 +53,14 @@ The props-disabled run is a diagnostic A/B comparison, not a visual-quality benc
 - Before the fix, `heightmapTerrainSyncPhysics()` created bodies on the main thread (about **5 ms per body**), and eviction destroyed them there as well.
 - Before the fix, these terrain spikes persisted with props disabled: the steady `heightmapTerrain` maximum was **5.252 ms**, and **24** frames still exceeded 10 ms CPU time. The post-fix profile reduced the main-thread `heightmapTerrain` maximum to **0.076 ms** in the saved A/B run.
 
-### 3. Terrain GPU resource creation/upload is CPU-heavy
+### 3. Terrain GPU resource creation/upload is CPU-heavy — fixed
 
 - `VulkanHeightmapTerrainPass.cpp:69` budgets **three tile uploads per frame**.
 - `heightmapPassUploadTile()` (`VulkanHeightmapTerrainPass.cpp:422-505`) creates the R32F height image, VBO and descriptor, and records image/buffer copies.
 - Before that, `latticeBuildCorners()` generates **512² corner vertices**, including bilinear height sampling and border-aware normal calculation (`VulkanHeightmapTerrainPass.cpp:157-199` and following).
 - Steady `heightmap_terrain_cpu` spikes reached **12.293 ms** with props and **11.537 ms** without props; the startup maximum was **33.961 ms**. Renderer post-update spikes reached roughly **15–19 ms**.
 - The terrain GPU pass itself had a median of only about **0.745 ms**, so the large spikes are primarily CPU resource generation/recording rather than GPU execution.
+- **Fixed:** Per-tile corner generation and Vulkan resource creation/upload now run on a bounded worker using transient command buffers; the render thread adopts completed uploads after fence signaling. The final fast-fly A/B run reduced steady `heightmap_terrain_cpu` maximum to **0.653 ms** and CPU p99 to **7.980 ms**.
 
 ### 4. Initial warm-up/catch-up is a separate issue
 
@@ -67,11 +68,11 @@ The clean run recorded an initial **690 ms CPU frame**, followed by a **250 ms w
 
 ## Suggested continuation targets
 
-Items 1, 3, and 4 remain investigation targets. Item 2 is fixed; item 5 applies to subsequent fixes:
+Items 1 and 4 remain investigation targets. Items 2 and 3 are fixed; item 5 applies to subsequent fixes:
 
 1. **Speed-aware prop culling:** evaluate distance/speed-based dirty thresholds or scheduling that avoids per-tick tile compaction and frequent whole-map global compaction. Preserve the existing frustum/sweep margins and visual culling behavior.
 2. **Bound terrain physics work — fixed:** Jolt body creation/destruction now runs off the main thread with bounded scheduling, locking wrapper access, safe tile retirement, and teardown draining.
-3. **Reduce terrain upload critical-path work:** evaluate cheaper/parallel corner generation and resource creation, or time-based upload budgeting instead of counting only uploads. Preserve Vulkan command/fence synchronization.
+3. **Terrain upload critical-path work — fixed:** per-tile CPU generation and Vulkan creation/upload now run off the main thread with bounded scheduling, owned snapshots, and fence-based adoption.
 4. **Inspect the single terrain builder and grid duplication:** the render and physics grids are both 512², and the current generation path copies the height grid when their dimensions match (`HeightmapTerrain.cpp:243-251`). Measure whether sharing/avoiding that copy or adding bounded parallelism helps without changing deterministic terrain output.
 5. For each fix, repeat the same route and compare median, p99, frames over 10/15 ms, tile-transition behavior, collision correctness, and visuals—not just the median.
 
