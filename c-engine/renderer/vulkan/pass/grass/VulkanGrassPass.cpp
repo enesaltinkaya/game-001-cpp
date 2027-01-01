@@ -17,6 +17,7 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <utility>
 
 namespace engine {
 
@@ -243,6 +244,17 @@ static void clearMaskDestroy(void) {
     clearMaskIndex = 0xFFFFFFFFu;
 }
 
+struct PendingRiverMaskUpload {
+    VulkanImage image = {};
+    VulkanCommand* cmd = nullptr;
+    u32 width = 0;
+    u32 height = 0;
+    float minX = 0.0f;
+    float minZ = 0.0f;
+    float maxX = 0.0f;
+    float maxZ = 0.0f;
+};
+
 static VulkanImage riverMaskImage;
 static u32 riverMaskIndex = 0xFFFFFFFFu;
 static float riverMaskMinX;
@@ -250,12 +262,62 @@ static float riverMaskMinZ;
 static float riverMaskSizeX;
 static float riverMaskSizeZ;
 
-static void riverMaskDestroy(void) {
-    if (riverMaskImage.img) {
-        vulkanDestroyImage(&riverMaskImage, VK_NULL_HANDLE);
-        riverMaskImage = VulkanImage{};
+// A single pending upload keeps the queue bounded. Replacing it waits on the
+// worker that produced the mask, never on the render/main thread.
+static PendingRiverMaskUpload pendingRiverMaskUpload;
+static utils::Thread riverMaskUploadLock = {.mutex = PTHREAD_MUTEX_INITIALIZER};
+
+struct RetiredRiverMaskImage {
+    VulkanImage image;
+};
+static std::vector<RetiredRiverMaskImage> retiredRiverMaskImages;
+
+static void retireRiverMaskImage(VulkanImage* image) {
+    if (!image->img) return;
+    retiredRiverMaskImages.push_back(RetiredRiverMaskImage{std::move(*image)});
+    *image = VulkanImage{};
+}
+
+static void retireRiverMaskImages(bool force) {
+    if (force) {
+        for (RetiredRiverMaskImage& retired : retiredRiverMaskImages) {
+            vulkanDestroyImage(&retired.image, VK_NULL_HANDLE);
+        }
+        retiredRiverMaskImages.clear();
+        return;
     }
+    // The render loop does not fence per frame. Keep replaced images alive for
+    // the same in-flight window used by the other render-pass resources.
+    while (static_cast<i32>(retiredRiverMaskImages.size()) > FRAMES_IN_FLIGHT) {
+        vulkanDestroyImage(&retiredRiverMaskImages.front().image, VK_NULL_HANDLE);
+        retiredRiverMaskImages.erase(retiredRiverMaskImages.begin());
+    }
+}
+
+static void finishPendingRiverMaskUpload(PendingRiverMaskUpload* upload) {
+    if (upload->cmd) {
+        vulkanTransientFinish(upload->cmd);
+        upload->cmd = nullptr;
+    }
+    if (upload->image.img) {
+        vulkanDestroyImage(&upload->image, VK_NULL_HANDLE);
+        upload->image = VulkanImage{};
+    }
+}
+
+static void riverMaskDestroy(bool force) {
+    PendingRiverMaskUpload pending;
+    utils::threadLock(&riverMaskUploadLock);
+    pending = std::move(pendingRiverMaskUpload);
+    pendingRiverMaskUpload = {};
+    utils::threadUnlock(&riverMaskUploadLock);
+    finishPendingRiverMaskUpload(&pending);
+
+    retireRiverMaskImage(&riverMaskImage);
     riverMaskIndex = 0xFFFFFFFFu;
+    riverMaskMinX = riverMaskMinZ = 0.0f;
+    riverMaskSizeX = riverMaskSizeZ = 0.0f;
+    retireRiverMaskImages(force);
     vulkanResourceSetRiverWetnessMask(0xFFFFFFFFu, 0.0f, 0.0f, 1.0f, 1.0f);
 }
 
@@ -636,7 +698,7 @@ static void destroyResources(void) {
     }
     if (bladeIbo.buf) vulkanDestroyBuffer(&bladeIbo, VK_NULL_HANDLE);
     clearMaskDestroy();
-    riverMaskDestroy();
+    riverMaskDestroy(true);
     resourcesReady = false;
 }
 
@@ -728,45 +790,81 @@ void vulkanGrassSetClearMask(const u8* pixels, u32 width, u32 height,
 void vulkanGrassSetRiverMask(const u8* pixels, u32 width, u32 height,
                              float minX, float minZ, float maxX, float maxZ) {
     if (!pixels || width == 0u || height == 0u || maxX <= minX || maxZ <= minZ) {
-        riverMaskDestroy();
+        riverMaskDestroy(false);
         return;
     }
 
-    // The mask is rebuilt as the field moves but keeps its dimensions, so
-    // reuse the image instead of cycling sampled-pool slots every rebuild.
-    bool reuse = riverMaskImage.img &&
-                 riverMaskImage.extent.width == width &&
-                 riverMaskImage.extent.height == height;
-    if (!reuse) {
-        riverMaskDestroy();
-        VulkanImage img = vulkanCreateImage(.name   = "grass_river_mask",
-                                            .format = VK_FORMAT_R8G8B8A8_UNORM,
-                                            .usage  = VK_IMAGE_USAGE_SAMPLED_BIT |
-                                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                            .width  = static_cast<int>(width),
-                                            .height = static_cast<int>(height));
-        if (!img.img) {
-            utils::warn("grass: river mask creation failed");
-            return;
-        }
-        riverMaskImage = img;
+    // Each update owns a distinct image. It is not published until its copy
+    // fence signals, so the currently sampled image is never overwritten.
+    PendingRiverMaskUpload upload = {};
+    upload.width  = width;
+    upload.height = height;
+    upload.minX   = minX;
+    upload.minZ   = minZ;
+    upload.maxX   = maxX;
+    upload.maxZ   = maxZ;
+    upload.image  = vulkanCreateImage(.name   = "grass_river_mask",
+                                      .format = VK_FORMAT_R8G8B8A8_UNORM,
+                                      .usage  = VK_IMAGE_USAGE_SAMPLED_BIT |
+                                                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                      .width  = static_cast<int>(width),
+                                      .height = static_cast<int>(height));
+    if (!upload.image.img) {
+        utils::warn("grass: river mask creation failed");
+        return;
     }
 
-    VulkanCommand* cmd = vulkanTransientBegin();
-    vulkanTransition(cmd, &riverMaskImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 1);
-    vulkanCopy(.cmd = cmd,
+    upload.cmd = vulkanTransientBegin();
+    vulkanTransition(upload.cmd, &upload.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 1);
+    vulkanCopy(.cmd = upload.cmd,
                .source.data = (void*)pixels,
-               .target.img = &riverMaskImage,
+               .target.img = &upload.image,
                .size = static_cast<u32>(static_cast<u64>(width) * height * 4u));
-    vulkanTransition(cmd, &riverMaskImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
-    vulkanTransientEnd(cmd, 1);
+    vulkanTransition(upload.cmd, &upload.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+    vulkanTransientEndAsync(upload.cmd);
 
+    PendingRiverMaskUpload previous;
+    utils::threadLock(&riverMaskUploadLock);
+    previous = std::move(pendingRiverMaskUpload);
+    pendingRiverMaskUpload = std::move(upload);
+    upload = {};
+    utils::threadUnlock(&riverMaskUploadLock);
+
+    // This runs on the mask producer thread. If a newer mask supersedes an
+    // unpublished one, finish it here rather than stalling the render thread.
+    finishPendingRiverMaskUpload(&previous);
+}
+
+static void applyPendingRiverMaskUpload(void) {
+    utils::threadLock(&riverMaskUploadLock);
+    if (!pendingRiverMaskUpload.cmd ||
+        vkGetFenceStatus(vulkan.device, pendingRiverMaskUpload.cmd->fence) != VK_SUCCESS) {
+        utils::threadUnlock(&riverMaskUploadLock);
+        return;
+    }
+
+    vulkanTransientFinish(pendingRiverMaskUpload.cmd);
+    pendingRiverMaskUpload.cmd = nullptr;
+    retireRiverMaskImage(&riverMaskImage);
+    riverMaskImage = std::move(pendingRiverMaskUpload.image);
+    pendingRiverMaskUpload.image = VulkanImage{};
     riverMaskIndex = static_cast<u32>(riverMaskImage.sampledPoolIndex);
-    riverMaskMinX  = minX;
-    riverMaskMinZ  = minZ;
-    riverMaskSizeX = maxX - minX;
-    riverMaskSizeZ = maxZ - minZ;
-    vulkanResourceSetRiverWetnessMask(riverMaskIndex, minX, minZ, maxX, maxZ);
+    riverMaskMinX  = pendingRiverMaskUpload.minX;
+    riverMaskMinZ  = pendingRiverMaskUpload.minZ;
+    riverMaskSizeX = pendingRiverMaskUpload.maxX - pendingRiverMaskUpload.minX;
+    riverMaskSizeZ = pendingRiverMaskUpload.maxZ - pendingRiverMaskUpload.minZ;
+    u32 index = riverMaskIndex;
+    float minX = riverMaskMinX, minZ = riverMaskMinZ;
+    float maxX = minX + riverMaskSizeX, maxZ = minZ + riverMaskSizeZ;
+    pendingRiverMaskUpload = {};
+    vulkanResourceSetRiverWetnessMask(index, minX, minZ, maxX, maxZ);
+    static int hitchOn = -1;
+    if (hitchOn < 0) hitchOn = getenv("ENGINE_HITCH_DEBUG") != nullptr;
+    if (hitchOn) {
+        utils::info("HITCH: river mask published %ux%u (async)",
+                    riverMaskImage.extent.width, riverMaskImage.extent.height);
+    }
+    utils::threadUnlock(&riverMaskUploadLock);
 }
 
 u32 vulkanGrassGetRiverMask(float* minX, float* minZ, float* sizeX, float* sizeZ) {
@@ -1160,7 +1258,9 @@ void VulkanGrassPass::removed() {
 
 void VulkanGrassPass::preUpdate() {
     generatedFrame = false;
+    retireRiverMaskImages(false);
     if (vulkan.skipFrame || grassDisabled) return;
+    applyPendingRiverMaskUpload();
 
     HeightmapTerrain* ht = heightmapTerrainGetActive();
     if (!ht || !ht->initialized) return;

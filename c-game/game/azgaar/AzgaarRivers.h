@@ -37,9 +37,9 @@ void azgaarRiversBuildCpu(const AzgaarWorld* world,
                           void* groundUserData = nullptr);
 void azgaarRiversPublish(void);
 
-// Rebuild the high-resolution river-channel mask sampled by the grass pass
-// around the grass field centre (world XZ).  Cheap when the centre has not
-// moved AZGAAR_RIVER_GRASS_MASK_REBUILD_M.
+// Update the high-resolution river-channel mask sampled by the grass pass
+// around the grass field centre (world XZ). Rasterization is incremental and
+// asynchronous; calls are cheap until the centre moves AZGAAR_RIVER_GRASS_MASK_REBUILD_M.
 void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius = 0.0f);
 
 // Tear down the pass mesh, decals and hash.

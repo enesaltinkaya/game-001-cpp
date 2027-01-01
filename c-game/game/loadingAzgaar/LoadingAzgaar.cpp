@@ -291,11 +291,12 @@ void loadingAzgaarReleaseWorld(void) {
         azgaarHeightmapDetach();
         return;
     }
+    // Stop the mask worker before destroying the height source it samples.
+    azgaarRiversClear();
     azgaarClimateDestroy();
     azgaarHeightmapDetach();
     azgaarWaterDestroy();
     azgaarWeatherDestroy();
-    azgaarRiversClear();
     azgaarLandmarksClear();
     azgaarSettlementsClear();
     azgaarRoadDecalsClear();

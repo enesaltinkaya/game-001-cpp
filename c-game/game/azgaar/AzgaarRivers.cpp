@@ -15,6 +15,10 @@
 #include <string.h>
 #include <atomic>
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <thread>
 
 namespace game {
 static vec3 Y_UP = {0.0f, 1.0f, 0.0f};
@@ -89,7 +93,6 @@ static std::vector<RiverCenterlineCache> g_centerlines;
 static const AzgaarWorld* g_riverWorld = nullptr;
 static const AzgaarWorld* g_buildWorld = nullptr;
 static std::atomic<bool> g_riverReady{false};
-static std::vector<u8> g_grassMask;
 struct RiverSegmentWater {
     float a = 0.0f;
     float b = 0.0f;
@@ -100,8 +103,9 @@ static float (*g_maskGroundAt)(void*, float, float) = nullptr;
 static void* g_maskGroundUserData = nullptr;
 static double g_buildStartMs = 0.0;
 static u32 g_riverWithGeom = 0;
-static bool   g_grassMaskValid = false;
-static float  g_grassMaskAnchorX = 0.0f, g_grassMaskAnchorZ = 0.0f;
+
+static void stopRiverGrassMaskWorker(void);
+static void clearRiverGrassMaskState(void);
 
 static void growVerts(size_t need) {
     if (need <= g_vertCap) return;
@@ -244,6 +248,7 @@ static void decalRemoveAll(void) {
 
 void azgaarRiversClear(void) {
     g_riverReady.store(false, std::memory_order_release);
+    stopRiverGrassMaskWorker();
     engine::vulkanAzgaarRiverClear();
     engine::vulkanGrassSetRiverMask(nullptr, 0u, 0u, 0.0f, 0.0f, 1.0f, 1.0f);
     decalRemoveAll();
@@ -258,12 +263,10 @@ void azgaarRiversClear(void) {
     g_hashReady = false;
     g_riverWorld = nullptr;
     g_buildWorld = nullptr;
-    g_grassMask.clear();
+    clearRiverGrassMaskState();
     g_segmentWater.clear();
     g_maskGroundAt = nullptr;
     g_maskGroundUserData = nullptr;
-    g_grassMaskValid = false;
-    g_grassMaskAnchorX = g_grassMaskAnchorZ = 0.0f;
 }
 
 // Fast bilinear read of the raw height grid (FMG 0..100) at map px.  Used as
@@ -745,125 +748,321 @@ static u8 riverMaskByte(float value) {
 // mask rect (cheap: only segments near the field), stamping each segment's
 // capsule to the ribbon edge, including the shoreline-noise margin.  Re-centres
 // as the grass field moves.
-void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius) {
-    if (!g_riverReady.load(std::memory_order_acquire) || !g_riverWorld) return;
-    bool needRebuild = !g_grassMaskValid;
-    if (!needRebuild) {
-        float dx = centerX - g_grassMaskAnchorX;
-        float dz = centerZ - g_grassMaskAnchorZ;
-        needRebuild = dx * dx + dz * dz >=
-                      AZGAAR_RIVER_GRASS_MASK_REBUILD_M * AZGAAR_RIVER_GRASS_MASK_REBUILD_M;
-    }
-    if (!needRebuild) return;
+struct RiverGrassMaskBuild {
+    std::vector<u8> pixels = {};
+    u32 res = 0;
+    float texel = 0.0f;
+    float minX = 0.0f, minZ = 0.0f;
+    float maxX = 0.0f, maxZ = 0.0f;
+    float centerX = 0.0f, centerZ = 0.0f;
+    float fieldRadius = 0.0f;
+    bool valid = false;
+};
 
-    const AzgaarWorld* world = g_riverWorld;
-    const AzgaarRiverCarveIndex& idx = world->riverCarve;
+struct RiverGrassMaskRequest {
+    float centerX = 0.0f, centerZ = 0.0f;
+    float fieldRadius = 0.0f;
+    u64 generation = 0;
+};
+
+// The worker owns g_maskBuild. The main thread only records the latest
+// requested centre and coalesces requests while a build is in flight.
+static RiverGrassMaskBuild g_maskBuild;
+static bool g_maskRequestedValid = false;
+static float g_maskRequestedAnchorX = 0.0f, g_maskRequestedAnchorZ = 0.0f;
+static float g_maskRequestedRadius = 0.0f;
+
+static std::mutex g_maskMutex;
+static std::condition_variable g_maskCv;
+static std::thread g_maskThread;
+static std::optional<RiverGrassMaskRequest> g_maskPending;
+static std::atomic<bool> g_maskStop{false};
+static std::atomic<u64> g_maskGeneration{0};
+static std::mutex g_maskPublishMutex;
+
+static void clearRiverGrassMaskState(void) {
+    g_maskBuild = {};
+    g_maskRequestedValid = false;
+    g_maskRequestedAnchorX = g_maskRequestedAnchorZ = 0.0f;
+    g_maskRequestedRadius = 0.0f;
+}
+
+static void riverGrassMaskLayout(float centerX, float centerZ, float fieldRadius,
+                                 RiverGrassMaskBuild* out) {
     if (fieldRadius <= 0.0f) fieldRadius = AZGAAR_RIVER_GRASS_MASK_DEFAULT_FIELD_M;
     const float half = fieldRadius + AZGAAR_RIVER_GRASS_MASK_SLACK_M;
     const float size = half * 2.0f;
-    // Keep the raster grid anchored to world space.  Recentring the mask by an
-    // arbitrary player movement must not move its texel centres: the grass
-    // generator makes a deterministic coverage roll at each tuft, so a changed
-    // bilinear river-mask value can make that tuft pop in or out.
+    // Keep texel centres world-anchored so incremental updates preserve the
+    // deterministic coverage roll used by the grass generator.
     const float texel = fmaxf(AZGAAR_RIVER_GRASS_MASK_TEXEL_M,
                               size / static_cast<float>(AZGAAR_RIVER_GRASS_MASK_MAX_RES));
     u32 res = static_cast<u32>(ceilf(size / texel));
     if (res < AZGAAR_RIVER_GRASS_MASK_MIN_RES) res = AZGAAR_RIVER_GRASS_MASK_MIN_RES;
     if (res > AZGAAR_RIVER_GRASS_MASK_MAX_RES) res = AZGAAR_RIVER_GRASS_MASK_MAX_RES;
     const float maskSize = texel * static_cast<float>(res);
-    const float minX = floorf((centerX - half) / texel) * texel;
-    const float minZ = floorf((centerZ - half) / texel) * texel;
-    const float maxX = minX + maskSize;
-    const float maxZ = minZ + maskSize;
-    // RGBA8: R = grass-channel coverage, G = baked river-bank wetness.
-    g_grassMask.assign(static_cast<size_t>(res) * res * 4u, 0u);
+    out->res = res;
+    out->texel = texel;
+    out->minX = floorf((centerX - half) / texel) * texel;
+    out->minZ = floorf((centerZ - half) / texel) * texel;
+    out->maxX = out->minX + maskSize;
+    out->maxZ = out->minZ + maskSize;
+    out->centerX = centerX;
+    out->centerZ = centerZ;
+    out->fieldRadius = fieldRadius;
+}
 
-    if (!idx.segs.empty() && idx.cellsX > 0u && idx.cellsZ > 0u && idx.cellSize > 0.0f) {
-        i32 cx0 = static_cast<i32>(floorf((minX - idx.minX) / idx.cellSize));
-        i32 cx1 = static_cast<i32>(floorf((maxX - idx.minX) / idx.cellSize));
-        i32 cz0 = static_cast<i32>(floorf((minZ - idx.minZ) / idx.cellSize));
-        i32 cz1 = static_cast<i32>(floorf((maxZ - idx.minZ) / idx.cellSize));
-        if (cx0 < 0) cx0 = 0;
-        if (cz0 < 0) cz0 = 0;
-        if (cx1 >= static_cast<i32>(idx.cellsX)) cx1 = static_cast<i32>(idx.cellsX) - 1;
-        if (cz1 >= static_cast<i32>(idx.cellsZ)) cz1 = static_cast<i32>(idx.cellsZ) - 1;
+// Rasterize only an inclusive-exclusive pixel rectangle. Segments are found
+// through the same carve index as the full rebuild, but their stamp loops are
+// clipped to this rectangle.
+static void rasterizeRiverGrassMaskRegion(RiverGrassMaskBuild* mask,
+                                          const AzgaarWorld* world,
+                                          i32 x0, i32 y0, i32 x1, i32 y1) {
+    x0 = std::max(0, x0);
+    y0 = std::max(0, y0);
+    x1 = std::min(static_cast<i32>(mask->res), x1);
+    y1 = std::min(static_cast<i32>(mask->res), y1);
+    if (x0 >= x1 || y0 >= y1) return;
 
-        for (i32 cz = cz0; cz <= cz1; ++cz) {
-            for (i32 cx = cx0; cx <= cx1; ++cx) {
-                const size_t cell = static_cast<size_t>(cz) * idx.cellsX + static_cast<size_t>(cx);
-                const u32 start = idx.cellStart[cell];
-                const u32 end   = idx.cellStart[cell + 1u];
-                for (u32 k = start; k < end; ++k) {
-                    const u32 segmentIndex = idx.cellSegs[k];
-                    const AzgaarRiverCarveSeg& s = idx.segs[segmentIndex];
-                    const RiverSegmentWater water = segmentIndex < g_segmentWater.size()
-                        ? g_segmentWater[segmentIndex] : RiverSegmentWater{};
-                    const float wMax = fmaxf(s.widthA, s.widthB);
-                    // Cover the full ribbon, not just the carved channel:
-                    // blades in its shoreline margin otherwise occlude the water.
-                    // Add one texel of stamp slack so the bilinear edge stays clean.
-                    const float wetPad = 2.0f;
-                    const float pad = wMax * 0.5f * AZGAAR_RIVER_RIBBON_WIDTH_SCALE + texel + wetPad;
-                    const float sMinX = fminf(s.ax, s.bx) - pad;
-                    const float sMaxX = fmaxf(s.ax, s.bx) + pad;
-                    const float sMinZ = fminf(s.az, s.bz) - pad;
-                    const float sMaxZ = fmaxf(s.az, s.bz) + pad;
-                    if (sMaxX < minX || sMinX > maxX || sMaxZ < minZ || sMinZ > maxZ) continue;
+    const AzgaarRiverCarveIndex& idx = world->riverCarve;
+    if (idx.segs.empty() || idx.cellsX == 0u || idx.cellsZ == 0u || idx.cellSize <= 0.0f) return;
 
-                    i32 x0 = static_cast<i32>(floorf((sMinX - minX) / texel));
-                    i32 x1 = static_cast<i32>(ceilf((sMaxX - minX) / texel));
-                    i32 z0 = static_cast<i32>(floorf((sMinZ - minZ) / texel));
-                    i32 z1 = static_cast<i32>(ceilf((sMaxZ - minZ) / texel));
-                    if (x0 < 0) x0 = 0;
-                    if (z0 < 0) z0 = 0;
-                    if (x1 >= static_cast<i32>(res)) x1 = static_cast<i32>(res) - 1;
-                    if (z1 >= static_cast<i32>(res)) z1 = static_cast<i32>(res) - 1;
-                    if (x0 > x1 || z0 > z1) continue;
+    const float regionMinX = mask->minX + static_cast<float>(x0) * mask->texel;
+    const float regionMinZ = mask->minZ + static_cast<float>(y0) * mask->texel;
+    const float regionMaxX = mask->minX + static_cast<float>(x1) * mask->texel;
+    const float regionMaxZ = mask->minZ + static_cast<float>(y1) * mask->texel;
+    i32 cx0 = static_cast<i32>(floorf((regionMinX - idx.minX) / idx.cellSize));
+    i32 cx1 = static_cast<i32>(floorf((regionMaxX - idx.minX) / idx.cellSize));
+    i32 cz0 = static_cast<i32>(floorf((regionMinZ - idx.minZ) / idx.cellSize));
+    i32 cz1 = static_cast<i32>(floorf((regionMaxZ - idx.minZ) / idx.cellSize));
+    cx0 = std::max(0, cx0);
+    cz0 = std::max(0, cz0);
+    cx1 = std::min(static_cast<i32>(idx.cellsX) - 1, cx1);
+    cz1 = std::min(static_cast<i32>(idx.cellsZ) - 1, cz1);
 
-                    const float ex = s.bx - s.ax;
-                    const float ez = s.bz - s.az;
-                    const float len2 = ex * ex + ez * ez;
-                    for (i32 z = z0; z <= z1; ++z) {
-                        const float wz = minZ + (static_cast<float>(z) + 0.5f) * texel;
-                        for (i32 x = x0; x <= x1; ++x) {
-                            const float wx = minX + (static_cast<float>(x) + 0.5f) * texel;
-                            float t = 0.0f;
-                            if (len2 > 1e-8f) {
-                                t = ((wx - s.ax) * ex + (wz - s.az) * ez) / len2;
-                                t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
-                            }
-                            const float dx = wx - (s.ax + ex * t);
-                            const float dz = wz - (s.az + ez * t);
-                            const float w  = s.widthA + (s.widthB - s.widthA) * t;
-                            const float hw = w * 0.5f * AZGAAR_RIVER_RIBBON_WIDTH_SCALE;
-                            const float d2 = dx * dx + dz * dz;
-                            const size_t maskIndex =
-                                (static_cast<size_t>(z) * res + static_cast<size_t>(x)) * 4u;
-                            if (d2 <= hw * hw) {
-                                g_grassMask[maskIndex] = 255u;
-                            }
+    for (i32 cz = cz0; cz <= cz1; ++cz) {
+        for (i32 cx = cx0; cx <= cx1; ++cx) {
+            const size_t cell = static_cast<size_t>(cz) * idx.cellsX + static_cast<size_t>(cx);
+            const u32 start = idx.cellStart[cell];
+            const u32 end = idx.cellStart[cell + 1u];
+            for (u32 k = start; k < end; ++k) {
+                const u32 segmentIndex = idx.cellSegs[k];
+                const AzgaarRiverCarveSeg& s = idx.segs[segmentIndex];
+                const RiverSegmentWater water = segmentIndex < g_segmentWater.size()
+                    ? g_segmentWater[segmentIndex] : RiverSegmentWater{};
+                const float wMax = fmaxf(s.widthA, s.widthB);
+                const float wetPad = 2.0f;
+                const float pad = wMax * 0.5f * AZGAAR_RIVER_RIBBON_WIDTH_SCALE +
+                                  mask->texel + wetPad;
+                const float sMinX = fminf(s.ax, s.bx) - pad;
+                const float sMaxX = fmaxf(s.ax, s.bx) + pad;
+                const float sMinZ = fminf(s.az, s.bz) - pad;
+                const float sMaxZ = fmaxf(s.az, s.bz) + pad;
+                if (sMaxX < regionMinX || sMinX > regionMaxX ||
+                    sMaxZ < regionMinZ || sMinZ > regionMaxZ) continue;
 
-                            const float stampHw = hw + wetPad;
-                            if (d2 > stampHw * stampHw || !water.valid) continue;
-                            const float groundY = riverMaskGround(world, wx, wz);
-                            const float waterY = water.a + (water.b - water.a) * t;
-                            float wet = 1.0f - riverMaskSmoothstep(0.05f, 0.9f, groundY - waterY);
-                            wet *= 1.0f - riverMaskSmoothstep(hw, stampHw, sqrtf(d2));
-                            const u8 wetByte = riverMaskByte(wet);
-                            if (wetByte > g_grassMask[maskIndex + 1u]) {
-                                g_grassMask[maskIndex + 1u] = wetByte;
-                            }
+                i32 rx0 = static_cast<i32>(floorf((sMinX - mask->minX) / mask->texel));
+                i32 rx1 = static_cast<i32>(ceilf((sMaxX - mask->minX) / mask->texel));
+                i32 rz0 = static_cast<i32>(floorf((sMinZ - mask->minZ) / mask->texel));
+                i32 rz1 = static_cast<i32>(ceilf((sMaxZ - mask->minZ) / mask->texel));
+                rx0 = std::max(x0, rx0);
+                rz0 = std::max(y0, rz0);
+                rx1 = std::min(x1 - 1, rx1);
+                rz1 = std::min(y1 - 1, rz1);
+                if (rx0 > rx1 || rz0 > rz1) continue;
+
+                const float ex = s.bx - s.ax;
+                const float ez = s.bz - s.az;
+                const float len2 = ex * ex + ez * ez;
+                for (i32 z = rz0; z <= rz1; ++z) {
+                    const float wz = mask->minZ + (static_cast<float>(z) + 0.5f) * mask->texel;
+                    for (i32 x = rx0; x <= rx1; ++x) {
+                        const float wx = mask->minX + (static_cast<float>(x) + 0.5f) * mask->texel;
+                        float t = 0.0f;
+                        if (len2 > 1e-8f) {
+                            t = ((wx - s.ax) * ex + (wz - s.az) * ez) / len2;
+                            t = t < 0.0f ? 0.0f : (t > 1.0f ? 1.0f : t);
+                        }
+                        const float dx = wx - (s.ax + ex * t);
+                        const float dz = wz - (s.az + ez * t);
+                        const float w = s.widthA + (s.widthB - s.widthA) * t;
+                        const float hw = w * 0.5f * AZGAAR_RIVER_RIBBON_WIDTH_SCALE;
+                        const float d2 = dx * dx + dz * dz;
+                        const size_t maskIndex =
+                            (static_cast<size_t>(z) * mask->res + static_cast<size_t>(x)) * 4u;
+                        if (d2 <= hw * hw) mask->pixels[maskIndex] = 255u;
+
+                        const float stampHw = hw + wetPad;
+                        if (d2 > stampHw * stampHw || !water.valid) continue;
+                        const float groundY = riverMaskGround(world, wx, wz);
+                        const float waterY = water.a + (water.b - water.a) * t;
+                        float wet = 1.0f - riverMaskSmoothstep(0.05f, 0.9f, groundY - waterY);
+                        wet *= 1.0f - riverMaskSmoothstep(hw, stampHw, sqrtf(d2));
+                        const u8 wetByte = riverMaskByte(wet);
+                        if (wetByte > mask->pixels[maskIndex + 1u]) {
+                            mask->pixels[maskIndex + 1u] = wetByte;
                         }
                     }
                 }
             }
         }
     }
+}
 
-    g_grassMaskAnchorX = centerX;
-    g_grassMaskAnchorZ = centerZ;
-    g_grassMaskValid = true;
-    engine::vulkanGrassSetRiverMask(g_grassMask.data(), res, res, minX, minZ, maxX, maxZ);
+static bool copyRiverGrassMaskOverlap(const RiverGrassMaskBuild& oldMask,
+                                      RiverGrassMaskBuild* newMask,
+                                      i32* outDX, i32* outDZ) {
+    if (!oldMask.valid || oldMask.res != newMask->res ||
+        oldMask.texel != newMask->texel || oldMask.pixels.size() != newMask->pixels.size()) {
+        return false;
+    }
+
+    const float dxF = (newMask->minX - oldMask.minX) / newMask->texel;
+    const float dzF = (newMask->minZ - oldMask.minZ) / newMask->texel;
+    if (fabsf(dxF) >= static_cast<float>(newMask->res) ||
+        fabsf(dzF) >= static_cast<float>(newMask->res)) return false;
+    const i32 dx = static_cast<i32>(llroundf(dxF));
+    const i32 dz = static_cast<i32>(llroundf(dzF));
+    const i32 adx = dx < 0 ? -dx : dx;
+    const i32 adz = dz < 0 ? -dz : dz;
+    if (adx >= static_cast<i32>(newMask->res) || adz >= static_cast<i32>(newMask->res)) return false;
+
+    // new.min = old.min + delta, so old texel ox belongs at new x = ox - dx.
+    const i32 dstX0 = std::max(0, -dx);
+    const i32 dstY0 = std::max(0, -dz);
+    const i32 srcX0 = std::max(0, dx);
+    const i32 srcY0 = std::max(0, dz);
+    const i32 width = static_cast<i32>(newMask->res) - adx;
+    const i32 height = static_cast<i32>(newMask->res) - adz;
+    for (i32 y = 0; y < height; ++y) {
+        const size_t dst = (static_cast<size_t>(dstY0 + y) * newMask->res + dstX0) * 4u;
+        const size_t src = (static_cast<size_t>(srcY0 + y) * oldMask.res + srcX0) * 4u;
+        memcpy(newMask->pixels.data() + dst, oldMask.pixels.data() + src,
+               static_cast<size_t>(width) * 4u);
+    }
+    *outDX = dx;
+    *outDZ = dz;
+    return true;
+}
+
+static RiverGrassMaskBuild buildRiverGrassMask(const RiverGrassMaskRequest& request) {
+    static int hitchOn = -1;
+    if (hitchOn < 0) hitchOn = getenv("ENGINE_HITCH_DEBUG") != nullptr;
+    const double started = utils::nanos();
+    RiverGrassMaskBuild next;
+    riverGrassMaskLayout(request.centerX, request.centerZ, request.fieldRadius, &next);
+    next.pixels.assign(static_cast<size_t>(next.res) * next.res * 4u, 0u);
+
+    i32 dx = 0, dz = 0;
+    const bool incremental = copyRiverGrassMaskOverlap(g_maskBuild, &next, &dx, &dz);
+    if (!incremental) {
+        rasterizeRiverGrassMaskRegion(&next, g_riverWorld, 0, 0,
+                                      static_cast<i32>(next.res), static_cast<i32>(next.res));
+    } else {
+        // Copy the overlap above, then rasterize only the newly exposed strips.
+        if (dx > 0) {
+            rasterizeRiverGrassMaskRegion(&next, g_riverWorld,
+                                          static_cast<i32>(next.res) - dx, 0,
+                                          static_cast<i32>(next.res), static_cast<i32>(next.res));
+        } else if (dx < 0) {
+            rasterizeRiverGrassMaskRegion(&next, g_riverWorld, 0, 0, -dx,
+                                          static_cast<i32>(next.res));
+        }
+        if (dz > 0) {
+            rasterizeRiverGrassMaskRegion(&next, g_riverWorld, 0,
+                                          static_cast<i32>(next.res) - dz,
+                                          static_cast<i32>(next.res), static_cast<i32>(next.res));
+        } else if (dz < 0) {
+            rasterizeRiverGrassMaskRegion(&next, g_riverWorld, 0, 0,
+                                          static_cast<i32>(next.res), -dz);
+        }
+    }
+    next.valid = true;
+    if (hitchOn) {
+        utils::info("HITCH: river grass mask %s %ux%u in %.1f ms (worker)",
+                    incremental ? "incremental" : "full", next.res, next.res,
+                    (utils::nanos() - started) / 1e6);
+    }
+    return next;
+}
+
+static void riverGrassMaskWorkerMain(void) {
+    utils::threadSetName("river-grass-mask");
+    for (;;) {
+        RiverGrassMaskRequest request;
+        {
+            std::unique_lock<std::mutex> lock(g_maskMutex);
+            g_maskCv.wait(lock, [] {
+                return g_maskStop.load(std::memory_order_acquire) || g_maskPending.has_value();
+            });
+            if (g_maskStop.load(std::memory_order_acquire)) return;
+            request = std::move(*g_maskPending);
+            g_maskPending.reset();
+        }
+
+        RiverGrassMaskBuild next = buildRiverGrassMask(request);
+        g_maskBuild = std::move(next);
+        std::lock_guard<std::mutex> publishLock(g_maskPublishMutex);
+        if (!g_maskStop.load(std::memory_order_acquire) &&
+            request.generation == g_maskGeneration.load(std::memory_order_acquire)) {
+            engine::vulkanGrassSetRiverMask(g_maskBuild.pixels.data(),
+                                            g_maskBuild.res, g_maskBuild.res,
+                                            g_maskBuild.minX, g_maskBuild.minZ,
+                                            g_maskBuild.maxX, g_maskBuild.maxZ);
+        }
+    }
+}
+
+static void startRiverGrassMaskWorker(void) {
+    std::lock_guard<std::mutex> lock(g_maskMutex);
+    if (g_maskThread.joinable()) return;
+    g_maskStop.store(false, std::memory_order_release);
+    g_maskThread = std::thread(riverGrassMaskWorkerMain);
+}
+
+static void stopRiverGrassMaskWorker(void) {
+    {
+        std::lock_guard<std::mutex> lock(g_maskMutex);
+        g_maskStop.store(true, std::memory_order_release);
+        g_maskPending.reset();
+    }
+    g_maskCv.notify_all();
+    // Wait for any publish already in progress before the caller clears the
+    // Vulkan mask or tears down the height source used by the worker.
+    {
+        std::lock_guard<std::mutex> publishLock(g_maskPublishMutex);
+    }
+    if (g_maskThread.joinable()) g_maskThread.join();
+    g_maskGeneration.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius) {
+    if (!g_riverReady.load(std::memory_order_acquire) || !g_riverWorld) return;
+    if (fieldRadius <= 0.0f) fieldRadius = AZGAAR_RIVER_GRASS_MASK_DEFAULT_FIELD_M;
+
+    const float dx = centerX - g_maskRequestedAnchorX;
+    const float dz = centerZ - g_maskRequestedAnchorZ;
+    const bool needUpdate = !g_maskRequestedValid ||
+                            fieldRadius != g_maskRequestedRadius ||
+                            dx * dx + dz * dz >=
+                                AZGAAR_RIVER_GRASS_MASK_REBUILD_M * AZGAAR_RIVER_GRASS_MASK_REBUILD_M;
+    if (!needUpdate) return;
+
+    startRiverGrassMaskWorker();
+    RiverGrassMaskRequest request = {
+        .centerX = centerX,
+        .centerZ = centerZ,
+        .fieldRadius = fieldRadius,
+        .generation = g_maskGeneration.fetch_add(1, std::memory_order_acq_rel) + 1,
+    };
+    g_maskRequestedValid = true;
+    g_maskRequestedAnchorX = centerX;
+    g_maskRequestedAnchorZ = centerZ;
+    g_maskRequestedRadius = fieldRadius;
+    {
+        std::lock_guard<std::mutex> lock(g_maskMutex);
+        g_maskPending = request;
+    }
+    g_maskCv.notify_one();
 }
 
 // ── Build entry point ────────────────────────────────────────────────────

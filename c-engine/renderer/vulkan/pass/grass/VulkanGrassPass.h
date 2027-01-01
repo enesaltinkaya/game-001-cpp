@@ -66,7 +66,8 @@ void vulkanGrassSetClearMask(const u8* pixels, u32 width, u32 height,
 // coverage (grass), G = baked bank wetness (terrain), sampled linearly like the
 // clear mask. Unlike the full-world vegetation mask this is rasterized at high
 // resolution around the field, so blades do not grow through the river surface.
-// NULL clears it.
+// Updates are submitted asynchronously and published after their copy completes.
+// NULL clears it; teardown waits for any pending upload.
 void vulkanGrassSetRiverMask(const u8* pixels, u32 width, u32 height,
                              float minX, float minZ, float maxX, float maxZ);
 // Read-only access for passes that need to suppress effects inside the river.
