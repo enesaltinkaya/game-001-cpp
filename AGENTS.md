@@ -291,6 +291,7 @@ Key files:
 - `c-engine/ecs/system/camera/flyingCamera/FlyingCamera.h/.cpp` — debug flying-camera controller.
 - `c-game/game/cameraGui/CameraGui.h/.cpp` — in-game camera debug GUI.
 - `c-game/game/player/Player.h/.cpp` — player-side camera setup.
+- Fast-fly debug mode (`FAST_FLY=1`): holding Shift caps speed at **50 m/s**; holding Alt forces **1000 m/s** and takes priority when both are held.
 
 ### Camera-anchored rendering (world-space precision)
 
