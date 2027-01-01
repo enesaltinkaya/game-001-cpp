@@ -210,15 +210,23 @@ void main() {
     float night = clamp(sceneBuffer.directionalLight.skyParams.x, 0.0, 1.0);
     float bodyScale = mix(1.0, 0.08, night);
 
-    // ── 4. Sun specular (Blinn-Phong) ───────────────────────────────────
+    // ── 4. Sun glint (Fresnel-weighted Blinn-Phong) ─────────────────────
+    // Water reflects only a few percent of the sun at steep viewing angles
+    // and approaches a mirror near the horizon.  The old unweighted lobe
+    // (pow(64) * 1.5 * sunColor) clipped the whole lake to white whenever
+    // the camera looked along the sun's mirror direction.
     vec3 sunDir = normalize(-sceneBuffer.directionalLight.direction.xyz);
     vec3 sunColor = sceneBuffer.directionalLight.color.rgb
                   * sceneBuffer.directionalLight.direction.w;
     vec3 H = normalize(V + sunDir);
     float NdotH = max(dot(N, H), 0.0);
-    float sunSpec = pow(NdotH, sceneBuffer.water.sunSpecularPower)
-                  * sceneBuffer.water.sunSpecularIntensity;
-    vec3 sunSpecular = sunSpec * sunColor;
+    float fresnelReflect = 0.02 + 0.98 * pow(1.0 - NdotV, 5.0);
+    float specPower = clamp(sceneBuffer.water.sunSpecularPower, 96.0, 256.0);
+    float spec = pow(NdotH, specPower) * sceneBuffer.water.sunSpecularIntensity * 0.25;
+    vec3 sunSpecular = spec * sunColor * fresnelReflect;
+    // Soft broad sheen under the tight glint, also Fresnel-weighted.
+    sunSpecular += pow(NdotH, 24.0) * sunColor * 0.03 * fresnelReflect;
+    sunSpecular = min(sunSpecular, vec3(8.0));
 
     // ── 5. Depth-driven absorption (Beer-Lambert) ───────────────────────
     // Uses the terrain position reconstructed in the early-out block above
