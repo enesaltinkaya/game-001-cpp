@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <algorithm>
 #include "gameState/GameState.h"
 #include "Game.h"
 #include "ecs/Ecs.h"
@@ -7,6 +8,7 @@
 #include "ecs/system/animation/AnimatorComponent.h"
 #include "ecs/system/window/WindowSystem.h"
 #include "ecs/system/camera/flyingCamera/FlyingCamera.h"
+#include "ecs/system/heightmap/HeightmapTerrain.h"
 #include "renderer/Renderer.h"
 #include "player/Player.h"
 #include "character/CharacterSystem.h"
@@ -21,6 +23,7 @@
 #include "playerGui/PlayerGui.h"
 #include "playerActionsGui/PlayerActionsGui.h"
 #include "azgaar/AzgaarCellTracker.h"
+#include "azgaar/AzgaarWater.h"
 #include "mainMenu/MainMenu.h"
 #include "mainMenu/MainMenuGui.h"
 #include "loadingAzgaar/LoadingAzgaar.h"
@@ -282,9 +285,144 @@ static void headlessPlayerGuiOpen(void) {
     engine::guiManagerAddGuiNextFrame(&playerGui);
 }
 
+static bool gameStateFindFastFlyStart(const AzgaarWorld* world,
+                                      float* outX,
+                                      float* outZ,
+                                      float* outYaw) {
+    if (!world || world->cells.empty() || world->metersPerPixel <= 0.0) return false;
+
+    // Find the land cell closest to any map edge. This keeps the debug flight
+    // on an edge without making the player wait through a long ocean crossing.
+    float bestDistance = 0.0f;
+    float bestMapX = 0.0f;
+    float bestMapY = 0.0f;
+    int bestEdge = -1;
+    for (const AzgaarCell& cell : world->cells) {
+        if (cell.height < AZGAAR_SEA_LEVEL_HEIGHT) continue;
+
+        const float edgeDistances[4] = {
+            cell.x,
+            static_cast<float>(world->widthPx) - cell.x,
+            cell.y,
+            static_cast<float>(world->heightPx) - cell.y,
+        };
+        for (int edge = 0; edge < 4; ++edge) {
+            if (bestEdge < 0 || edgeDistances[edge] < bestDistance) {
+                bestDistance = edgeDistances[edge];
+                bestEdge = edge;
+                bestMapX = cell.x;
+                bestMapY = cell.y;
+            }
+        }
+    }
+    if (bestEdge < 0) return false;
+
+    const float metersPerPixel = static_cast<float>(world->metersPerPixel);
+    const float insetX = std::min(100.0f / metersPerPixel,
+                                  static_cast<float>(world->widthPx) * 0.5f);
+    const float insetY = std::min(100.0f / metersPerPixel,
+                                  static_cast<float>(world->heightPx) * 0.5f);
+    float startMapX = bestMapX;
+    float startMapY = bestMapY;
+    float yaw = 0.0f;
+
+    switch (bestEdge) {
+        case 0:  // map left: enter from world +X, fly toward world -X
+            startMapX = insetX;
+            yaw = GLM_PIf * 0.5f;
+            break;
+        case 1:  // map right: enter from world -X, fly toward world +X
+            startMapX = static_cast<float>(world->widthPx) - insetX;
+            yaw = -GLM_PIf * 0.5f;
+            break;
+        case 2:  // map top: enter from world +Z, fly toward world -Z
+            startMapY = insetY;
+            yaw = 0.0f;
+            break;
+        default:  // map bottom: enter from world -Z, fly toward world +Z
+            startMapY = static_cast<float>(world->heightPx) - insetY;
+            yaw = GLM_PIf;
+            break;
+    }
+
+    azgaarMapToWorld(world, startMapX, startMapY, outX, outZ);
+    *outYaw = yaw;
+    utils::info("FAST_FLY: edge %d has nearest land %.1f m inland",
+                bestEdge, bestDistance * metersPerPixel);
+    return true;
+}
+
+static void gameStateApplyFastFlyCellOverride(const AzgaarWorld* world, float* outX, float* outZ) {
+    const char* env = getenv("FAST_FLY_CELL");
+    if (!env || !*env) return;
+    if (!world || world->cells.empty() || world->cellCount == 0u) {
+        utils::warn("FAST_FLY_CELL: world has no cells");
+        return;
+    }
+
+    char* end = nullptr;
+    const unsigned long id = strtoul(env, &end, 10);
+    if (end == env || *end != '\0' || id >= world->cellCount) {
+        utils::warn("FAST_FLY_CELL: invalid cell '%s' (expected 0..%u); using automatic start",
+                    env, world->cellCount - 1u);
+        return;
+    }
+
+    const AzgaarCell& cell = world->cells[id];
+    azgaarMapToWorld(world, cell.x, cell.y, outX, outZ);
+    utils::info("FAST_FLY: cell %lu start map=(%.2f, %.2f) world=(%.1f, %.1f)",
+                id, cell.x, cell.y, *outX, *outZ);
+}
+
+static void gameStateStartFastFly(void) {
+    if (!engine::flyingCameraFastFlyEnabled()) return;
+
+    const AzgaarWorld* world = loadingAzgaarGetWorld();
+    engine::HeightmapTerrain* terrain = engine::heightmapTerrainGetActive();
+    if (!world || !terrain || world->widthPx <= 0.0 || world->heightPx <= 0.0 ||
+        world->metersPerPixel <= 0.0) {
+        utils::warn("FAST_FLY: Azgaar terrain is not ready");
+        return;
+    }
+
+    // The saved player transform is deliberately not consulted for this debug run.
+    float startX, startZ, yaw;
+    if (!gameStateFindFastFlyStart(world, &startX, &startZ, &yaw)) {
+        utils::warn("FAST_FLY: no land cells found; using the western edge");
+        const float halfWidth = static_cast<float>(world->widthPx * world->metersPerPixel * 0.5);
+        const float inset = std::min(100.0f, halfWidth * 0.5f);
+        startX = -halfWidth + inset;
+        startZ = 0.0f;
+        yaw = -GLM_PIf * 0.5f;
+    }
+
+    gameStateApplyFastFlyCellOverride(world, &startX, &startZ);
+
+    const float ground = engine::heightmapTerrainSamplePhysics(terrain, startX, startZ);
+    const float waterLevel = azgaarSeaLevelMeters(world) + AZGAAR_WATER_SURFACE_OFFSET;
+    const float surface = fmaxf(ground, waterLevel);
+
+    vec3 cameraPos = {startX, surface + engine::FAST_FLY_ALTITUDE_M, startZ};
+    vec3 playerPos = {cameraPos[0], cameraPos[1], cameraPos[2]};
+    // Match playerFollowFlyingCamera's foot offset from the flying camera.
+    playerPos[1] -= 3.0f;
+    if (!playerTeleportTo(playerPos)) {
+        utils::warn("FAST_FLY: player is not ready");
+        return;
+    }
+
+    if (!engine::flyingCameraStartFastFly(cameraPos, yaw, waterLevel)) {
+        utils::warn("FAST_FLY: could not start flying camera");
+        return;
+    }
+    utils::info("FAST_FLY: player teleported to (%.1f, %.1f, %.1f)",
+                playerPos[0], playerPos[1], playerPos[2]);
+}
+
 void gameStateGameplayEnter(void) {
     gameplayLoadState = GAMEPLAY_LOADED_READY;
     engine::flyingCameraLoadForGameplay();
+    gameStateStartFastFly();
     utils::signalEmit("gameLoaded", nullptr);
     // playerSystem was already added during STATE_LOADING
     engine::systemAdd(gameSystem.priority + 1, &characterSystem);
@@ -323,6 +461,7 @@ void gameStateGameplayEnter(void) {
 }
 
 void gameStateGameplayExit(void) {
+    engine::flyingCameraStopFastFly();
     engine::systemRemove(&characterSystem);
     engine::systemRemove(&combatSystem);
     engine::systemRemove(&enemySystem);

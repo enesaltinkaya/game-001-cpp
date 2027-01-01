@@ -13,7 +13,8 @@ void transformDbInit(void) {
 void transformDbSave(const char* name, Transform* transformIn) {
     // Headless verification runs must not move the user's parked player/camera.
     const char* hidden = getenv("ENGINE_HIDDEN_WINDOW");
-    if (hidden && atoi(hidden)) return;
+    const char* fastFly = getenv("FAST_FLY");
+    if ((hidden && atoi(hidden)) || (fastFly && atoi(fastFly))) return;
 
     void* stmt = utils::sqliteStatement("REPLACE INTO transform (name, transform) VALUES (?, ?);");
     utils::sqliteBindText(stmt, 1, name);

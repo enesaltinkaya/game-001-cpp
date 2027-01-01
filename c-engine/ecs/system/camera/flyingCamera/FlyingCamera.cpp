@@ -1,5 +1,10 @@
+#include <cmath>
+#include <cstdlib>
 #include "ecs/Ecs.h"
+#include "ecs/system/camera/flyingCamera/FlyingCamera.h"
 #include "ecs/system/camera/CameraComponent.h"
+#include "ecs/system/camera/CameraSystem.h"
+#include "ecs/system/heightmap/HeightmapTerrain.h"
 #include "ecs/system/window/WindowSystem.h"
 #include "ecs/system/transform/TransformComponent.h"
 #include "ecs/system/transform/TransformDb.h"
@@ -13,6 +18,8 @@ static vec3 X_AXIS = {1.0f, 0.0f, 0.0f};
 static void checkKeyboardMovement(u32 cameraEntity);
 static void checkMouseMovement(u32 cameraEntity);
 static void scriptedFlightUpdate(u32 cameraEntity);
+static float fastFlySpeedFromEnv(void);
+static void fastFlyUpdate(u32 cameraEntity);
 static void stutterTest(u32 cameraEntity);
 static void toggleStutterTest(u32 cameraEntity);
 static void shimmerTest(u32 cameraEntity);
@@ -65,6 +72,19 @@ static char flyTestFlying;
 static double flyTestStartNanos;
 static double flyTestDurationNanos;
 static float flyTestStartPos[3];
+
+// FAST_FLY=1: automatic Alt-speed flight at a fixed clearance above the
+// active terrain or water surface, whichever is higher. The game supplies the
+// world-edge starting transform and the rendered water level.
+// FAST_FLY_SPEED is the speed in m/s and defaults to the fast 1000 m/s mode.
+// Shift caps this mode at 50 m/s; Alt forces 1000 m/s and takes priority.
+static char fastFly;
+static double fastFlyLastLog;
+static float fastFlyWaterLevel;
+static constexpr float fastFlyShiftCap = 50.0f;
+static constexpr float fastFlyAltSpeed = 1000.0f;
+static constexpr float fastFlyDefaultSpeed = fastFlyAltSpeed;
+static float fastFlySpeed = fastFlyDefaultSpeed;
 
 static vec4 originalLocation;
 static vec4 originalRotation;
@@ -196,6 +216,7 @@ void flyingCameraUpdate(u32 cameraEntity) {
     if (flying) {
         vulkanResourceSetCameraOccluders(NULL, NULL, 0);
         transformSaveLast(scene, cameraEntity);
+        if (fastFly) autoFly = 1;
         scriptedFlightUpdate(cameraEntity);
         checkKeyboardMovement(cameraEntity);
         checkMouseMovement(cameraEntity);
@@ -231,6 +252,8 @@ void flyingCameraUpdate(u32 cameraEntity) {
                 }
             }
         }
+
+        if (fastFly) fastFlyUpdate(cameraEntity);
 
         transformActivate(scene, cameraEntity);
     }
@@ -310,25 +333,65 @@ static void scriptedFlightUpdate(u32 cameraEntity) {
     }
 }
 
+static void fastFlyUpdate(u32 cameraEntity) {
+    Transform* transform = getComponent(scene, Transform, cameraEntity);
+    Camera* camera = getComponent(scene, Camera, cameraEntity);
+    HeightmapTerrain* terrain = heightmapTerrainGetActive();
+    if (!transform || !camera || !terrain || !terrain->initialized) {
+        fastFly = 0;
+        autoFly = 0;
+        utils::warn("FAST_FLY: active terrain unavailable; stopping");
+        return;
+    }
+
+    const float ground = heightmapTerrainSamplePhysics(
+        terrain, transform->pos[0], transform->pos[2]);
+    const float surface = fmaxf(ground, fastFlyWaterLevel);
+    transform->pos[1] = surface + FAST_FLY_ALTITUDE_M;
+
+    double positionAbs[3] = {
+        static_cast<double>(transform->pos[0]),
+        static_cast<double>(transform->pos[1]),
+        static_cast<double>(transform->pos[2]),
+    };
+    cameraSetPositionAbs(camera, positionAbs);
+
+    const double now = utils::millies();
+    if (now > fastFlyLastLog + 1000.0) {
+        fastFlyLastLog = now;
+        utils::info("FAST_FLY: pos=(%.1f, %.1f, %.1f) terrain=%.1f surface=%.1f clearance=%.1f speed=%.1f m/s",
+                    transform->pos[0], transform->pos[1], transform->pos[2], ground, surface,
+                    transform->pos[1] - surface, flySpeed * flySpeedMultiplier);
+    }
+}
+
 void checkKeyboardMovement(u32 cameraEntity) {
     auto transform = getComponent(ecs.defaultScene, Transform, cameraEntity);
-    if (input.shift) {
-        if (flySpeedMultiplier < 50.F) {
-            flySpeedMultiplier = 50.F;
-        }
-        if (flySpeedMultiplier < 350.F) {
-            flySpeedMultiplier += utils::timer.dt * 10.F;
-        }
+    if (fastFly) {
+        float speed = fastFlySpeed;
+        if (input.shift && speed > fastFlyShiftCap) speed = fastFlyShiftCap;
+        if (input.alt) speed = fastFlyAltSpeed;
+        // Movement below multiplies flySpeed by this multiplier.
+        flySpeedMultiplier = speed / flySpeed;
     } else {
-        flySpeedMultiplier = 5.0F;
-    }
-    if (input.alt) {
-        flySpeedMultiplier = 1000.F;
+        if (input.shift) {
+            if (flySpeedMultiplier < 50.F) {
+                flySpeedMultiplier = 50.F;
+            }
+            if (flySpeedMultiplier < 350.F) {
+                flySpeedMultiplier += utils::timer.dt * 10.F;
+            }
+        } else {
+            flySpeedMultiplier = 5.0F;
+        }
+        if (input.alt) {
+            flySpeedMultiplier = 1000.F;
+        }
     }
 
     printSpeed(transform);
 
-    if (input.ctrl) {
+    if (input.ctrl && !fastFly) {
         flySpeedMultiplier = .5F;
     }
 
@@ -420,6 +483,7 @@ void toggleFlying(u32 cameraEntity) {
     stutterTestMode = false;
     shimmerTestMode = false;
     autoFly         = 0;
+    fastFly         = 0;
     flying          = !flying;
     flyingFrame     = flying;
 
@@ -594,6 +658,89 @@ char flyingCameraIsActive(void) {
     return flying;
 }
 
+char flyingCameraFastFlyEnabled(void) {
+    static char init = 0;
+    static char enabled = 0;
+    if (!init) {
+        init = 1;
+        const char* env = getenv("FAST_FLY");
+        enabled = env && *env && atoi(env) ? 1 : 0;
+    }
+    return enabled;
+}
+
+static float fastFlySpeedFromEnv(void) {
+    const char* env = getenv("FAST_FLY_SPEED");
+    if (!env || !*env) return fastFlyDefaultSpeed;
+
+    char* end = nullptr;
+    const float speed = strtof(env, &end);
+    if (end != env && *end == '\0' && std::isfinite(speed) && speed >= 0.0f) {
+        return speed;
+    }
+
+    utils::warn("FAST_FLY_SPEED: invalid value '%s'; using %.1f m/s", env, fastFlyDefaultSpeed);
+    return fastFlyDefaultSpeed;
+}
+
+char flyingCameraStartFastFly(const float position[3], float yaw, float waterLevel) {
+    if (!scene || !flyingCameraEntity || !position || !heightmapTerrainGetActive()) return 0;
+
+    Transform* transform = getComponent(scene, Transform, flyingCameraEntity);
+    Camera* camera = getComponent(scene, Camera, flyingCameraEntity);
+    if (!transform || !camera) return 0;
+
+    fastFly = 1;
+    fastFlySpeed = fastFlySpeedFromEnv();
+    fastFlyWaterLevel = waterLevel;
+    flying = 1;
+    flyingFrame = 1;
+    autoFly = 1;
+    stutterTestMode = 0;
+    shimmerTestMode = 0;
+    pendingMouseDx = 0;
+    pendingMouseDy = 0;
+    pendingScrollY = 0;
+    fastFlyLastLog = 0;
+
+    transform->pos[0] = position[0];
+    transform->pos[1] = position[1];
+    transform->pos[2] = position[2];
+    transform->pos[3] = 1.0f;
+    camera->yaw = yaw;
+    camera->pitch = 0.0f;
+
+    versor q_yaw = {};
+    glm_quatv(q_yaw, yaw, Y_UP);
+    glm_quat_copy(q_yaw, transform->rot);
+    transformSaveLast(scene, flyingCameraEntity);
+    transformActivate(scene, flyingCameraEntity);
+
+    double positionAbs[3] = {
+        static_cast<double>(position[0]),
+        static_cast<double>(position[1]),
+        static_cast<double>(position[2]),
+    };
+    cameraSetPositionAbs(camera, positionAbs);
+
+    windowSystemHideCursor();
+    float dummyX, dummyY;
+    windowSystemGetRelativeMouseDelta(&dummyX, &dummyY);
+
+    utils::info("FAST_FLY: started at (%.1f, %.1f, %.1f), yaw=%.3f speed=%.1f m/s",
+                position[0], position[1], position[2], yaw, fastFlySpeed);
+    return 1;
+}
+
+void flyingCameraStopFastFly(void) {
+    if (!fastFly) return;
+    fastFly = 0;
+    autoFly = 0;
+    flying = 0;
+    flyingFrame = 0;
+    windowSystemShowCursor();
+}
+
 static void flyingCameraDbInit(void) {
     if (!utils::sqliteTableExists("flying_camera")) {
         utils::sqliteExecute(
@@ -607,6 +754,8 @@ void flyingCameraLoadForGameplay(void) {
     if (!scene || !flyingCameraEntity) return;
 
     flyingCameraGameplayLoaded = 1;
+    fastFly = 0;
+    autoFly = 0;
 
     char savedActive = 0;
     if (!flyingCameraLoadStatus(&savedActive)) return;
@@ -645,6 +794,8 @@ void flyingCameraLoadForGameplay(void) {
 }
 
 static void flyingCameraSaveStatus(char saveTransform) {
+    if (flyingCameraFastFlyEnabled()) return;
+
     FlyingCameraDb data = {
         .active = flying ? 1 : 0,
     };
