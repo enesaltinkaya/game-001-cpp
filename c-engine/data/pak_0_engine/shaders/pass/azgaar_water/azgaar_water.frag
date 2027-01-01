@@ -322,7 +322,7 @@ void main() {
     // Alpha: more solid at grazing angles, less at normal incidence.
     // The nadir base is kept high enough that the green seabed of the
     // shallow lagoon basin does not read as a glass sheet through the water.
-    float alpha = mix(0.55, 0.85, fresnel);
+    float alpha = mix(0.70, 0.92, fresnel);
     // Shallow water: get more opaque as the terrain approaches the waterline
     // so the bright lagoon floor does not show through and make the near-shore
     // water read as dry "holes"; deep water keeps the translucent nadir so the
