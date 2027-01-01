@@ -1149,6 +1149,16 @@ namespace game {
             p->normal[2]           = ny * s + nz * c;
         }
         mbSetBridgeColorSince(mb, start, color, texId);
+        // Baked cavity shading: exposed top faces keep their full tone, sides
+        // pick up joint shadow and undersides sit in deeper occlusion.
+        for (u32 i = start; i < mb->vertCount; i++) {
+            engine::PropsVertex* p = &mb->verts[i];
+            float ao = p->normal[1] > 0.5f ? 1.0f
+                       : (p->normal[1] < -0.5f ? 0.62f : 0.80f);
+            p->color[0] *= ao;
+            p->color[1] *= ao;
+            p->color[2] *= ao;
+        }
     }
 
     // Shear the post ends to follow the arch while keeping its sides vertical.
@@ -1273,10 +1283,10 @@ namespace game {
             yv[k] = deckY(zv[k]);
         }
 
-        const float deckTimber[3]  = {0.30f, 0.17f, 0.075f};
-        const float darkTimber[3]  = {0.16f, 0.085f, 0.035f};
-        const float railTimber[3]  = {0.24f, 0.125f, 0.050f};
-        const float pileTimber[3]  = {0.19f, 0.10f, 0.045f};
+        const float deckTimber[3]  = {0.27f, 0.145f, 0.062f};
+        const float darkTimber[3]  = {0.145f, 0.075f, 0.030f};
+        const float railTimber[3]  = {0.22f, 0.112f, 0.045f};
+        const float pileTimber[3]  = {0.17f, 0.088f, 0.038f};
         const u32 pileStations[3]  = {3, 6, 9};
 
         // Individual planks with narrow gaps and deterministic tone variation.
@@ -1285,11 +1295,15 @@ namespace game {
             float t1 = static_cast<float>(p + 1) / static_cast<float>(plankCount);
             float z0 = t0 + plankEndGap - 0.5f;
             float z1 = t1 - plankEndGap - 0.5f;
-            float shade =
-                0.86f + 0.28f * static_cast<float>((p * 17u) % 13u) / 12.0f;
-            const float color[3] = {deckTimber[0] * shade,
-                                    deckTimber[1] * shade,
-                                    deckTimber[2] * shade};
+            float shade = 0.72f + 0.50f * bridgeUVOffset(0.0f, 0.0f, 1.0f, p + 71u);
+            // Occasional sun-silvered plank: desaturate toward warm grey.
+            float silver = ((p * 23u) % 9u == 0) ? 0.24f : 0.0f;
+            float grey = (deckTimber[0] + deckTimber[1] + deckTimber[2]) / 3.0f;
+            const float color[3] = {
+                shade * (deckTimber[0] * (1.0f - silver) + grey * 1.05f * silver),
+                shade * (deckTimber[1] * (1.0f - silver) + grey * 1.02f * silver),
+                shade * (deckTimber[2] * (1.0f - silver) + grey * 0.98f * silver),
+            };
             mbBridgeSegment(mb,
                             0.0f,
                             z0,
@@ -1583,26 +1597,43 @@ namespace game {
                                       const char* part,
                                       u32 width,
                                       u32 height,
-                                      const std::vector<u8>& rgba) {
+                                      const std::vector<u8>& rgba,
+                                      bool nonColor = false) {
         if (rgba.empty() || width == 0 || height == 0) return NO_PROPS_TEX;
         if (rgba.size() != static_cast<size_t>(width) * static_cast<size_t>(height) * 4u)
             return NO_PROPS_TEX;
         utils::String name = {};
         utils::stringPrintf(&name, "proctree/%s/%u/%s", species, seed, part);
-        engine::Texture* texture =
-            engine::createTextureFromRgba(name.data, rgba.data(), width, height, false);
+        engine::Texture* texture = engine::createTextureFromRgba(name.data,
+                                                                 rgba.data(),
+                                                                 width,
+                                                                 height,
+                                                                 nonColor);
         utils::stringDestroy(&name);
         return texture && texture->id >= 0 ? static_cast<u32>(texture->id) : NO_PROPS_TEX;
     }
 
-    // A tileable wood map with longitudinal fibre, irregular growth rings and
-    // a subtle warm tint.  The bridge's authored part colours still multiply
-    // the texture through PROPS_VARIANT_FLAG_VERTEX_COLOR.
-    static void createBridgeTexture(u32* outWood) {
-        const u32 size = 256;
-        std::vector<u8> wood(static_cast<size_t>(size) * size * 4u);
+    // Tileable weathered-timber PBR set for the bridge.  U follows the grain,
+    // V crosses it.  Asymmetric latewood growth rings are warped by fBm and
+    // deflected around knots, with anisotropic fibres, vessel pores, sun
+    // bleaching and longitudinal checks.  The height field of the same
+    // features drives a tangent-space normal map; roughness rides in alpha.
+    // The bridge's authored part colours still multiply the albedo through
+    // PROPS_VARIANT_FLAG_VERTEX_COLOR.
+    static void createBridgeTexture(u32* outWood, u32* outNormalRough) {
+        const u32 size = 512;
         const float invSize = 1.0f / static_cast<float>(size);
         const float tau = 2.0f * static_cast<float>(M_PI);
+        std::vector<u8> wood(static_cast<size_t>(size) * size * 4u);
+        std::vector<u8> normalRough(static_cast<size_t>(size) * size * 4u);
+        std::vector<float> height(static_cast<size_t>(size) * size);
+        std::vector<float> roughness(static_cast<size_t>(size) * size);
+
+        auto clamp01 = [](float x) { return fmaxf(0.0f, fminf(1.0f, x)); };
+        auto smoothStep = [&clamp01](float e0, float e1, float x) {
+            float t = clamp01((x - e0) / (e1 - e0));
+            return t * t * (3.0f - 2.0f * t);
+        };
         auto hash = [](i32 x, i32 y, u32 seed) {
             u32 h = static_cast<u32>(x) * 374761393u +
                     static_cast<u32>(y) * 668265263u + seed * 1442695041u;
@@ -1614,11 +1645,16 @@ namespace game {
             i32 wrapped = value % period;
             return wrapped < 0 ? wrapped + period : wrapped;
         };
+        auto wrapDelta = [](float d) {
+            d = fmodf(d + 0.5f, 1.0f);
+            if (d < 0.0f) d += 1.0f;
+            return d - 0.5f;
+        };
         auto noise = [&hash, &wrap](float x, float y, i32 periodX, i32 periodY, u32 seed) {
             i32 x0 = static_cast<i32>(floorf(x));
             i32 y0 = static_cast<i32>(floorf(y));
-            float tx = x - floorf(x);
-            float ty = y - floorf(y);
+            float tx = x - static_cast<float>(x0);
+            float ty = y - static_cast<float>(y0);
             tx = tx * tx * (3.0f - 2.0f * tx);
             ty = ty * ty * (3.0f - 2.0f * ty);
             float a = hash(wrap(x0, periodX), wrap(y0, periodY), seed);
@@ -1629,32 +1665,188 @@ namespace game {
             float cd = c + (d - c) * tx;
             return ab + (cd - ab) * ty;
         };
+        auto fbm = [&noise](float u, float v, i32 px, i32 py, u32 seed, i32 octaves) {
+            float sum = 0.0f, amp = 0.5f, norm = 0.0f;
+            for (i32 o = 0; o < octaves; o++) {
+                i32 periodX = px << o;
+                i32 periodY = py << o;
+                sum += amp * noise(u * periodX, v * periodY, periodX, periodY,
+                                   seed + static_cast<u32>(o) * 101u);
+                norm += amp;
+                amp *= 0.5f;
+            }
+            return sum / norm;
+        };
+
+        struct Knot {
+            float u, v, ru, rv, depth;
+        };
+        static const Knot kKnots[] = {
+            {0.21f, 0.29f, 0.030f, 0.028f, 1.0f},
+            {0.68f, 0.78f, 0.026f, 0.024f, 0.95f},
+            {0.44f, 0.61f, 0.021f, 0.019f, 0.85f},
+            {0.88f, 0.42f, 0.034f, 0.031f, 1.0f},
+            {0.08f, 0.87f, 0.019f, 0.018f, 0.8f},
+        };
+        struct Check {
+            float u, v, len, width;
+        };
+        static const Check kChecks[] = {
+            {0.12f, 0.47f, 0.24f, 0.0045f},
+            {0.53f, 0.11f, 0.30f, 0.0038f},
+            {0.78f, 0.62f, 0.22f, 0.0048f},
+            {0.35f, 0.91f, 0.26f, 0.0040f},
+            {0.92f, 0.30f, 0.20f, 0.0036f},
+            {0.30f, 0.15f, 0.18f, 0.0032f},
+            {0.61f, 0.51f, 0.28f, 0.0042f},
+        };
+
         for (u32 y = 0; y < size; y++) {
             float v = static_cast<float>(y) * invSize;
             for (u32 x = 0; x < size; x++) {
                 float u = static_cast<float>(x) * invSize;
-                float broad = noise(u * 2.0f, v * 2.0f, 2, 2, 0x41u);
-                float warp = (noise(u * 3.0f, v * 3.0f, 3, 3, 0x42u) - 0.5f) * 0.12f +
-                             (noise(u * 6.0f, v * 6.0f, 6, 6, 0x43u) - 0.5f) * 0.04f;
-                float warpedV = v + warp * 0.35f;
-                float phase = v * 7.0f + warp + (broad - 0.5f) * 0.20f;
-                float ring = powf(0.5f + 0.5f * cosf(phase * tau), 8.0f);
-                float grain = noise(u * 3.0f, warpedV * 48.0f, 3, 48, 0x44u);
-                float fine = noise(u * 12.0f, warpedV * 128.0f, 12, 128, 0x45u);
-                float fibre = noise(u * 2.0f, warpedV * 80.0f, 2, 80, 0x46u);
-                float woodShade = 0.80f + 0.20f * (grain - 0.5f) +
-                                  0.18f * (fine - 0.5f) + 0.12f * (fibre - 0.5f) +
-                                  0.05f * (broad - 0.5f) - 0.06f * ring;
-                woodShade = fmaxf(0.38f, fminf(1.0f, woodShade));
+                float broad = fbm(u, v, 2, 2, 0x41u, 3);
+                float mottle = fbm(u, v, 2, 3, 0x91u, 3);
+                float warpLow = fbm(u, v, 2, 2, 0x42u, 3) - 0.5f;
+                // Gentle cathedral arcs from the flat-sawn cut across the log.
+                float cathedral = sinf(u * tau + broad * 2.0f) * 0.004f;
+
+                float knotBend = 0.0f;
+                float knotCore = 0.0f;
+                float knotRing = 0.0f;
+                float knotCheck = 0.0f;
+                float knotRim = 0.0f;
+                for (const Knot& k : kKnots) {
+                    float du = wrapDelta(u - k.u);
+                    float dv = wrapDelta(v - k.v);
+                    float nu = du / k.ru;
+                    float nv = dv / k.rv;
+                    float halo = expf(-(nu * nu + nv * nv) * 0.32f);
+                    // Grain streamlines bow outward around the knot eye.
+                    knotBend += (dv / (fabsf(dv) + k.rv * 0.25f)) * halo * k.rv * 1.3f;
+                    float dist = sqrtf(nu * nu + nv * nv);
+                    float core = smoothStep(1.02f, 0.62f, dist) * k.depth;
+                    knotCore = fmaxf(knotCore, core);
+                    knotRim = fmaxf(knotRim,
+                                    smoothStep(1.18f, 1.02f, dist) *
+                                    smoothStep(0.82f, 1.00f, dist) * k.depth);
+                    float haloRing = smoothStep(1.95f, 0.95f, dist) * k.depth;
+                    knotRing = fmaxf(knotRing,
+                                     haloRing * (0.5f + 0.5f * cosf(dist * 19.0f + warpLow * 3.0f)));
+                    // Thin radial check running out of the knot along the grain.
+                    knotCheck = fmaxf(knotCheck,
+                                      smoothStep(2.0f, 1.0f, dist) *
+                                      smoothStep(k.rv * 0.10f, 0.0f, fabsf(dv)));
+                }
+                float vGrain = v + cathedral + knotBend + warpLow * 0.014f;
+
+                // Asymmetric earlywood / latewood bands with per-ring width jitter.
+                float ringPhase = vGrain * 24.0f + (broad - 0.5f) * 0.55f;
+                float ringIdx = floorf(ringPhase);
+                float phase = ringPhase - ringIdx;
+                float jitter = hash(0, static_cast<i32>(ringIdx), 0x77u);
+                float late = smoothStep(0.62f - 0.16f * jitter, 0.90f - 0.08f * jitter, phase) *
+                             (1.0f - smoothStep(0.95f, 1.0f, phase));
+                late += smoothStep(0.30f, 0.42f, phase) * 0.12f;
+                float latewood = clamp01(late);
+
+                // Continuous warped fibre lines (phase-driven rather than a
+                // high-frequency lattice, which would hatch against the warp).
+                float flowWarp = (fbm(u, v, 3, 6, 0x404u, 2) - 0.5f) * 1.6f;
+                float fibreAmp = smoothStep(0.28f, 0.78f, fbm(u, v, 2, 8, 0x505u, 2));
+                float fibre = (0.5f + 0.5f * sinf((vGrain * 72.0f + flowWarp) * tau) - 0.5f) *
+                              fibreAmp + 0.5f;
+                float midGrain = (0.5f + 0.5f * sinf((vGrain * 40.0f + flowWarp * 0.6f) * tau) - 0.5f) *
+                                 fibreAmp + 0.5f;
+                float fine = 0.5f + 0.5f * sinf((vGrain * 156.0f + flowWarp * 1.7f +
+                                                 broad * 3.0f) * tau);
+                float poreWave = 0.5f + 0.5f * sinf((vGrain * 110.0f + flowWarp * 1.3f) * tau);
+                float poreMask = smoothStep(0.58f, 0.82f, fbm(u, v, 3, 6, 0x606u, 2));
+                float pore = smoothStep(0.84f, 0.98f, poreWave) * poreMask;
+                float streak = smoothStep(0.82f, 0.98f,
+                                          0.5f + 0.5f * sinf((vGrain * 48.0f + flowWarp * 0.8f) * tau)) *
+                               smoothStep(0.40f, 0.75f, mottle);
+
+                float crack = knotCheck * 0.85f;
+                for (const Check& c : kChecks) {
+                    float taper = smoothStep(c.len, c.len * 0.20f,
+                                             fabsf(wrapDelta(u - c.u)));
+                    if (taper <= 0.0f) continue;
+                    float wobble = (noise(u * 6.0f, c.v * 37.0f, 6, 8, 0x707u) - 0.5f) * 0.012f;
+                    float dv = fabsf(wrapDelta(v - (c.v + wobble)));
+                    float width = c.width * (0.35f + 0.65f * taper);
+                    crack = fmaxf(crack, taper * smoothStep(width, 0.0f, dv));
+                }
+                float weather = smoothStep(0.52f, 0.86f, fbm(u, v, 2, 6, 0x808u, 3));
+
+                float tone = 0.90f - 0.18f * latewood
+                                   - 0.20f * (mottle - 0.5f)
+                                   - 0.12f * (fibre - 0.5f)
+                                   - 0.08f * (midGrain - 0.5f)
+                                   - 0.06f * (fine - 0.5f)
+                                   - 0.10f * pore
+                                   - 0.10f * streak
+                                   - 0.68f * crack
+                                   - 0.58f * knotCore
+                                   - 0.32f * knotRim
+                                   - 0.24f * knotRing
+                                   + 0.02f * weather;
+                tone = fmaxf(0.08f, fminf(1.0f, tone));
+                float r = 0.99f - 0.10f * latewood - 0.04f * weather;
+                float g = 0.95f - 0.15f * latewood - 0.01f * weather;
+                float b = 0.89f - 0.20f * latewood + 0.04f * weather;
+                r *= tone;
+                g *= tone;
+                b *= tone;
+                float knotBlend = fmaxf(0.0f, fminf(0.92f, knotCore * 0.92f));
+                r += (0.24f - r) * knotBlend;
+                g += (0.15f - g) * knotBlend;
+                b += (0.09f - b) * knotBlend;
+                float crackBlend = fmaxf(0.0f, fminf(0.94f, crack * 0.94f));
+                r += (0.07f - r) * crackBlend;
+                g += (0.05f - g) * crackBlend;
+                b += (0.035f - b) * crackBlend;
+
                 size_t i = (static_cast<size_t>(y) * size + x) * 4u;
-                u8 woodValue = static_cast<u8>(woodShade * 255.0f);
-                wood[i] = woodValue;
-                wood[i + 1] = static_cast<u8>(static_cast<float>(woodValue) * 0.97f);
-                wood[i + 2] = static_cast<u8>(static_cast<float>(woodValue) * 0.90f);
+                wood[i]     = static_cast<u8>(clamp01(r) * 255.0f);
+                wood[i + 1] = static_cast<u8>(clamp01(g) * 255.0f);
+                wood[i + 2] = static_cast<u8>(clamp01(b) * 255.0f);
                 wood[i + 3] = 255;
+
+                size_t p = static_cast<size_t>(y) * size + x;
+                height[p] = 0.06f * latewood - 0.01f * (1.0f - latewood) +
+                            0.035f * (fibre - 0.5f) + 0.012f * (fine - 0.5f) -
+                            0.05f * pore - 0.03f * streak - 0.70f * crack +
+                            0.18f * knotCore - 0.04f * knotRing;
+                roughness[p] = fmaxf(0.58f, fminf(0.98f,
+                    0.90f - 0.13f * latewood - 0.10f * knotCore +
+                    0.08f * crack + 0.04f * (fibre - 0.5f) + 0.05f * weather));
             }
         }
+
+        for (u32 y = 0; y < size; y++) {
+            for (u32 x = 0; x < size; x++) {
+                float hL = height[static_cast<size_t>(y) * size + wrap(static_cast<i32>(x) - 1, size)];
+                float hR = height[static_cast<size_t>(y) * size + wrap(static_cast<i32>(x) + 1, size)];
+                float hU = height[static_cast<size_t>(wrap(static_cast<i32>(y) - 1, size)) * size + x];
+                float hD = height[static_cast<size_t>(wrap(static_cast<i32>(y) + 1, size)) * size + x];
+                // Relief runs mainly across the grain (V); keep the along-grain
+                // slope gentle so the normal map does not turn into ridges.
+                float nx = -(hR - hL) * 0.30f;
+                float ny = -(hD - hU) * 1.05f;
+                float invLen = 1.0f / sqrtf(nx * nx + ny * ny + 1.0f);
+                size_t i = (static_cast<size_t>(y) * size + x) * 4u;
+                normalRough[i]     = static_cast<u8>((nx * invLen * 0.5f + 0.5f) * 255.0f);
+                normalRough[i + 1] = static_cast<u8>((ny * invLen * 0.5f + 0.5f) * 255.0f);
+                normalRough[i + 2] = static_cast<u8>((invLen * 0.5f + 0.5f) * 255.0f);
+                normalRough[i + 3] = static_cast<u8>(
+                    roughness[static_cast<size_t>(y) * size + x] * 255.0f);
+            }
+        }
+
         *outWood = createGeneratedTexture("bridge", 0, "wood", size, size, wood);
+        *outNormalRough =
+            createGeneratedTexture("bridge", 0, "normal_rough", size, size, normalRough, true);
     }
 
     // ── Variant disk cache ─────────────────────────────────────────────────────
@@ -2200,7 +2392,8 @@ namespace game {
         std::vector<PropGeneratedVariant> generated;
         generatePropVariants(generated);
         u32 bridgeWoodTex = NO_PROPS_TEX;
-        createBridgeTexture(&bridgeWoodTex);
+        u32 bridgeNormalTex = NO_PROPS_TEX;
+        createBridgeTexture(&bridgeWoodTex, &bridgeNormalTex);
         g_runtimeTextured[AZGAAR_PROP_BRIDGE] = bridgeWoodTex != NO_PROPS_TEX;
 
         MeshBuilder builders[AZGAAR_PROP_COUNT][kMaxVariants];
@@ -2386,6 +2579,8 @@ namespace game {
                 vr->mineralMetal   = 0.0f;
                 vr->mineralRough   = 0.0f;
                 vr->cullDistance   = propsCullDist(s);
+                vr->detailNormalTex =
+                    s == AZGAAR_PROP_BRIDGE ? bridgeNormalTex : NO_PROPS_TEX;
                 u32 mineralFlags = 0;
                 propsMineralMaterial(s,
                                      v,

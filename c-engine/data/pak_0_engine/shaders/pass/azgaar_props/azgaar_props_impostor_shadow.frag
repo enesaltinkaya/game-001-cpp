@@ -37,6 +37,7 @@ layout(push_constant) uniform PropPush {
     uint  impostorCutoffMilli;
     uint  impostorDitherMilli;
     float cullDistance;
+    uint  detailNormalTex;
 } pc;
 
 layout(location = 7) flat in vec2 inLodRange;

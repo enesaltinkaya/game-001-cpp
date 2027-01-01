@@ -32,6 +32,7 @@ layout(push_constant) uniform PropPush {
     uint  impostorCutoffMilli; // coverage cutout threshold, /1000
     uint  impostorDitherMilli; // dither width around the cutoff, /1000
     float cullDistance;        // opacity reaches zero at this XZ distance
+    uint  detailNormalTex;     // tangent-space normal (rgb) + roughness (a), 0xFFFFFFFF = none
 } pc;
 
 // Direction from the variant pivot toward the camera for one baked tile.

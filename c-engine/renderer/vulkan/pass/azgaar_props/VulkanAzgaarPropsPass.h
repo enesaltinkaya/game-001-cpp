@@ -116,6 +116,10 @@ typedef struct PropVariantRange {
     // opacity to zero over the final portion of this range, before the cull
     // stage removes the instance.
     float cullDistance;
+    // Optional tangent-space normal+roughness detail map (alpha = roughness),
+    // sampled on the mesh path when the material has fine surface relief.
+    // NO_PROPS_TEX (= 0xFFFFFFFF) disables it.
+    u32   detailNormalTex;
 } PropVariantRange;
 
 // Within a tile's instance array, instances are grouped by (species, variant).

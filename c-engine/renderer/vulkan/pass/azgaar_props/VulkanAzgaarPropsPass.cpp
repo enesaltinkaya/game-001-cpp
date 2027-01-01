@@ -46,8 +46,9 @@ typedef struct PropPushConstants {
     u32   impostorCutoffMilli; // coverage cutout threshold, /1000
     u32   impostorDitherMilli; // dither width around the cutoff, /1000
     float cullDistance;        // opacity reaches zero at this XZ distance
+    u32   detailNormalTex;     // tangent-space normal (rgb) + roughness (a), 0xFFFFFFFF = none
 } PropPushConstants;
-static_assert(sizeof(PropPushConstants) == 104, "PropPushConstants must be 104 bytes");
+static_assert(sizeof(PropPushConstants) == 108, "PropPushConstants must be 108 bytes");
 
 // PropVariantRange.lodRole values; keep in sync with PROPS_LOD_ROLE_* in
 // globalset.shader.
@@ -88,6 +89,7 @@ static PropPushConstants propsPushFromVariant(const PropVariantRange* v, float l
     pc.impostorCutoffMilli = 500;
     pc.impostorDitherMilli = 0;
     pc.cullDistance        = v->cullDistance;
+    pc.detailNormalTex     = v->detailNormalTex;
     return pc;
 }
 

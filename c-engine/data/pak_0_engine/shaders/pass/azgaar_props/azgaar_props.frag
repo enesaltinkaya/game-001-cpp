@@ -154,6 +154,7 @@ void main() {
     vec3 albedo;
     vec3 N;
     float impostorRoughness = 0.9;
+    float woodRoughness = 0.9;
     // 1 for tintable foliage (white vertex colour), 0 for non-tintable parts.
     // The mask also selects the unflipped relight normal for tree leaf cards,
     // matching the impostor bake (azgaar_impostor_bake.frag keeps authored
@@ -349,6 +350,33 @@ void main() {
         // back faces, which breaks normal-based consumers (decal GROUND_ONLY
         // check, SSR, ...).
         if (!gl_FrontFacing) N = -N;
+
+        // Timber detail (species 26 = bridge): tangent-space normal and
+        // roughness from the tileable wood map.  The cotangent frame comes
+        // from screen-space UV/position derivatives, so every box face follows
+        // its own grain axis without authored tangents.
+        if (inSpecies == 26u && pc.detailNormalTex != 0xFFFFFFFFu) {
+            vec4 nr = texture(sampler2D(textures[nonuniformEXT(pc.detailNormalTex)],
+                                        samplers[SAMPLER_LINEAR]), cutUV);
+            float upFacing = smoothstep(0.55, 0.95, N.y);
+            vec3 mapN = normalize(nr.xyz * 2.0 - 1.0);
+            vec3 dp1 = dFdx(inWorldPos);
+            vec3 dp2 = dFdy(inWorldPos);
+            vec2 duv1 = dFdx(cutUV);
+            vec2 duv2 = dFdy(cutUV);
+            vec3 dp2perp = cross(dp2, N);
+            vec3 dp1perp = cross(N, dp1);
+            vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+            vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+            float invMax = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-10);
+            N = normalize(mat3(T * invMax, B * invMax, N) * mapN);
+            woodRoughness = clamp(nr.a, 0.5, 0.99);
+            // Sun-bleached horizontal deck / rail tops silver slightly while
+            // shaded vertical members keep the warm oiled timber hue.
+            float luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+            vec3 weathered = mix(albedo, vec3(luma * 1.04, luma * 1.08, luma * 1.12), 0.28);
+            albedo = mix(albedo, weathered, upFacing * 0.22);
+        }
     }
     // Thin double-sided vegetation (grass cards, reed blades, palm fronds,
     // flower heads — species 0/6/9/12, see AzgaarPropSpecies in
@@ -540,6 +568,26 @@ void main() {
     vec3 color = indirectDiffuse + directDiffuse +
                  (mineralIndirectSpec + mineralDirectSpec) * shadowDarkFactor;
 
+    // Weathered bridge timber has a broad low-gloss sheen on worn latewood
+    // ridges; vegetation and minerals use their own material branches.
+    if (inSpecies == 26u && !isImpostor) {
+        const vec3 woodF0 = vec3(0.04);
+        float NdotV = max(dot(N, V), 0.001);
+        vec3 H = normalize(V + sunDir);
+        float D = DistributionGGX(N, H, woodRoughness);
+        float G = GeometrySmith(N, V, sunDir, woodRoughness);
+        vec3 F = fresnelSchlick(max(dot(H, V), 0.0), woodF0);
+        vec3 woodSpec = (D * G * F) / (4.0 * NdotV * max(NdotL, 0.001) + 0.0001)
+                      * sunColor * NdotL * shadow * 0.35;
+        if (sceneBuffer.ibl.enabled != 0u && sceneBuffer.ibl.environmentMapIndex != 0u) {
+            vec3 Fenv = fresnelSchlickRoughness(NdotV, woodF0, woodRoughness);
+            vec3 env = sampleEnvironment(reflect(-V, N),
+                                         woodRoughness * sceneBuffer.ibl.environmentMapMaxLod);
+            woodSpec += env * Fenv * sceneBuffer.ibl.intensity * 0.14 * shadowDarkFactor;
+        }
+        color += woodSpec;
+    }
+
     // Forward+ point/spot lights: Lambert-only accumulation (vegetation is
     // matte, so the specular GGX term is skipped).  Same light-grid source
     // as the terrain / scene passes, so a torch near some trees reads as
@@ -553,7 +601,8 @@ void main() {
     // look's roughness/metalness so SSR and the composite see them.  alphaMask
     // = 1 because leaf/flower textures are alpha-masked (FSR reactive mask).
     outMaterial = vec4(isMineral ? mineralRoughness
-                                 : (isImpostor ? clamp(impostorRoughness, 0.04, 1.0) : 0.9),
+                                 : (isImpostor ? clamp(impostorRoughness, 0.04, 1.0)
+                                               : (inSpecies == 26u ? woodRoughness : 0.9)),
                        isMineral ? mineralMetallic : 0.0,
                        1.0, 0.0);  // .a = ground flag: props (grass/trees) are not ground, so GROUND_ONLY decals don't paint onto canopies
     outAlbedo   = vec4(albedo, 0.0);

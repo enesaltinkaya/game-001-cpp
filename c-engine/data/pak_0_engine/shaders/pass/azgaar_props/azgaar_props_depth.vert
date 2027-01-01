@@ -48,6 +48,7 @@ layout(push_constant) uniform PropPush {
     uint  impostorCutoffMilli;
     uint  impostorDitherMilli;
     float cullDistance;
+    uint  detailNormalTex;
 } pc;
 
 layout(location = 0) out vec4 outClipCurrent;
