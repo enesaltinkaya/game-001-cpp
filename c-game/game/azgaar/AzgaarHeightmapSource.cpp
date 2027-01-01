@@ -110,6 +110,52 @@ static float azgaarHeightmapNaturalHeightCallback(void* userData, float wx, floa
     return azgaarHeightmapNaturalHeight((AzgaarHeightmapSource*)userData, wx, wz);
 }
 
+// Lake / sea bed carve.  Water is rendered as a flat plane at sea level, but
+// the FMG height field only shelves gently below it and the detail noise ponds
+// lowlands just under it, so the player can wade straight through lakes and
+// shore shelves.  Carve a bank like the river channels: within
+// kWaterBankFalloffM of the waterline the bed drops to kWaterBedDepthM below
+// sea level, and any shallower seabed further out is flattened to that bed.
+// Dry land is never touched and deeper natural seabed is never raised.
+//
+// The distance to the waterline is estimated from the local natural-height
+// gradient: d = (seaLevel - y) / |grad y|.  That is exact for a locally linear
+// shore and saturates at the full bed depth wherever the shore is farther than
+// the falloff, so flat pond bottoms become properly deep too.  The gradient
+// uses the FULL natural height (detail noise included): pond shorelines are
+// shaped by that noise, not by the smooth FMG field.  Everything stays a pure
+// function of (world, wx, wz), so tiles regenerate bit-identically.
+static const float kWaterBedDepthM   = 4.0f;
+static const float kWaterBankFalloffM = 16.0f;
+
+static float azgaarWaterCarveHeight(const AzgaarHeightmapSource* src,
+                                    float wx, float wz, float naturalY) {
+    const AzgaarWorld* world = src->world;
+    if (!world) return naturalY;
+    const float seaLevel = azgaarSeaLevelMeters(world);
+    if (naturalY >= seaLevel) return naturalY;                      // dry land
+    if (naturalY <= seaLevel - kWaterBedDepthM) return naturalY;    // already deep
+
+    const float s = 6.0f;  // >= one height lattice cell, so the bank resolves
+    const float yxp = azgaarHeightmapNaturalHeight(src, wx + s, wz);
+    const float yxm = azgaarHeightmapNaturalHeight(src, wx - s, wz);
+    const float yzp = azgaarHeightmapNaturalHeight(src, wx, wz + s);
+    const float yzm = azgaarHeightmapNaturalHeight(src, wx, wz - s);
+    const float gx = (yxp - yxm) / (2.0f * s);
+    const float gz = (yzp - yzm) / (2.0f * s);
+    const float g2 = gx * gx + gz * gz;
+
+    float d = kWaterBankFalloffM;  // flat spot: treat as far from any shore
+    if (g2 > 1e-10f) {
+        d = (seaLevel - naturalY) / sqrtf(g2);
+        if (d < 0.0f) d = 0.0f;
+    }
+    float t = d / kWaterBankFalloffM;
+    if (t > 1.0f) t = 1.0f;
+    const float bed = seaLevel - kWaterBedDepthM * (t * t * (3.0f - 2.0f * t));
+    return fminf(naturalY, bed);
+}
+
 static float azgaarHeightmapHeightAt(void* userData, float wx, float wz) {
     AzgaarHeightmapSource* src = (AzgaarHeightmapSource*)userData;
     const AzgaarWorld* world   = src->world;
@@ -120,7 +166,10 @@ static float azgaarHeightmapHeightAt(void* userData, float wx, float wz) {
     float meters = azgaarRiverCarveHeight(world, wx, wz, naturalY);
     float riverCarve = naturalY - meters;
     meters += azgaarRiverBedDetail(src, wx, wz, riverCarve);
-    return meters;
+
+    // Lakes / sea: carve a real bed last.  It only lowers terrain, so river
+    // channels on dry land (clamped above sea level) are unaffected.
+    return azgaarWaterCarveHeight(src, wx, wz, meters);
 }
 
 float azgaarHeightmapRenderHeightAt(void* userData, float wx, float wz) {
