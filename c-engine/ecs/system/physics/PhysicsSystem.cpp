@@ -1,3 +1,7 @@
+#include <atomic>
+
+#include "ecs/system/heightmap/HeightmapTerrain.h"
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wgnu-anonymous-struct"
 #include "cglm/git/include/cglm/types-struct.h"
@@ -33,10 +37,10 @@ static JoltActiveTransform activeTransforms[MAX_ACTIVE_TRANSFORMS];
 // Consumers that create/destroy Jolt bodies outside the ECS (e.g. the
 // heightmap terrain's streaming heightfields) check this so they never touch
 // a destroyed world.
-static bool joltActive = false;
+static std::atomic<bool> joltActive{false};
 
 bool physicsSystemJoltActive(void) {
-    return joltActive;
+    return joltActive.load();
 }
 
 void PhysicsSystem::added() {
@@ -46,6 +50,7 @@ void PhysicsSystem::added() {
 
 void PhysicsSystem::removed() {
     joltActive = false;
+    heightmapTerrainPhysicsShutdown();
     joltDestroy();
 }
 

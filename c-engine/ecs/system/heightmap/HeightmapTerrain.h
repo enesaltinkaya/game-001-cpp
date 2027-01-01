@@ -72,6 +72,10 @@ struct HeightmapTile {
     // Phase 3: Jolt heightfield body.
     void* physicsData;
 
+    // Retired tiles stay allocated until their generation/physics jobs finish.
+    bool retired = false;
+    u32 physicsInFlight = 0;
+
     u64 lruStamp;
 };
 
@@ -79,10 +83,12 @@ struct HeightmapTerrain {
     HeightmapSource source;        // vtable + userData (copied at init)
     float tileSizeMeters;
     u32   windowSize;              // tiles per side (forced odd)
-    std::vector<HeightmapTile*> tiles;   // resident tiles
+    std::vector<HeightmapTile*> tiles;   // active window tiles
+    std::vector<HeightmapTile*> retiredTiles; // awaiting async physics retirement
     u64  lruCounter;
     u32  tilesReady;               // tiles in HEIGHTMAP_TILE_READY
     u32  inFlight;                 // builder jobs currently executing (this ht)
+    u32  physicsInFlight = 0;      // queued/running Jolt jobs for this instance
     bool registered;               // builder may process jobs for this instance
     u32  seamFailures;             // cumulative border-mismatch warnings
     u64  generatedTiles;           // lifetime counter (this instance)
@@ -114,6 +120,10 @@ void heightmapTerrainInit(HeightmapTerrain* ht,
 // Free all resident tile data. The component struct itself is owned by the
 // scene sparse set and survives (e.g. until the scene is destroyed).
 void heightmapTerrainDestroyData(HeightmapTerrain* ht);
+
+// Stop and drain the process-wide Jolt streaming worker. Called before
+// joltDestroy() so no worker can access the physics world during teardown.
+void heightmapTerrainPhysicsShutdown(void);
 
 // Set/clear (NULL) the globally active instance, used by the engine system
 // and by O(1) consumers (renderer backend, physics, game systems).

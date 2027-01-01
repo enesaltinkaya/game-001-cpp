@@ -7,19 +7,21 @@
 #include "ecs/system/physics/PhysicsSystem.h"
 #include "thread/Thread.h"
 
+#include <atomic>
+#include <cassert>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+
 /*
  * Threading model
  * ---------------
- * One process-wide builder worker consumes a global job queue
- * (HeightmapTerrain* + tile coords).  `heightmapLock` protects:
- *   - the job queue,
- *   - every HeightmapTerrain's tile table and tile state transitions,
- *   - the registered/inFlight bookkeeping.
- * The heavy grid generation runs with the lock released; the builder only
- * re-locks to publish (or discard) the grids.  Grid memory of a published
- * tile is freed exclusively by the main thread (eviction / destroyData),
- * and destroyData drains inFlight before freeing anything, so no other
- * locking is needed to read a READY grid.
+ * One process-wide builder worker consumes a global grid-generation queue,
+ * and a second worker executes all Jolt heightfield calls. `heightmapLock`
+ * protects tile tables, state transitions, and generation/physics bookkeeping.
+ * Heavy work runs with the lock released. Retired tiles stay allocated until
+ * their generation and physics counters drain; published grids are immutable
+ * while a physics job holds them, so no 512^2 copy is needed on the main thread.
  */
 
 namespace engine {
@@ -30,13 +32,38 @@ struct HeightmapJob {
 
 static HeightmapTerrain* activeHeightmapTerrain = nullptr;
 static u64 heightmapReadyCounter = 0; // global; bumped per READY publish
+static const bool heightmapHitchDebug = getenv("ENGINE_HITCH_DEBUG") != nullptr;
+
+enum class HeightmapPhysicsOperation {
+    Create,
+    Destroy,
+};
+
+struct HeightmapPhysicsJob {
+    HeightmapTerrain* ht;
+    HeightmapTile* tile;
+    HeightmapPhysicsOperation operation;
+};
 
 static utils::Thread heightmapLock = {.mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER};
 static utils::Thread* buildWorker  = nullptr;
 static bool workerStarted   = false;
 static std::vector<HeightmapJob> buildQueue;
 
+static std::mutex physicsQueueMutex;
+static std::condition_variable physicsQueueCond;
+static std::deque<HeightmapPhysicsJob> physicsQueue;
+static utils::Thread* physicsWorker = nullptr;
+static bool physicsWorkerRunning = false;
+static std::atomic<bool> physicsWorkerStopRequested{false};
+static std::vector<HeightmapTerrain*> heightmapInstances;
+
 static void* heightmapBuildThreadMain(void* userData);
+static void* heightmapPhysicsThreadMain(void* userData);
+static bool heightmapTerrainQueuePhysicsJobLocked(HeightmapTerrain* ht,
+                                                  HeightmapTile* tile,
+                                                  HeightmapPhysicsOperation operation);
+static void heightmapTerrainReclaimRetiredTilesLocked(HeightmapTerrain* ht);
 
 void heightmapTerrainSetActive(HeightmapTerrain* ht) {
     activeHeightmapTerrain = ht;
@@ -85,6 +112,8 @@ static HeightmapTile* heightmapTerrainCreateTile(HeightmapTerrain* ht, i32 tileX
         .readyStamp     = 0,
         .gpuData        = nullptr,
         .physicsData    = nullptr,
+        .retired        = false,
+        .physicsInFlight = 0,
         .lruStamp       = 0,
     };
     ht->tiles.push_back(tile);
@@ -92,18 +121,11 @@ static HeightmapTile* heightmapTerrainCreateTile(HeightmapTerrain* ht, i32 tileX
 }
 
 static void heightmapTerrainFreeTile(HeightmapTile* tile) {
-    // Phase 2 hook: destroy GPU textures; phase 3 hook: destroy the Jolt
-    // heightfield body before freeing the tile. Main thread only.
-    //
-    // The body is freed UNCONDITIONALLY (not gated on physicsSystemJoltActive):
-    // joltHeightMapDestroy is safe when the Jolt world is already gone (it
-    // null-checks joltSystem and just deletes the wrapper). Gating on the
-    // active flag leaked every body, because the physics system is removed
-    // before the heightmap terrain is destroyed at shutdown.
-    if (tile->physicsData) {
-        joltHeightMapDestroy(reinterpret_cast<JoltHeightMap*>(tile->physicsData));
-        tile->physicsData = nullptr;
-    }
+    // Jolt bodies are destroyed by the physics worker. CPU tiles are freed only
+    // after generation and physics retirement have both completed.
+    assert(tile->state != HEIGHTMAP_TILE_GENERATING);
+    assert(tile->physicsInFlight == 0);
+    assert(tile->physicsData == nullptr);
     delete tile;
 }
 
@@ -323,7 +345,7 @@ static void heightmapTerrainQueueJobLocked(HeightmapTerrain* ht, HeightmapTile* 
         workerStarted = true;
         buildWorker   = utils::threadNew(heightmapBuildThreadMain, nullptr);
     }
-    utils::threadSignal(&heightmapLock);
+    pthread_cond_broadcast(&heightmapLock.cond);
 }
 
 static void* heightmapBuildThreadMain(void* _) {
@@ -357,7 +379,8 @@ static void* heightmapBuildThreadMain(void* _) {
 
         utils::threadLock(&heightmapLock);
         ht->inFlight--;
-        bool published = (tile->state == HEIGHTMAP_TILE_GENERATING);
+        bool published = (tile->state == HEIGHTMAP_TILE_GENERATING &&
+                          !tile->retired && ht->registered);
         if (published) {
             tile->state        = HEIGHTMAP_TILE_READY;
             tile->readyStamp   = ++heightmapReadyCounter;
@@ -370,6 +393,7 @@ static void* heightmapBuildThreadMain(void* _) {
             tile->physicsHeights.clear();
             tile->state          = HEIGHTMAP_TILE_EMPTY;
         }
+        pthread_cond_broadcast(&heightmapLock.cond);
         u32 ready           = ht->tilesReady;
         u32 resident        = static_cast<u32>(static_cast<i32>(ht->tiles.size()));
         u32 window          = ht->windowSize;
@@ -414,6 +438,8 @@ void heightmapTerrainUpdateWindow(HeightmapTerrain* ht, float anchorX, float anc
 
     utils::threadLock(&heightmapLock);
 
+    heightmapTerrainReclaimRetiredTilesLocked(ht);
+
     // Mark the window and create missing tiles.
     for (i32 z = cz - half; z <= cz + half; ++z) {
         for (i32 x = cx - half; x <= cx + half; ++x) {
@@ -457,19 +483,32 @@ void heightmapTerrainUpdateWindow(HeightmapTerrain* ht, float anchorX, float anc
         }
     }
 
-    // Evict everything outside the window. GENERATING tiles stay resident
-    // until the builder finishes (it may hold their buffers); they are
-    // evicted by the next update.
+    // Evict everything outside the window. Tiles with generation or Jolt work
+    // remain in retiredTiles until that work completes; a tile which re-enters
+    // the window gets a fresh active tile instead of reusing a retiring one.
     for (i32 i = static_cast<i32>(static_cast<i32>(ht->tiles.size())) - 1; i >= 0; --i) {
         HeightmapTile* tile = ht->tiles[i];
         if (tile->inWindow) {
             tile->inWindow = false;
             continue;
         }
-        if (tile->state == HEIGHTMAP_TILE_GENERATING) continue;
+
+        const bool retain = tile->state == HEIGHTMAP_TILE_GENERATING ||
+                            tile->physicsInFlight > 0 || tile->physicsData != nullptr;
         if (tile->state == HEIGHTMAP_TILE_READY) --ht->tilesReady;
-        heightmapTerrainFreeTile(tile);
+        if (!retain) {
+            heightmapTerrainFreeTile(tile);
+            ht->tiles.erase(ht->tiles.begin() + i);
+            continue;
+        }
+
+        tile->retired = true;
+        tile->inWindow = false;
+        ht->retiredTiles.push_back(tile);
         ht->tiles.erase(ht->tiles.begin() + i);
+        if (tile->physicsInFlight == 0 && tile->physicsData) {
+            heightmapTerrainQueuePhysicsJobLocked(ht, tile, HeightmapPhysicsOperation::Destroy);
+        }
     }
 
     i32  logCx        = (cx != ht->lastLoggedCx || cz != ht->lastLoggedCz) ? cx : -999999;
@@ -522,14 +561,20 @@ void heightmapTerrainInit(HeightmapTerrain* ht,
     ht->windowSize     = windowSize < 3 ? 3 : windowSize;
     if ((ht->windowSize & 1u) == 0u) ht->windowSize++;
     ht->lruCounter     = 0;
-    ht->tilesReady     = 0;
-    ht->inFlight       = 0;
-    ht->seamFailures   = 0;
+    ht->tilesReady      = 0;
+    ht->inFlight        = 0;
+    ht->physicsInFlight = 0;
+    ht->retiredTiles.clear();
+    ht->seamFailures    = 0;
     ht->generatedTiles = 0;
     ht->initialized    = true;
     ht->registered     = true;
     ht->lastLoggedCx   = INT32_MIN;
     ht->lastLoggedCz   = INT32_MIN;
+
+    utils::threadLock(&heightmapLock);
+    heightmapInstances.push_back(ht);
+    utils::threadUnlock(&heightmapLock);
 }
 
 void heightmapTerrainDestroyData(HeightmapTerrain* ht) {
@@ -537,6 +582,7 @@ void heightmapTerrainDestroyData(HeightmapTerrain* ht) {
 
     utils::threadLock(&heightmapLock);
     ht->registered = false;
+    ht->initialized = false;
     // Drop pending jobs for this instance.
     for (i32 i = static_cast<i32>(static_cast<i32>(buildQueue.size())) - 1; i >= 0; --i) {
         if (buildQueue[i].ht == ht) {
@@ -544,26 +590,57 @@ void heightmapTerrainDestroyData(HeightmapTerrain* ht) {
             buildQueue.pop_back();
         }
     }
-    utils::threadUnlock(&heightmapLock);
 
-    // Wait for in-flight generation to finish (the builder holds no lock
-    // while generating, so we poll).
-    for (;;) {
-        utils::threadLock(&heightmapLock);
-        bool busy = ht->inFlight > 0;
-        utils::threadUnlock(&heightmapLock);
-        if (!busy) break;
-        utils::gotoSleepNS(1000000); // 1 ms
-    }
-
-    for (i32 i = static_cast<i32>(static_cast<i32>(ht->tiles.size())) - 1; i >= 0; --i) {
-        heightmapTerrainFreeTile(ht->tiles[i]);
+    // Move every tile to the retirement list before waiting. This keeps the
+    // tile alive for any builder or physics job which already holds it.
+    for (HeightmapTile* tile : ht->tiles) {
+        tile->retired = true;
+        tile->inWindow = false;
+        ht->retiredTiles.push_back(tile);
     }
     ht->tiles.clear();
-    ht->tilesReady   = 0;
-    ht->lruCounter   = 0;
-    ht->inFlight     = 0;
-    ht->initialized  = false;
+    ht->tilesReady = 0;
+
+    // Existing create jobs will discard their result because registered is
+    // false. Queue destruction for bodies which do not already have a job.
+    for (HeightmapTile* tile : ht->retiredTiles) {
+        if (tile->physicsInFlight == 0 && tile->physicsData) {
+            heightmapTerrainQueuePhysicsJobLocked(ht, tile, HeightmapPhysicsOperation::Destroy);
+        }
+    }
+    utils::threadUnlock(&heightmapLock);
+
+    // Both workers broadcast heightmapLock.cond when completing their jobs.
+    utils::threadLock(&heightmapLock);
+    while (ht->inFlight > 0 || ht->physicsInFlight > 0) {
+        utils::threadWait(&heightmapLock);
+    }
+    utils::threadUnlock(&heightmapLock);
+
+    // If physics teardown is already draining the global worker, keep this
+    // instance registered until that drain has finished and cleared all bodies.
+    if (physicsWorkerStopRequested.load()) {
+        std::unique_lock lock(physicsQueueMutex);
+        physicsQueueCond.wait(lock, [] { return !physicsWorkerRunning; });
+    }
+
+    utils::threadLock(&heightmapLock);
+    for (i32 i = static_cast<i32>(heightmapInstances.size()) - 1; i >= 0; --i) {
+        if (heightmapInstances[i] == ht) {
+            heightmapInstances.erase(heightmapInstances.begin() + i);
+        }
+    }
+    utils::threadUnlock(&heightmapLock);
+
+    for (i32 i = static_cast<i32>(static_cast<i32>(ht->retiredTiles.size())) - 1; i >= 0; --i) {
+        heightmapTerrainFreeTile(ht->retiredTiles[i]);
+    }
+    ht->retiredTiles.clear();
+    ht->tilesReady      = 0;
+    ht->lruCounter      = 0;
+    ht->inFlight        = 0;
+    ht->physicsInFlight = 0;
+    ht->initialized     = false;
 }
 
 // ── Coordinates ────────────────────────────────────────────────────────────
@@ -653,11 +730,10 @@ float heightmapTerrainSamplePhysics(const HeightmapTerrain* ht, float wx, float 
 // One static heightfield body per READY tile, built from the tile's physics
 // grid (HEIGHTMAP_PHYSICS_PSN^2 samples, spacing size/(PSN-1) — the SAME
 // lattice the ring-0 render lattice uses, so the walked surface is the
-// rendered surface). Bodies are created on the main thread (the Jolt world
-// is not thread-safe) with a per-frame budget, nearest to the anchor first,
-// and destroyed with the tile on eviction (heightmapTerrainFreeTile).
+// rendered surface). All Jolt calls are made by the process-wide physics
+// worker; the main thread only queues a bounded amount of work.
 
-#define HEIGHTMAP_PHYSICS_BODIES_PER_FRAME 8
+#define HEIGHTMAP_PHYSICS_ENQUEUE_PER_UPDATE 8
 
 struct HeightmapPhysicsPending {
     HeightmapTile* tile;
@@ -670,64 +746,258 @@ static int heightmapPhysicsPendingCompare(const void* a, const void* b) {
     return (da > db) - (da < db);
 }
 
+static void heightmapTerrainFinishPhysicsJobLocked(HeightmapTerrain* ht, HeightmapTile* tile) {
+    assert(tile->physicsInFlight > 0);
+    assert(ht->physicsInFlight > 0);
+    tile->physicsInFlight--;
+    ht->physicsInFlight--;
+    pthread_cond_broadcast(&heightmapLock.cond);
+}
+
+// Caller holds heightmapLock. The tile remains allocated until physicsInFlight
+// reaches zero, so its immutable READY grid can be read by the worker without
+// copying a 512^2 float array on the main thread.
+static bool heightmapTerrainQueuePhysicsJobLocked(HeightmapTerrain* ht,
+                                                  HeightmapTile* tile,
+                                                  HeightmapPhysicsOperation operation) {
+    if (tile->physicsInFlight != 0) return false;
+    if (operation == HeightmapPhysicsOperation::Create) {
+        if (!ht->registered || tile->retired || tile->state != HEIGHTMAP_TILE_READY || tile->physicsData) {
+            return false;
+        }
+    } else if (!tile->physicsData) {
+        return false;
+    }
+
+    {
+        std::lock_guard lock(physicsQueueMutex);
+        if (physicsWorkerStopRequested.load()) return false;
+        if (!physicsWorkerRunning) {
+            if (!physicsSystemJoltActive()) return false;
+            physicsWorkerRunning = true;
+            physicsWorker = utils::threadNew(heightmapPhysicsThreadMain, nullptr);
+        }
+        tile->physicsInFlight++;
+        ht->physicsInFlight++;
+        physicsQueue.push_back(HeightmapPhysicsJob{ht, tile, operation});
+    }
+    physicsQueueCond.notify_one();
+    return true;
+}
+
+static void heightmapTerrainReclaimRetiredTilesLocked(HeightmapTerrain* ht) {
+    for (i32 i = static_cast<i32>(static_cast<i32>(ht->retiredTiles.size())) - 1; i >= 0; --i) {
+        HeightmapTile* tile = ht->retiredTiles[i];
+        if (tile->state == HEIGHTMAP_TILE_GENERATING || tile->physicsInFlight > 0) continue;
+        if (tile->physicsData) {
+            if (physicsSystemJoltActive()) {
+                heightmapTerrainQueuePhysicsJobLocked(ht, tile, HeightmapPhysicsOperation::Destroy);
+            }
+            continue;
+        }
+        heightmapTerrainFreeTile(tile);
+        ht->retiredTiles.erase(ht->retiredTiles.begin() + i);
+    }
+}
+
+static void heightmapTerrainProcessPhysicsJob(const HeightmapPhysicsJob& job) {
+    HeightmapTerrain* ht = job.ht;
+    HeightmapTile* tile = job.tile;
+    const i32 tileX = tile->tileX;
+    const i32 tileZ = tile->tileZ;
+
+    if (job.operation == HeightmapPhysicsOperation::Create) {
+        bool shouldCreate = false;
+        {
+            utils::threadLock(&heightmapLock);
+            shouldCreate = ht->registered && !tile->retired && tile->state == HEIGHTMAP_TILE_READY &&
+                           tile->physicsData == nullptr && !physicsWorkerStopRequested.load() &&
+                           physicsSystemJoltActive();
+            utils::threadUnlock(&heightmapLock);
+        }
+
+        JoltHeightMap* hm = nullptr;
+        if (shouldCreate) {
+            // Sample (x, y) sits at world offset + scale * (x, h, y): anchor
+            // the grid's first sample at the tile's min corner.
+            float pos[3]    = {0.0f, 0.0f, 0.0f};
+            float rot[4]    = {0.0f, 0.0f, 0.0f, 1.0f};
+            float offset[3] = {tile->originX, 0.0f, tile->originZ};
+            float spacing   = tile->sizeMeters / static_cast<float>(HEIGHTMAP_PHYSICS_PSN - 1);
+            float scale[3]  = {spacing, 1.0f, spacing};
+            hm = joltCreateHeightShapeNoFile(tile->physicsHeights.data(), pos, rot, offset, scale,
+                                             HEIGHTMAP_PHYSICS_PSN);
+        }
+        const bool creationSucceeded = hm != nullptr;
+
+        bool published = false;
+        {
+            utils::threadLock(&heightmapLock);
+            if (hm && ht->registered && !tile->retired && tile->state == HEIGHTMAP_TILE_READY &&
+                tile->physicsData == nullptr && !physicsWorkerStopRequested.load() &&
+                physicsSystemJoltActive()) {
+                tile->physicsData = hm;
+                hm = nullptr;
+                published = true;
+            }
+            heightmapTerrainFinishPhysicsJobLocked(ht, tile);
+            utils::threadUnlock(&heightmapLock);
+        }
+
+        // A tile retired or a terrain destroyed while creation was running
+        // never gets a published body. Destroy the unused handle here, still
+        // on the physics worker.
+        if (hm) joltHeightMapDestroy(hm);
+        if (shouldCreate && !creationSucceeded) {
+            utils::warn("heightmapTerrain: Jolt heightfield creation failed for tile(%d,%d)", tileX, tileZ);
+        }
+        if (published && heightmapHitchDebug) {
+            utils::info("heightmapTerrain: Jolt heightfield ready for tile(%d,%d)", tileX, tileZ);
+        }
+        return;
+    }
+
+    JoltHeightMap* hm = nullptr;
+    {
+        utils::threadLock(&heightmapLock);
+        hm = reinterpret_cast<JoltHeightMap*>(tile->physicsData);
+        utils::threadUnlock(&heightmapLock);
+    }
+    if (hm) joltHeightMapDestroy(hm);
+    {
+        utils::threadLock(&heightmapLock);
+        if (tile->physicsData == hm) tile->physicsData = nullptr;
+        heightmapTerrainFinishPhysicsJobLocked(ht, tile);
+        utils::threadUnlock(&heightmapLock);
+    }
+    if (hm && heightmapHitchDebug) {
+        utils::info("heightmapTerrain: Jolt heightfield destroyed for tile(%d,%d)", tileX, tileZ);
+    }
+}
+
+// Called by the physics worker after its queue has drained during shutdown.
+// Incrementing the normal in-flight counters keeps tiles alive while their
+// handles are destroyed, including when terrain teardown is running concurrently.
+static void heightmapTerrainDestroyAllPhysicsOnWorker() {
+    struct Handle {
+        HeightmapTerrain* ht;
+        HeightmapTile* tile;
+        JoltHeightMap* hm;
+    };
+    std::vector<Handle> handles;
+
+    utils::threadLock(&heightmapLock);
+    for (HeightmapTerrain* ht : heightmapInstances) {
+        auto collect = [&](HeightmapTile* tile) {
+            if (!tile->physicsData) return;
+            assert(tile->physicsInFlight == 0);
+            handles.push_back(Handle{ht, tile, reinterpret_cast<JoltHeightMap*>(tile->physicsData)});
+            tile->physicsInFlight++;
+            ht->physicsInFlight++;
+        };
+        for (HeightmapTile* tile : ht->tiles) collect(tile);
+        for (HeightmapTile* tile : ht->retiredTiles) collect(tile);
+    }
+    utils::threadUnlock(&heightmapLock);
+
+    for (const Handle& handle : handles) {
+        joltHeightMapDestroy(handle.hm);
+    }
+
+    utils::threadLock(&heightmapLock);
+    for (const Handle& handle : handles) {
+        if (handle.tile->physicsData == handle.hm) handle.tile->physicsData = nullptr;
+        heightmapTerrainFinishPhysicsJobLocked(handle.ht, handle.tile);
+    }
+    utils::threadUnlock(&heightmapLock);
+}
+
+static void* heightmapPhysicsThreadMain(void* _) {
+    (void)_;
+    utils::threadSetName("heightmapPhysics");
+
+    for (;;) {
+        HeightmapPhysicsJob job{};
+        {
+            std::unique_lock lock(physicsQueueMutex);
+            physicsQueueCond.wait(lock, [] {
+                return physicsWorkerStopRequested.load() || !physicsQueue.empty();
+            });
+            if (physicsQueue.empty()) {
+                if (physicsWorkerStopRequested.load()) break;
+                continue;
+            }
+            job = std::move(physicsQueue.front());
+            physicsQueue.pop_front();
+        }
+        heightmapTerrainProcessPhysicsJob(job);
+    }
+
+    heightmapTerrainDestroyAllPhysicsOnWorker();
+    return nullptr;
+}
+
+void heightmapTerrainPhysicsShutdown(void) {
+    utils::Thread* worker = nullptr;
+    {
+        std::lock_guard lock(physicsQueueMutex);
+        physicsWorkerStopRequested.store(true);
+        worker = physicsWorker;
+    }
+    physicsQueueCond.notify_all();
+
+    if (worker) {
+        utils::threadJoin(worker);
+        utils::threadDestroy(worker);
+    }
+    {
+        std::lock_guard lock(physicsQueueMutex);
+        assert(physicsQueue.empty());
+        physicsWorker = nullptr;
+        physicsWorkerRunning = false;
+        physicsWorkerStopRequested.store(false);
+    }
+    physicsQueueCond.notify_all();
+}
+
 static void heightmapTerrainSyncPhysics(HeightmapTerrain* ht, float anchorX, float anchorZ) {
     if (!physicsSystemJoltActive()) return;
 
-    // Collect READY tiles without a body (under the lock; the builder thread
-    // only publishes grids, it never touches Jolt).
     HeightmapPhysicsPending pending[64];
-    u32                     count = 0;
+    u32 count = 0;
+    u32 queued = 0;
 
     utils::threadLock(&heightmapLock);
     if (ht->registered) {
         for (HeightmapTile* tile : ht->tiles) {
             if (count >= 64) break;
             if (tile->state != HEIGHTMAP_TILE_READY || tile->physicsHeights.empty()) continue;
-            if (tile->physicsData) continue;
+            if (tile->physicsData || tile->physicsInFlight > 0) continue;
             float dx = tile->originX + tile->sizeMeters * 0.5f - anchorX;
             float dz = tile->originZ + tile->sizeMeters * 0.5f - anchorZ;
             pending[count].tile  = tile;
             pending[count].dist2 = dx * dx + dz * dz;
             count++;
         }
+
+        if (count > 0) {
+            qsort(pending, count, sizeof(pending[0]), heightmapPhysicsPendingCompare);
+            const u32 maxInFlight = ht->windowSize * ht->windowSize;
+            for (u32 i = 0; i < count; ++i) {
+                if (queued >= HEIGHTMAP_PHYSICS_ENQUEUE_PER_UPDATE || ht->physicsInFlight >= maxInFlight) break;
+                if (heightmapTerrainQueuePhysicsJobLocked(ht, pending[i].tile, HeightmapPhysicsOperation::Create)) {
+                    queued++;
+                }
+            }
+        }
     }
     utils::threadUnlock(&heightmapLock);
 
-    if (count == 0) return;
-    qsort(pending, count, sizeof(pending[0]), heightmapPhysicsPendingCompare);
-
-    static int hitchOn = -1;
-    if (hitchOn < 0) hitchOn = getenv("ENGINE_HITCH_DEBUG") != nullptr;
-    double joltT0 = utils::nanos();
-    u32 created = 0;
-    for (u32 i = 0; i < count && created < HEIGHTMAP_PHYSICS_BODIES_PER_FRAME; i++) {
-        HeightmapTile* tile = pending[i].tile;
-
-        // Sample (x, y) sits at world offset + scale * (x, h, y): anchor the
-        // grid's first sample at the tile's min corner with the physics grid's
-        // spacing, so the heightfield surface coincides with the CPU grid and
-        // the ring-0 render lattice (511 segments over the same 511 intervals).
-        float pos[3]    = {0.0f, 0.0f, 0.0f};
-        float rot[4]    = {0.0f, 0.0f, 0.0f, 1.0f};
-        float offset[3] = {tile->originX, 0.0f, tile->originZ};
-        float spacing   = tile->sizeMeters / static_cast<float>(HEIGHTMAP_PHYSICS_PSN - 1);
-        float scale[3]  = {spacing, 1.0f, spacing};
-
-        JoltHeightMap* hm =
-            joltCreateHeightShapeNoFile(tile->physicsHeights.data(), pos, rot, offset, scale, HEIGHTMAP_PHYSICS_PSN);
-        if (!hm) {
-            utils::warn("heightmapTerrain: Jolt heightfield creation failed for tile(%d,%d)", tile->tileX, tile->tileZ);
-            continue;
-        }
-        tile->physicsData = hm;
-        created++;
-    }
-    if (hitchOn && created > 0) utils::info("HITCH: jolt heightfields: %u bodies in %.1f ms", created, (utils::nanos() - joltT0) / 1e6);
-    if (created > 0) {
-        utils::info("heightmapTerrain: created %u heightfield bod%s this frame (%u pending)",
-             created,
-             created == 1 ? "y" : "ies",
-             count);
+    if (queued > 0) {
+        utils::info("heightmapTerrain: queued %u heightfield bod%s (%u pending)",
+                    queued,
+                    queued == 1 ? "y" : "ies",
+                    count);
     }
 }
 

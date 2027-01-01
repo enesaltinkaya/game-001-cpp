@@ -10,7 +10,7 @@ FAST_FLY=1 FAST_FLY_SPEED=500 FAST_FLY_CELL=72111
 
 The current `scripts/run.sh` also exports those exact fast-fly settings. Runs used the hidden, silent headless path through `scripts/run.sh`, with `ENGINE_GPULOG` and `ENGINE_FRAME_TIMES_LOG` for per-system CPU and per-pass GPU timings.
 
-No source changes were made during the investigation.
+No source changes were made during the initial investigation; the Jolt streaming fix is recorded in section 2 below.
 
 ## Result
 
@@ -45,13 +45,13 @@ The props-disabled run is a diagnostic A/B comparison, not a visual-quality benc
 - Whole-map settlement/landmark sets use `PROPS_CULL_GLOBAL_MOVE = 64 m` (`AzgaarProps.cpp:4491-4496`). At 500 m/s that is still about **7.8 re-culls per second**. The source notes that full-map compaction can cost approximately **50 ms** and can saturate a pool worker (`AzgaarProps.cpp:4491-4496,5227-5234`).
 - The A/B measurement above supports this as a major variable-cost contributor.
 
-### 2. Terrain tile generation and Jolt heightfield streaming
+### 2. Terrain tile generation and Jolt heightfield streaming — Jolt streaming fixed
 
 - Terrain tiles are **2048 m** with a **5×5** streaming window (`c-engine/ecs/system/heightmap/HeightmapTerrain.h:30-43`). At 500 m/s, a tile boundary is crossed every **4.096 s**; moving one tile along an axis brings five new tiles into the window and evicts five old ones.
 - `heightmapTerrainGenerateGrids()` evaluates a 512×512 height grid and derives the physics grid (`HeightmapTerrain.cpp:219-264`). Generation runs on one shared builder thread (`HeightmapTerrain.cpp:329-404`). Observed generation times were approximately **70–190 ms per tile**, creating bursts and, after the fast-fly teleport, a large queued backlog.
-- `heightmapTerrainSyncPhysics()` creates Jolt heightfield bodies on the main thread, with a budget of eight bodies per update (`HeightmapTerrain.cpp:660-725`). Observed ordinary body creation was about **5 ms per body**; the initial six-body catch-up reached about **31 ms** in `heightmapTerrain`.
-- Eviction also destroys the Jolt body on the main thread (`HeightmapTerrain.cpp:94-107,463-473`).
-- These terrain spikes persist with props disabled: the steady `heightmapTerrain` maximum was **5.252 ms**, and **24** frames still exceeded 10 ms CPU time.
+- **Fixed:** Jolt heightfield creation and destruction now run on a dedicated physics worker. The wrapper uses Jolt's locking `BodyInterface`; the main thread only queues bounded work. Retired tiles remain allocated until their jobs finish, and teardown drains the worker before `joltDestroy()`.
+- Before the fix, `heightmapTerrainSyncPhysics()` created bodies on the main thread (about **5 ms per body**), and eviction destroyed them there as well.
+- Before the fix, these terrain spikes persisted with props disabled: the steady `heightmapTerrain` maximum was **5.252 ms**, and **24** frames still exceeded 10 ms CPU time. The post-fix profile reduced the main-thread `heightmapTerrain` maximum to **0.076 ms** in the saved A/B run.
 
 ### 3. Terrain GPU resource creation/upload is CPU-heavy
 
@@ -67,10 +67,10 @@ The clean run recorded an initial **690 ms CPU frame**, followed by a **250 ms w
 
 ## Suggested continuation targets
 
-These are investigation targets only; no fixes have been implemented:
+Items 1, 3, and 4 remain investigation targets. Item 2 is fixed; item 5 applies to subsequent fixes:
 
 1. **Speed-aware prop culling:** evaluate distance/speed-based dirty thresholds or scheduling that avoids per-tick tile compaction and frequent whole-map global compaction. Preserve the existing frustum/sweep margins and visual culling behavior.
-2. **Bound terrain physics work:** evaluate time-budgeted Jolt body creation/destruction and safe off-main-thread scheduling. Jolt thread affinity and terrain deterministic regeneration must be preserved.
+2. **Bound terrain physics work — fixed:** Jolt body creation/destruction now runs off the main thread with bounded scheduling, locking wrapper access, safe tile retirement, and teardown draining.
 3. **Reduce terrain upload critical-path work:** evaluate cheaper/parallel corner generation and resource creation, or time-based upload budgeting instead of counting only uploads. Preserve Vulkan command/fence synchronization.
 4. **Inspect the single terrain builder and grid duplication:** the render and physics grids are both 512², and the current generation path copies the height grid when their dimensions match (`HeightmapTerrain.cpp:243-251`). Measure whether sharing/avoiding that copy or adding bounded parallelism helps without changing deterministic terrain output.
 5. For each fix, repeat the same route and compare median, p99, frames over 10/15 ms, tile-transition behavior, collision correctness, and visuals—not just the median.
