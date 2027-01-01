@@ -54,7 +54,12 @@ layout(push_constant) uniform WaterPushConstants {
 // unjittered projection and the jittered depth is negligible for this
 // smoothly-varying attenuation.
 float terrainHeightAt(vec2 xz, float y) {
-    vec4 clip = sceneBuffer.cameras[0].viewProjection * vec4(xz.x, y, xz.y, 1.0);
+    // Project through the anchored VP the terrain depth was rasterized with,
+    // so the sample lands on the same pixel as the scene depth buffer even
+    // when the camera is far from the origin.
+    vec3 worldP  = vec3(xz.x, y, xz.y);
+    vec4 clip    = sceneBuffer.cameras[0].viewProjectionRender *
+                   vec4(worldToAnchor(worldP), 1.0);
     if (clip.w <= 0.0) return y;  // behind the camera — leave undisturbed
     vec2 ndcV = clip.xy / clip.w;
     vec2 uvV  = vec2(ndcV.x * 0.5 + 0.5, 0.5 - ndcV.y * 0.5);  // y down (0=top)
@@ -68,7 +73,11 @@ float terrainHeightAt(vec2 xz, float y) {
     vec3 viewPos = vec3((ndcF.x + pc.projM20) * linZ / pc.projM00,
                         (ndcF.y + pc.projM21) * linZ / pc.projM11,
                         -linZ);
-    return (sceneBuffer.cameras[0].invView * vec4(viewPos, 1.0)).xyz.y;
+    // Recover the anchor-relative position with the anchored inverse view:
+    // inverting the world-space view at 20+ km from the origin loses ~mm of
+    // height, which makes the flat shoreline jitter as the camera moves.
+    vec3 rel = (sceneBuffer.cameras[0].invViewRender * vec4(viewPos, 1.0)).xyz;
+    return anchorToWorld(rel).y;
 }
 
 // Grid parameters (must match AzgaarWater.c CPU side)
@@ -147,7 +156,10 @@ void main() {
     float worldY = surfaceY + waveHeight;
     vec3 worldPos = vec3(worldXZ.x, worldY, worldXZ.y);
 
-    gl_Position = sceneBuffer.cameras[0].viewProjection * vec4(worldPos, 1.0);
+    // Keep clip-space precision in the camera's anchored coordinate system
+    // (same path as the terrain and river vertex shaders).
+    gl_Position = sceneBuffer.cameras[0].viewProjectionRender *
+                  vec4(worldToAnchor(worldPos), 1.0);
 
     outWorldPos = worldPos;
     outWorldNormal = waveNormal;

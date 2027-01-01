@@ -53,7 +53,9 @@ layout(push_constant) uniform WaterPushConstants {
 
 // ── Water-depth sampling (mirrors azgaar_water.vert terrainHeightAt) ───
 float terrainHeightAt(vec2 xz, float y) {
-    vec4 clip = sceneBuffer.cameras[0].viewProjection * vec4(xz.x, y, xz.y, 1.0);
+    vec3 worldP  = vec3(xz.x, y, xz.y);
+    vec4 clip    = sceneBuffer.cameras[0].viewProjectionRender *
+                   vec4(worldToAnchor(worldP), 1.0);
     if (clip.w <= 0.0) return y;  // behind the camera — leave undisturbed
     vec2 ndcV = clip.xy / clip.w;
     vec2 uvV  = vec2(ndcV.x * 0.5 + 0.5, 0.5 - ndcV.y * 0.5);  // y down (0=top)
@@ -67,7 +69,8 @@ float terrainHeightAt(vec2 xz, float y) {
     vec3 viewPos = vec3((ndcF.x + pc.projM20) * linZ / pc.projM00,
                         (ndcF.y + pc.projM21) * linZ / pc.projM11,
                         -linZ);
-    return (sceneBuffer.cameras[0].invView * vec4(viewPos, 1.0)).xyz.y;
+    vec3 rel = (sceneBuffer.cameras[0].invViewRender * vec4(viewPos, 1.0)).xyz;
+    return anchorToWorld(rel).y;
 }
 
 // Grid parameters (must match AzgaarWater.c CPU side)
@@ -161,8 +164,11 @@ void main() {
     vec3 worldPosCur  = vec3(worldXZ.x, surfaceY + hCur,  worldXZ.y);
     vec3 worldPosPrev = vec3(worldXZ.x, surfaceY + hPrev, worldXZ.y);
 
-    gl_Position      = sceneBuffer.cameras[0].viewProjection * vec4(worldPosCur, 1.0);
-    outClipCurrent   = sceneBuffer.cameras[0].viewProjectionNoJitter * vec4(worldPosCur, 1.0);
-    outClipPrev      = sceneBuffer.cameras[0].prevViewProjectionNoJitter * vec4(worldPosPrev, 1.0);
+    gl_Position      = sceneBuffer.cameras[0].viewProjectionRender *
+                       vec4(worldToAnchor(worldPosCur), 1.0);
+    outClipCurrent   = sceneBuffer.cameras[0].viewProjectionNoJitterRender *
+                       vec4(worldToAnchor(worldPosCur), 1.0);
+    outClipPrev      = sceneBuffer.cameras[0].prevViewProjectionNoJitterRender *
+                       vec4(prevWorldToAnchor(worldPosPrev), 1.0);
     outViewNormal    = normalize((sceneBuffer.cameras[0].view * vec4(nCur, 0.0)).xyz);
 }

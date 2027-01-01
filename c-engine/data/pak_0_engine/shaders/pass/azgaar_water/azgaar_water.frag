@@ -49,11 +49,11 @@ float linearizeDepth(float d) {
     return (pc.nearZ * pc.farZ) / max(pc.nearZ + (pc.farZ - pc.nearZ) * d, 1e-7);
 }
 
-vec3 terrainPosAtPixel() {
+vec3 terrainPosAtPixel(ivec2 coord) {
     float d = texelFetch(sampler2D(textures[nonuniformEXT(pc.depthIndex)],
                                    samplers[SAMPLER_NEAREST]),
-                  ivec2(gl_FragCoord.xy), 0).r;
-    vec2 uv  = (vec2(gl_FragCoord.xy) + 0.5) / vec2(pc.width, pc.height);
+                  coord, 0).r;
+    vec2 uv  = (vec2(coord) + 0.5) / vec2(pc.width, pc.height);
     vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     float linZ  = linearizeDepth(d);
     // The scene depth was rasterized with the per-frame jittered projection
@@ -65,7 +65,12 @@ vec3 terrainPosAtPixel() {
     vec3 viewPos = vec3((ndc.x + pc.projM20) * linZ / pc.projM00,
                         (ndc.y + pc.projM21) * linZ / pc.projM11,
                         -linZ);
-    return (sceneBuffer.cameras[0].invView * vec4(viewPos, 1.0)).xyz;
+    // Recover the anchor-relative position with the anchored inverse view.
+    // Inverting the world-space view at 20+ km from the origin loses ~mm of
+    // height, and on the flat beach shelf that shifts the waterline by many
+    // pixels every frame as the camera orbits (a shaking lake edge).
+    vec3 rel = (sceneBuffer.cameras[0].invViewRender * vec4(viewPos, 1.0)).xyz;
+    return anchorToWorld(rel);
 }
 
 // ── Procedural sky gradient + sun disc (shared with skybox.frag) ────────
@@ -82,7 +87,7 @@ void main() {
     // final alpha there is 0 anyway, so all of that shading is wasted.
     // Costs one depth fetch + one noise tap instead of the full shader.
     float time = float(sceneBuffer.time) / 1000.0;
-    vec3 terrainPos = terrainPosAtPixel();
+    vec3 terrainPos = terrainPosAtPixel(ivec2(gl_FragCoord.xy));
     // Key every waterline decision (discard / shore foam / absorption depth)
     // to the *undisturbed* water level, not the wave-displaced vertex height.
     // Animating the waterline with the Gerstner crests/troughs made the
@@ -233,11 +238,34 @@ void main() {
     // landT = 1 where the terrain is above the displaced shoreline (dry
     // land); the water fades out on the water side of the line and is hard-
     // culled on the land side, so no translucent film over dry ground.
-    // Lakes use a much tighter fade so the shoreline doesn't read as a wide
-    // translucent strip over the pale bed.
-    float lakeT     = 1.0 - seaFoamMask;
-    float shoreFade = mix(SHORE_FADE, 0.04, lakeT);
-    float landT     = smoothstep(shoreY - shoreFade, shoreY, terrainY);
+    // A fixed depth fade (SHORE_FADE metres) shrinks to a hard line on steep
+    // banks and spreads wide on flat shelves, while dividing by a local depth
+    // derivative fails on flat, depth-quantised shelves.  Instead, measure the
+    // screen-space distance to the nearest dry pixel along the four screen
+    // axes: this gives a uniform feather at any bank slope or camera angle.
+    const float LAKE_FADE_PX = 22.0;
+    float lakeT = 1.0 - seaFoamMask;
+    float nearestShorePx = LAKE_FADE_PX;
+    if (lakeT > 0.001 && lineDepth < 0.8) {
+        const ivec2 dirs[4] = { ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1) };
+        for (int d = 0; d < 4; d++) {
+            float prevDepth = lineDepth;
+            for (int step = 4; step <= 24; step += 4) {
+                vec3 p = terrainPosAtPixel(ivec2(gl_FragCoord.xy) + dirs[d] * step);
+                float depth = waterY - p.y;
+                if (depth <= 0.0) {
+                    float hitDist = float(step - 4) +
+                                    4.0 * clamp(prevDepth / max(prevDepth - depth, 1e-5), 0.0, 1.0);
+                    nearestShorePx = min(nearestShorePx, hitDist);
+                    break;
+                }
+                prevDepth = depth;
+            }
+        }
+    }
+    float lakeLandT = 1.0 - smoothstep(0.0, LAKE_FADE_PX, nearestShorePx);
+    float seaLandT  = smoothstep(shoreY - SHORE_FADE, shoreY, terrainY);
+    float landT     = mix(seaLandT, lakeLandT, lakeT);
     float foamA = clamp(max(crestFoam, shoreFoam) * seaFoamMask, 0.0, 1.0);
     // Note: foamColor.a is the shore-foam *threshold* (metres) used above;
     // the foam itself is a full-strength white line (the old foamA * foamColor.a

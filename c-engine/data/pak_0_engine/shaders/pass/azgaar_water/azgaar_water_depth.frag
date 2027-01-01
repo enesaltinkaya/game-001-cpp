@@ -46,7 +46,8 @@ float terrainHeightAtPixel() {
     vec3 viewPos = vec3((ndc.x + pc.projM20) * linZ / pc.projM00,
                         (ndc.y + pc.projM21) * linZ / pc.projM11,
                         -linZ);
-    return (sceneBuffer.cameras[0].invView * vec4(viewPos, 1.0)).xyz.y;
+    vec3 rel = (sceneBuffer.cameras[0].invViewRender * vec4(viewPos, 1.0)).xyz;
+    return anchorToWorld(rel).y;
 }
 
 void main() {

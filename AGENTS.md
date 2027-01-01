@@ -230,17 +230,6 @@ For any work involving terrain, heightmaps, or the Azgaar world, read
   tiles are regenerated bit-identically from the source, so `heightAt` must
   stay a pure function of (source, wx, wz).
 
-## Navmesh (Recast/Detour)
-
-For AI pathfinding work, read `docs/recast-navmesh.md` first.
-
-- Runtime: `c-game/game/navmesh/NavMeshSystem.h` wraps the prebuilt Recast C
-  API (wrapper lives in `cpp-thirdparty/recast/wrapper/`).
-- Navmeshes are baked offline by `tools/navmesh-builder` via
-  `scripts/build-navmesh.sh` (run as part of `./scripts/build.sh`). Set
-  `SKIP_NAVMESH=1` to reuse the last baked navmesh while iterating on
-  non-navigation changes.
-
 ## Vegetation / world population
 
 Read `docs/vegetation-map.md` (painted UDIM placement textures) before touching
@@ -303,11 +292,33 @@ Key files:
 - `c-game/game/cameraGui/CameraGui.h/.cpp` — in-game camera debug GUI.
 - `c-game/game/player/Player.h/.cpp` — player-side camera setup.
 
-## Files to inspect first for most tasks
+### Camera-anchored rendering (world-space precision)
 
-- `CMakeLists.txt`
-- `c-game/main.cpp`
-- `c-utils/Utils.h`
-- `c-engine/Engine.h`
-- relevant module `CMakeLists.txt`
-- relevant script in `scripts/`
+The camera is often many kilometres from the world origin (Azgaar worlds park
+around 20+ km), so float32 world-space positions and the world-space
+`viewProjection` / `invView` matrices lose millimetre-level precision. That
+manifests as geometry or waterline shimmer/shaking while the camera moves — a
+static camera hides it because the rounding error is constant.
+
+Shader contract:
+- Emit clip-space geometry through the anchored VP, not the world-space one:
+  `gl_Position = sceneBuffer.cameras[0].viewProjectionRender *
+  vec4(worldToAnchor(worldPos), 1.0);`. For motion vectors use
+  `viewProjectionNoJitterRender` / `prevViewProjectionNoJitterRender` with
+  `worldToAnchor` / `prevWorldToAnchor`.
+- Reconstructing a scene-depth position must use the anchored inverse view:
+  recover `viewPos` from NDC/depth, then `invViewRender` + `anchorToWorld(rel)`.
+  Never use the world-space `invView` for this.
+- Keep world-space coordinates for world-anchored effects (wave phase, noise,
+  map UVs); anchor only camera/transform math.
+- The anchor fields in `CameraUbo` (`c-engine/ecs/system/camera/CameraComponent.h`)
+  must stay layout-identical to the `Camera` struct in
+  `c-engine/data/pak_0_engine/shaders/includes/globalset.shader`;
+  `invViewRender` is computed from the anchored `viewRender` in
+  `CameraSystem.cpp`. Terrain, grass, props and the river pass are the reference
+  implementations.
+
+Validate moving-camera precision issues with
+`ENGINE_TAA_GHOST_MOUSE_LOOK=1 ./scripts/run.sh play hidden screenshot <path> 8`
+(a static camera hides anchor/precision jitter).
+

@@ -249,6 +249,7 @@ void perspective(u32 cameraEntity) {
     glm_mat4_mul(projectionNoJitter, viewRender, vpNoJitterRender);
     glm_mat4_copy(vpNoJitterRender,
                   camera->cameraUbo.viewProjectionNoJitterRender);
+    glm_mat4_inv(viewRender, camera->cameraUbo.invViewRender);
     glm_mat4_copy(vpNoJitter, camera->cameraUbo.viewProjectionNoJitter);
     glm_mat4_inv(vpNoJitter, camera->cameraUbo.invViewProjectionNoJitter);
 
