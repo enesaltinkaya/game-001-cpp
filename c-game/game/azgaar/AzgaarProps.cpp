@@ -995,12 +995,29 @@ namespace game {
         return inst.widthScale > 0.0f ? inst.widthScale : 1.0f;
     }
 
-    // The deck top is at local y=0 at both endpoints.  The underside extends
-    // into the bank, keeping the approach flush instead of forming a step.
-    static float bridgeDeckY(float z) {
+    static constexpr float kBridgeApproachFraction =
+        1.0f / static_cast<float>(kBridgeColliderSegments);
+
+    static float bridgeArchY(float z) {
         float q = 2.0f * z;
         float q2 = q * q;
-        return 0.10f * (1.0f - q2) * (1.0f - q2);
+        return kBridgeThickness + 0.10f * (1.0f - q2) * (1.0f - q2);
+    }
+
+    // Keep the central arch, but taper the end planks down to the approach.
+    // The outer top is y=0, so the bank fit and road decals meet it without
+    // a vertical lip; the underside extends into the bank.
+    static float bridgeDeckY(float z) {
+        const float halfLength = 0.5f;
+        const float rampStart = halfLength - kBridgeApproachFraction;
+        const float az = fabsf(z);
+        if (az <= rampStart) return bridgeArchY(z);
+
+        float t = (halfLength - az) / kBridgeApproachFraction;
+        t = fmaxf(0.0f, fminf(1.0f, t));
+        t = t * t * (3.0f - 2.0f * t);
+        const float innerZ = z < 0.0f ? -rampStart : rampStart;
+        return bridgeArchY(innerZ) * t;
     }
 
     static void mbSetBridgeColorSince(MeshBuilder* mb,
