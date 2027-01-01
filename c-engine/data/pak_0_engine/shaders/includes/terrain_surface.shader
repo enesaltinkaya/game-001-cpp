@@ -141,6 +141,19 @@ mat3 terrainBuildTBN(vec3 geomNormal) {
     return mat3(T, B, N);
 }
 
+// Transform one projection's tangent-space normal into world space.  Each
+// triplanar projection has its own tangent frame; averaging the encoded RG
+// values before applying a single TBN mixes unrelated directions.
+vec3 terrainCliffProjectionNormal(vec4 normalSample,
+                                  vec3 tangent,
+                                  vec3 bitangent,
+                                  vec3 projectionNormal) {
+    vec2 nxy = (normalSample.rg * 2.0 - 1.0) * TERRAIN_SPLAT_NORMAL_STRENGTH;
+    float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.0));
+    return terrainSafeNormalize(tangent * nxy.x + bitangent * nxy.y + projectionNormal * nz,
+                                projectionNormal);
+}
+
 // Evaluate the ground surface at `worldPos` with geometry normal `geomNormal`.
 // `frontFacing` is the rasterizer's gl_FrontFacing (pass true from compute,
 // where no facing exists — nothing is back-facing there anyway).
@@ -375,7 +388,8 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing, 
             baseColor = mix(baseColor, cliffAlbedoSample.rgb, rockT);
             roughness = mix(roughness, clamp(cliffAlbedoSample.a, 0.04, 1.0), rockT);
 
-            // Optional cliff normal blending
+            // Optional cliff normal blending.  Decode each projection in its
+            // own frame, then blend the resulting world-space normals.
             if (cliffNormalIdx != 0u) {
                 vec4 nX = texture(
                     sampler2D(textures[nonuniformEXT(cliffNormalIdx)], samplers[SAMPLER_LINEAR]),
@@ -386,17 +400,20 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing, 
                 vec4 nZ = texture(
                     sampler2D(textures[nonuniformEXT(cliffNormalIdx)], samplers[SAMPLER_LINEAR]),
                     uvZ);
-                vec4 cliffNormalSample = nX * w.x + nY * w.y + nZ * w.z;
 
-                vec2 nxy = cliffNormalSample.rg * 2.0 - 1.0;
-                nxy *= TERRAIN_SPLAT_NORMAL_STRENGTH;
-                float nz                = sqrt(max(1.0 - dot(nxy, nxy), 0.0));
-                vec3 cliffTangentNormal = normalize(vec3(nxy, nz));
+                float sx = signNotZero(geometryNormal.x);
+                float sy = signNotZero(geometryNormal.y);
+                float sz = signNotZero(geometryNormal.z);
+                vec3 worldNX = terrainCliffProjectionNormal(
+                    nX, vec3(0.0, 0.0, 1.0), vec3(0.0, -sx, 0.0), vec3(sx, 0.0, 0.0));
+                vec3 worldNY = terrainCliffProjectionNormal(
+                    nY, vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, -sy), vec3(0.0, sy, 0.0));
+                vec3 worldNZ = terrainCliffProjectionNormal(
+                    nZ, vec3(1.0, 0.0, 0.0), vec3(0.0, sz, 0.0), vec3(0.0, 0.0, sz));
+                vec3 cliffWorldNormal = terrainSafeNormalize(
+                    worldNX * w.x + worldNY * w.y + worldNZ * w.z, geometryNormal);
 
-                mat3 TBN              = terrainBuildTBN(geometryNormal);
-                vec3 cliffWorldNormal = normalize(TBN * cliffTangentNormal);
-
-                N = normalize(mix(N, cliffWorldNormal, rockT));
+                N = terrainSafeNormalize(mix(N, cliffWorldNormal, rockT), geometryNormal);
             }
         }
     }
