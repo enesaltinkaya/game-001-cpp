@@ -19,6 +19,7 @@ struct AzgaarCell {
     float temp;     // degrees C
     float prec;     // 0..100
     float coast;    // cell units, see above
+    i32   coastType; // raw FMG grid.cells.t value used by pack reconstruction
     u32   feature;  // waterbody / landmass id
 };
 
@@ -37,13 +38,107 @@ struct AzgaarCellGrid {
 struct AzgaarPackCell {
     float x;
     float y;
+    u32   id;          // implicit FMG pack-cell index
+    u32   gridCell;    // parent grid-cell index
+    u32   height;      // authored grid height, 0..100
+    u32   biome;
+    u32   burg;
+    u32   culture;
     u32   state;
     u32   province;
+    u32   religion;
+    u32   good;
+    u32   market;
+    u32   river;
+    u32   conf;
+    u32   fl;
+    i32   s;
+    u32   prosperity;
+    u32   development;
+    float population;
 };
 
 struct AzgaarNamedRegion {
+    u32   id;
     char  name[32];
     float color[3]; // authored region colour ([0,1] RGB) from the section's "color" hex
+    char  type[32];
+    u32   center;
+};
+
+struct AzgaarRouteLink {
+    u32 cell;
+    u32 neighbor;
+    u32 route;
+};
+
+struct AzgaarGood {
+    u32  id;
+    char name[64];
+    char icon[64];
+    char color[8];
+    char distribution[128];
+    char unit[32];
+    float value;
+    float carriage;
+};
+
+struct AzgaarMarket {
+    u32  id;
+    u32  centerBurgId;
+    float color[3];
+};
+
+// FMG deal tuples are retained verbatim until the economy phase assigns
+// semantic field names to all nine values.
+struct AzgaarDeal {
+    double values[9];
+};
+
+struct AzgaarZone {
+    u32         id;
+    char        name[64];
+    char        type[32];
+    std::vector<u32> cells;
+};
+
+struct AzgaarIce {
+    u32              id;
+    u32              cell;
+    std::vector<float> pointsPx;
+};
+
+struct AzgaarRoutePoint;
+
+struct AzgaarJourneySegment {
+    u32              id;
+    char             name[96];
+    u32              from;
+    u32              to;
+    char             transport[64];
+    float            speed;
+    float            distance;
+    float            duration;
+    std::vector<AzgaarRoutePoint> points;
+};
+
+struct AzgaarJourney {
+    u32                        id;
+    char                       name[128];
+    char                       type[32];
+    std::vector<AzgaarJourneySegment> segments;
+};
+
+struct AzgaarEvent {
+    u32         id;
+    char        type[32];
+    char        name[128];
+    char        start[16];
+    char        end[16];
+    std::vector<u32> attackers;
+    std::vector<u32> defenders;
+    u32         vassal;
+    u32         suzerain;
 };
 
 // FMG biome definition (section 3 of the .map).  `color` is the authored
@@ -258,6 +353,9 @@ struct AzgaarWorld {
     // (section 1, field 19).  0 = not authored.
     float winds[6];
     char   mapName[128];
+    char   version[32];
+    char   seed[64];
+    u64    mapId;
     double widthPx;
     double heightPx;
     double distanceScale;
@@ -282,6 +380,19 @@ struct AzgaarWorld {
     // Political zone data parsed from pack.cells / pack.states / pack.provinces.
     std::vector<AzgaarPackCell>    packCells;
     u32                packCellCount;
+    AzgaarCellGrid     packCellGrid;
+    bool               populationDataEnabled;
+    bool               packDataValid;
+    std::vector<AzgaarRouteLink> routeLinks;
+    std::vector<AzgaarGood>      goods;
+    std::vector<AzgaarMarket>    markets;
+    std::vector<AzgaarDeal>      deals;
+    std::vector<AzgaarZone>      zones;
+    std::vector<AzgaarIce>       ice;
+    std::vector<AzgaarJourney>   journeys;
+    std::vector<AzgaarEvent>     events;
+    std::vector<AzgaarNamedRegion> cultures;
+    std::vector<AzgaarNamedRegion> religions;
     std::vector<AzgaarNamedRegion> states;
     u32                stateCount;
     std::vector<AzgaarNamedRegion> provinces;
@@ -459,6 +570,9 @@ void azgaarWorldSampleZone(const AzgaarWorld* world,
                            float yPx,
                            AzgaarZoneInfo* out,
                            u32* outPackCellIndex);
+
+u32 azgaarWorldFindPackCell(const AzgaarWorld* world, float xPx, float yPx);
+const AzgaarPackCell* azgaarWorldPackCellAt(const AzgaarWorld* world, u32 index);
 
 bool azgaarWorldLoad(AzgaarWorld* world, const char* path);
 void azgaarWorldDestroy(AzgaarWorld* world);

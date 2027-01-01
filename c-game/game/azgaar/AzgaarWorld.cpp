@@ -1,15 +1,23 @@
 #include "azgaar/AzgaarWorld.h"
 #include "azgaar/AzgaarSettlements.h"
+#include "azgaar/AzgaarMapDocument.h"
+#include "azgaar/AzgaarPack.h"
 #include <jansson.h>
 #include <math.h>
 #include <ctype.h>
 #include <algorithm>
 
-// Defined later in this file; parseRivers (near the top) needs a forward
-// declaration since it is inserted before the definition.
 namespace game {
-static const char* azgaarMapSection(const char* data, u32 size, u32 index, u32* outLen);
 static void azgaarHexToRgb(const char* hex, float out[3]);
+
+static const char* azgaarRecordData(const AzgaarMapRecord* record, u32* outLen) {
+    if (!record || record->size == 0u) {
+        *outLen = 0u;
+        return nullptr;
+    }
+    *outLen = record->size;
+    return record->data;
+}
 
 static double jsonNumberOr(json_t* object, const char* key, double fallback) {
     json_t* value = json_object_get(object, key);
@@ -436,10 +444,10 @@ static void azgaarRiverSmoothCenterline(const AzgaarWorld* world, std::vector<fl
     points = std::move(smoothed);
 }
 
-static void parseRivers(AzgaarWorld* world, const char* data, u32 size) {
+static void parseRivers(AzgaarWorld* world, const AzgaarMapDocument& document) {
     u32 svgLen = 0, riversLen = 0;
-    const char* svg    = azgaarMapSection(data, size, 5u, &svgLen);
-    const char* rivers  = azgaarMapSection(data, size, 32u, &riversLen);
+    const char* svg    = azgaarRecordData(document.get(AzgaarMapSvg), &svgLen);
+    const char* rivers = azgaarRecordData(document.get(AzgaarMapRivers), &riversLen);
 
     // Section 32 metadata (JSON array)
     u32 metaCount = 0;
@@ -949,9 +957,9 @@ static bool azgaarJsonFlag(json_t* obj, const char* key) {
 // (x,y) are converted to world space, population drives the footprint radius,
 // and the state id resolves the section 14 state colour.  Failure-tolerant:
 // a missing/malformed section leaves zero settlements (warn + empty, D9).
-static void parseSettlements(AzgaarWorld* world, const char* data, u32 size) {
+static void parseSettlements(AzgaarWorld* world, const AzgaarMapDocument& document) {
     u32 len = 0u;
-    const char* json = azgaarMapSection(data, size, 15u, &len);
+    const char* json = azgaarRecordData(document.get(AzgaarMapBurgs), &len);
     if (!json || len == 0u) {
         utils::warn("Azgaar .map has no burgs section (15); no settlements");
         return;
@@ -1104,9 +1112,9 @@ static json_t* azgaarJsonLoadLenient(const char* data, u32 len, json_error_t* je
 // All markers are kept (kind OTHER included) so ids stay stable; the landmark
 // system filters by kind.  Failure-tolerant: a missing section leaves zero
 // markers.
-static void parseMarkers(AzgaarWorld* world, const char* data, u32 size) {
+static void parseMarkers(AzgaarWorld* world, const AzgaarMapDocument& document) {
     u32 len = 0u;
-    const char* json = azgaarMapSection(data, size, 35u, &len);
+    const char* json = azgaarRecordData(document.get(AzgaarMapMarkers), &len);
     if (!json || len == 0u) {
         utils::warn("Azgaar .map has no markers section (35); no landmarks");
         return;
@@ -1167,6 +1175,35 @@ static AzgaarRouteGroup parseRouteGroup(const char* group) {
     return AZGAAR_ROUTE_ROAD;
 }
 
+static bool azgaarParseRoutePoints(json_t* points, std::vector<AzgaarRoutePoint>* out) {
+    if (!json_is_array(points)) return false;
+    out->clear();
+    u32 count = static_cast<u32>(json_array_size(points));
+    out->resize(count);
+    for (u32 i = 0u; i < count; ++i) {
+        json_t* point = json_array_get(points, i);
+        AzgaarRoutePoint* result = &(*out)[i];
+        *result = AzgaarRoutePoint{};
+        if (json_is_array(point) && json_array_size(point) >= 2u &&
+            json_is_number(json_array_get(point, 0u)) && json_is_number(json_array_get(point, 1u))) {
+            result->x = static_cast<float>(json_number_value(json_array_get(point, 0u)));
+            result->y = static_cast<float>(json_number_value(json_array_get(point, 1u)));
+            if (json_array_size(point) >= 3u && json_is_number(json_array_get(point, 2u))) {
+                result->cell = static_cast<u32>(json_number_value(json_array_get(point, 2u)));
+            }
+        } else if (json_is_object(point) && json_is_number(json_object_get(point, "x")) &&
+                   json_is_number(json_object_get(point, "y"))) {
+            result->x = static_cast<float>(jsonNumberOr(point, "x", 0.0));
+            result->y = static_cast<float>(jsonNumberOr(point, "y", 0.0));
+            result->cell = static_cast<u32>(jsonNumberOr(point, "cell", 0.0));
+        } else {
+            out->clear();
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool parseRoutesArray(AzgaarWorld* world, json_t* routes) {
     if (!json_is_array(routes)) return false;
 
@@ -1196,25 +1233,8 @@ static bool parseRoutesArray(AzgaarWorld* world, json_t* routes) {
         route->feature = static_cast<u32>(jsonNumberOr(obj, "feature", 0.0));
 
         json_t* points = json_object_get(obj, "points");
-        if (!json_is_array(points)) continue;
-        route->pointCount = static_cast<u32>(json_array_size(points));
-        if (!route->pointCount) continue;
-        route->points.resize(route->pointCount);
-
-        for (u32 p = 0; p < route->pointCount; ++p) {
-            json_t* point = json_array_get(points, p);
-            if (json_is_array(point) && json_array_size(point) >= 2) {
-                route->points[p].x = static_cast<float>(json_number_value(json_array_get(point, 0)));
-                route->points[p].y = static_cast<float>(json_number_value(json_array_get(point, 1)));
-                if (json_array_size(point) >= 3) {
-                    route->points[p].cell = static_cast<u32>(json_number_value(json_array_get(point, 2)));
-                }
-            } else if (json_is_object(point)) {
-                route->points[p].x    = static_cast<float>(jsonNumberOr(point, "x", 0.0));
-                route->points[p].y    = static_cast<float>(jsonNumberOr(point, "y", 0.0));
-                route->points[p].cell = static_cast<u32>(jsonNumberOr(point, "cell", 0.0));
-            }
-        }
+        if (!azgaarParseRoutePoints(points, &route->points)) continue;
+        route->pointCount = static_cast<u32>(route->points.size());
     }
 
     utils::info("Azgaar routes parsed: roads=%u trails=%u searoutes=%u", roadCount, trailCount, seaCount);
@@ -1223,13 +1243,18 @@ static bool parseRoutesArray(AzgaarWorld* world, json_t* routes) {
 
 static void parseNamedRegions(AzgaarNamedRegion* out, u32 count, json_t* arr) {
     for (u32 i = 0; i < count; i++) {
+        out[i].id = i;
         out[i].name[0] = '\0';
+        out[i].type[0] = '\0';
+        out[i].center = 0u;
         json_t* entry  = json_array_get(arr, i);
         // Azgaar uses index 0 as a placeholder (e.g. provinces[0] is the bare
         // integer 0); non-object entries are left with an empty name.
         if (!json_is_object(entry)) continue;
         const char* name = jsonStringOr(entry, "name", "");
         snprintf(out[i].name, sizeof(out[i].name), "%s", name);
+        snprintf(out[i].type, sizeof(out[i].type), "%s", jsonStringOr(entry, "type", ""));
+        out[i].center = static_cast<u32>(jsonNumberOr(entry, "center", 0.0));
         // Authored region colour (FMG hex string).  States feed the settlement
         // trim/band colour (workstream D); provinces ignore it.
         const char* color = jsonStringOr(entry, "color", nullptr);
@@ -1308,6 +1333,56 @@ static bool buildCellGrid(AzgaarWorld* world) {
         g->bucketCells[pos] = i;
     }
 
+    return true;
+}
+
+static bool buildPackCellGrid(AzgaarWorld* world) {
+    if (world->packCells.empty() || world->packCellCount == 0u || world->widthPx <= 0.0 || world->heightPx <= 0.0) {
+        return false;
+    }
+    const float area = static_cast<float>(world->widthPx * world->heightPx);
+    float spacing = sqrtf(area / static_cast<float>(world->packCellCount));
+    if (spacing < 1.0f) spacing = 1.0f;
+
+    AzgaarCellGrid* g = &world->packCellGrid;
+    g->bucketSize = spacing;
+    g->invBucketSize = 1.0f / spacing;
+    g->cols = static_cast<u32>(ceilf(static_cast<float>(world->widthPx) / spacing));
+    g->rows = static_cast<u32>(ceilf(static_cast<float>(world->heightPx) / spacing));
+    if (g->cols == 0u) g->cols = 1u;
+    if (g->rows == 0u) g->rows = 1u;
+    size_t bucketCount64 = static_cast<size_t>(g->cols) * g->rows;
+    if (bucketCount64 > 0xFFFFFFFFu) return false;
+    u32 bucketCount = static_cast<u32>(bucketCount64);
+
+    std::vector<u32> counts(bucketCount, 0u);
+    std::vector<u32> cellBucket(world->packCellCount);
+    for (u32 i = 0u; i < world->packCellCount; ++i) {
+        i32 bx = static_cast<i32>(world->packCells[i].x * g->invBucketSize);
+        i32 by = static_cast<i32>(world->packCells[i].y * g->invBucketSize);
+        if (bx < 0) bx = 0;
+        else if (bx >= static_cast<i32>(g->cols)) bx = static_cast<i32>(g->cols) - 1;
+        if (by < 0) by = 0;
+        else if (by >= static_cast<i32>(g->rows)) by = static_cast<i32>(g->rows) - 1;
+        u32 bucket = static_cast<u32>(by) * g->cols + static_cast<u32>(bx);
+        cellBucket[i] = bucket;
+        counts[bucket]++;
+    }
+
+    g->bucketStart.resize(static_cast<size_t>(bucketCount) + 1u);
+    u32 sum = 0u;
+    for (u32 i = 0u; i < bucketCount; ++i) {
+        g->bucketStart[i] = sum;
+        sum += counts[i];
+    }
+    g->bucketStart[bucketCount] = sum;
+    g->bucketCells.resize(world->packCellCount);
+    for (u32 i = 0u; i < bucketCount; ++i) counts[i] = 0u;
+    for (u32 i = 0u; i < world->packCellCount; ++i) {
+        u32 bucket = cellBucket[i];
+        u32 position = g->bucketStart[bucket] + counts[bucket]++;
+        g->bucketCells[position] = i;
+    }
     return true;
 }
 
@@ -1637,38 +1712,161 @@ float azgaarWorldSampleHeightSmooth(const AzgaarWorld* world, float xPx, float y
     return weightSum > 0.0f ? weighted / weightSum : 0.0f;
 }
 
+u32 azgaarWorldFindPackCell(const AzgaarWorld* world, float xPx, float yPx) {
+    if (!world || !world->packDataValid || world->packCells.empty() || world->packCellCount == 0u) {
+        return 0xFFFFFFFFu;
+    }
+
+    const AzgaarCellGrid* g = &world->packCellGrid;
+    if (g->bucketStart.empty() || g->bucketCells.empty() || g->cols == 0u || g->rows == 0u) {
+        u32 best = 0xFFFFFFFFu;
+        float bestDist2 = FLT_MAX;
+        for (u32 i = 0u; i < world->packCellCount; ++i) {
+            float dx = world->packCells[i].x - xPx;
+            float dy = world->packCells[i].y - yPx;
+            float d = dx * dx + dy * dy;
+            if (d < bestDist2) {
+                bestDist2 = d;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    if (xPx < 0.0f) xPx = 0.0f;
+    else if (xPx > static_cast<float>(world->widthPx)) xPx = static_cast<float>(world->widthPx);
+    if (yPx < 0.0f) yPx = 0.0f;
+    else if (yPx > static_cast<float>(world->heightPx)) yPx = static_cast<float>(world->heightPx);
+
+    i32 bx = static_cast<i32>(xPx * g->invBucketSize);
+    i32 by = static_cast<i32>(yPx * g->invBucketSize);
+    if (bx < 0) bx = 0;
+    else if (bx >= static_cast<i32>(g->cols)) bx = static_cast<i32>(g->cols) - 1;
+    if (by < 0) by = 0;
+    else if (by >= static_cast<i32>(g->rows)) by = static_cast<i32>(g->rows) - 1;
+
+    u32 best = 0xFFFFFFFFu;
+    float bestDist2 = FLT_MAX;
+    auto visit = [&](i32 i, i32 j) {
+        if (i < 0 || j < 0 || i >= static_cast<i32>(g->cols) || j >= static_cast<i32>(g->rows)) return;
+        u32 bucket = static_cast<u32>(j) * g->cols + static_cast<u32>(i);
+        for (u32 n = g->bucketStart[bucket]; n < g->bucketStart[bucket + 1u]; ++n) {
+            u32 index = g->bucketCells[n];
+            const AzgaarPackCell& cell = world->packCells[index];
+            float dx = cell.x - xPx;
+            float dy = cell.y - yPx;
+            float d = dx * dx + dy * dy;
+            if (d < bestDist2) {
+                bestDist2 = d;
+                best = index;
+            }
+        }
+    };
+
+    const i32 maxR = static_cast<i32>(g->cols > g->rows ? g->cols : g->rows);
+    for (i32 r = 0; r < maxR; ++r) {
+        if (r == 0) {
+            visit(bx, by);
+        } else {
+            i32 i0 = bx - r, i1 = bx + r;
+            i32 j0 = by - r, j1 = by + r;
+            for (i32 i = i0; i <= i1; ++i) {
+                visit(i, j0);
+                visit(i, j1);
+            }
+            for (i32 j = j0 + 1; j < j1; ++j) {
+                visit(i0, j);
+                visit(i1, j);
+            }
+        }
+        float threshold = static_cast<float>(r) * g->bucketSize;
+        if (best != 0xFFFFFFFFu && bestDist2 <= threshold * threshold) break;
+    }
+    return best;
+}
+
+static bool azgaarValidatePackSpatialIndex(const AzgaarWorld* world) {
+    if (!world->packDataValid) return true;
+    auto distance2 = [&](u32 index, float x, float y) {
+        float dx = world->packCells[index].x - x;
+        float dy = world->packCells[index].y - y;
+        return dx * dx + dy * dy;
+    };
+    auto linearNearest = [&](float x, float y) {
+        u32 best = 0xFFFFFFFFu;
+        float bestDistance = FLT_MAX;
+        for (u32 i = 0u; i < world->packCellCount; ++i) {
+            float distance = distance2(i, x, y);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = i;
+            }
+        }
+        return best;
+    };
+    auto checkQuery = [&](float x, float y) {
+        u32 indexed = azgaarWorldFindPackCell(world, x, y);
+        u32 linear = linearNearest(x, y);
+        if (indexed == 0xFFFFFFFFu || linear == 0xFFFFFFFFu ||
+            distance2(indexed, x, y) > distance2(linear, x, y) + 0.05f) {
+            utils::warn("Azgaar pack spatial query mismatch at %.3f,%.3f (indexed=%u linear=%u)",
+                        x,
+                        y,
+                        indexed,
+                        linear);
+            return false;
+        }
+        return true;
+    };
+
+    const float queries[][2] = {
+        {0.0f, 0.0f},
+        {static_cast<float>(world->widthPx), static_cast<float>(world->heightPx)},
+        {-1.0f, -1.0f},
+        {static_cast<float>(world->widthPx) + 1.0f, static_cast<float>(world->heightPx) + 1.0f},
+    };
+    for (const auto& query : queries) {
+        if (!checkQuery(query[0], query[1])) return false;
+    }
+    for (u32 k = 0u; k < 32u; ++k) {
+        float x = static_cast<float>((k * 73u) % 257u) / 256.0f * static_cast<float>(world->widthPx);
+        float y = static_cast<float>((k * 151u) % 251u) / 250.0f * static_cast<float>(world->heightPx);
+        if (!checkQuery(x, y)) return false;
+    }
+    for (u32 k = 0u; k < 16u; ++k) {
+        u32 index = (k * 7919u) % world->packCellCount;
+        const AzgaarPackCell& cell = world->packCells[index];
+        if (!checkQuery(cell.x, cell.y)) return false;
+    }
+    return true;
+}
+
+const AzgaarPackCell* azgaarWorldPackCellAt(const AzgaarWorld* world, u32 index) {
+    if (!world || !world->packDataValid || index >= world->packCellCount) return nullptr;
+    return &world->packCells[index];
+}
+
 void azgaarWorldSampleZone(const AzgaarWorld* world,
                            float xPx,
                            float yPx,
                            AzgaarZoneInfo* out,
                            u32* outPackCellIndex) {
     if (out) {
-        out->provinceId   = 0u;
-        out->stateId      = 0u;
+        out->provinceId = 0u;
+        out->stateId = 0u;
         out->provinceName = "";
-        out->stateName    = "";
+        out->stateName = "";
     }
     if (outPackCellIndex) *outPackCellIndex = 0u;
-    if (!world || world->packCells.empty() || world->packCellCount == 0u || !out) return;
+    if (!out) return;
 
-    // One brute-force nearest-cell query per frame is trivial for ~5k pack
-    // cells, so there is no need for a second spatial grid here.
-    u32 best        = 0u;
-    float bestDist2 = FLT_MAX;
-    for (u32 i = 0u; i < world->packCellCount; i++) {
-        const AzgaarPackCell* pc = &world->packCells[i];
-        float dx                 = pc->x - xPx;
-        float dy                 = pc->y - yPx;
-        float d                  = dx * dx + dy * dy;
-        if (d < bestDist2) {
-            bestDist2 = d;
-            best      = i;
-        }
-    }
-
-    out->provinceId = world->packCells[best].province;
-    out->stateId    = world->packCells[best].state;
-    if (outPackCellIndex) *outPackCellIndex = best;
+    u32 index = azgaarWorldFindPackCell(world, xPx, yPx);
+    if (index == 0xFFFFFFFFu) return;
+    const AzgaarPackCell* cell = azgaarWorldPackCellAt(world, index);
+    if (!cell) return;
+    if (outPackCellIndex) *outPackCellIndex = index;
+    out->provinceId = cell->province;
+    out->stateId = cell->state;
     if (out->provinceId > 0u && out->provinceId < world->provinceCount && !world->provinces.empty()) {
         out->provinceName = world->provinces[out->provinceId].name;
     }
@@ -1682,25 +1880,6 @@ void azgaarWorldSampleZone(const AzgaarWorld* world,
 // Azgaar's native ".map" save is a text format: pipe-delimited lines joined by
 // CRLF. The loader retains the point positions and scalar arrays needed by the
 // heightmap/climate grids and the nearest-cell spatial index.
-
-// Returns a pointer (within `data`) and length of the k-th CRLF-delimited line.
-static const char* azgaarMapSection(const char* data, u32 size, u32 index, u32* outLen) {
-    u32 start = 0;
-    u32 cur   = 0;
-    while (start <= size) {
-        u32 end = start;
-        while (end < size && !(data[end] == '\r' && end + 1u < size && data[end + 1u] == '\n'))
-            end++;
-        if (cur == index) {
-            *outLen = end - start;
-            return data + start;
-        }
-        cur++;
-        if (end + 1u >= size) return nullptr;
-        start = end + 2u;
-    }
-    return nullptr;
-}
 
 // Returns a pointer (within `line`) and length of the k-th pipe-delimited field.
 static const char* azgaarMapField(const char* line, u32 len, u32 index, u32* outLen) {
@@ -1769,6 +1948,468 @@ static void azgaarParseCsvInts(const char* csv, u32 csvLen, i32* out, u32 count)
         s        = term;
         while (s < endp && *s == ',') s++;
     }
+}
+
+static bool azgaarPackReadCsv(const AzgaarMapRecord* record, u32 expected, std::vector<double>* out) {
+    out->clear();
+    if (!record || !record->data || record->size == 0u) return false;
+    const char* s = record->data;
+    const char* end = record->data + record->size;
+    while (true) {
+        while (s < end && (isspace(static_cast<unsigned char>(*s)) || *s == ',')) ++s;
+        if (s >= end) break;
+        char* term = nullptr;
+        double value = strtod(s, &term);
+        if (term == s || term > end || !isfinite(value)) return false;
+        out->push_back(value);
+        s = term;
+        while (s < end && isspace(static_cast<unsigned char>(*s))) ++s;
+        if (s < end && *s != ',') return false;
+        if (s < end) ++s;
+    }
+    return out->size() == expected;
+}
+
+static bool azgaarPackReadArray(const AzgaarMapDocument& document,
+                                AzgaarMapLogicalSection section,
+                                u32 expected,
+                                bool required,
+                                std::vector<double>* out) {
+    const AzgaarMapRecord* record = document.get(section);
+    if (!record || record->size == 0u) {
+        utils::warn("Azgaar %s is %s; %s",
+                    azgaarMapLogicalSectionName(section),
+                    record ? "empty" : "missing",
+                    required ? "pack data is disabled" : "optional collection stays empty");
+        out->clear();
+        return !required;
+    }
+    if (!azgaarPackReadCsv(record, expected, out)) {
+        utils::warn("Azgaar %s does not contain exactly %u numeric values; %s",
+                    azgaarMapLogicalSectionName(section),
+                    expected,
+                    required ? "pack data is disabled" : "optional collection stays empty");
+        out->clear();
+        return !required;
+    }
+    return true;
+}
+
+static bool azgaarPackAssignU32(const std::vector<double>& values, u32 index, u32* out) {
+    if (values.empty()) {
+        *out = 0u;
+        return true;
+    }
+    double value = values[index];
+    if (value < 0.0 || value > 4294967295.0 || floor(value) != value) return false;
+    *out = static_cast<u32>(value);
+    return true;
+}
+
+static bool azgaarPackAssignI32(const std::vector<double>& values, u32 index, i32* out) {
+    if (values.empty()) {
+        *out = 0;
+        return true;
+    }
+    double value = values[index];
+    if (value < -2147483648.0 || value > 2147483647.0 || floor(value) != value) return false;
+    *out = static_cast<i32>(value);
+    return true;
+}
+
+static json_t* azgaarPackJsonArray(const AzgaarMapDocument& document, AzgaarMapLogicalSection section) {
+    const AzgaarMapRecord* record = document.get(section);
+    if (!record || record->size == 0u) {
+        utils::warn("Azgaar optional %s is %s; collection stays empty",
+                    azgaarMapLogicalSectionName(section),
+                    record ? "empty" : "missing");
+        return nullptr;
+    }
+    json_error_t error = {};
+    json_t* root = azgaarJsonLoadLenient(record->data, record->size, &error);
+    if (!json_is_array(root)) {
+        utils::warn("Azgaar optional %s is malformed (%s); collection stays empty",
+                    azgaarMapLogicalSectionName(section),
+                    error.text);
+        if (root) json_decref(root);
+        return nullptr;
+    }
+    return root;
+}
+
+static void azgaarPackParseGoodsArray(AzgaarWorld* world, json_t* goods) {
+    if (!json_is_array(goods)) return;
+    u32 count = static_cast<u32>(json_array_size(goods));
+    world->goods.resize(count);
+    for (u32 i = 0u; i < count; ++i) {
+        AzgaarGood& good = world->goods[i];
+        good = AzgaarGood{};
+        json_t* obj = json_array_get(goods, i);
+        if (!json_is_object(obj)) {
+            utils::warn("Azgaar goods record %u is not an object", i);
+            continue;
+        }
+        good.id = static_cast<u32>(jsonNumberOr(obj, "i", static_cast<double>(i) + 1.0));
+        snprintf(good.name, sizeof(good.name), "%s", jsonStringOr(obj, "name", ""));
+        snprintf(good.icon, sizeof(good.icon), "%s", jsonStringOr(obj, "icon", ""));
+        snprintf(good.color, sizeof(good.color), "%s", jsonStringOr(obj, "color", ""));
+        snprintf(good.distribution, sizeof(good.distribution), "%s", jsonStringOr(obj, "distribution", ""));
+        snprintf(good.unit, sizeof(good.unit), "%s", jsonStringOr(obj, "unit", ""));
+        good.value = static_cast<float>(jsonNumberOr(obj, "value", 0.0));
+        good.carriage = static_cast<float>(jsonNumberOr(obj, "carriage", 0.0));
+    }
+}
+
+bool azgaarPackParseSettingsGoods(AzgaarWorld* world, json_t* settings) {
+    if (!world->populationDataEnabled || !json_is_object(settings)) return true;
+    json_t* goods = json_object_get(settings, "goods");
+    if (!json_is_array(goods)) return true;  // legacy record 41 is the fallback
+    azgaarPackParseGoodsArray(world, goods);
+    return true;
+}
+
+static void azgaarPackParseNamedCollection(const AzgaarMapDocument& document,
+                                           AzgaarMapLogicalSection section,
+                                           std::vector<AzgaarNamedRegion>* out) {
+    json_t* array = azgaarPackJsonArray(document, section);
+    if (!array) return;
+    out->resize(json_array_size(array));
+    parseNamedRegions(out->data(), static_cast<u32>(out->size()), array);
+    json_decref(array);
+}
+
+static void azgaarPackParseMarkets(AzgaarWorld* world, const AzgaarMapDocument& document) {
+    json_t* array = azgaarPackJsonArray(document, AzgaarMapMarkets);
+    if (!array) return;
+    u32 count = static_cast<u32>(json_array_size(array));
+    world->markets.resize(count);
+    for (u32 i = 0u; i < count; ++i) {
+        AzgaarMarket& market = world->markets[i];
+        market = AzgaarMarket{};
+        json_t* obj = json_array_get(array, i);
+        if (!json_is_object(obj)) continue;
+        market.id = static_cast<u32>(jsonNumberOr(obj, "i", static_cast<double>(i) + 1.0));
+        market.centerBurgId = static_cast<u32>(jsonNumberOr(obj, "centerBurgId", 0.0));
+        azgaarHexToRgb(jsonStringOr(obj, "color", "#999999"), market.color);
+    }
+    json_decref(array);
+}
+
+static void azgaarPackParseDeals(AzgaarWorld* world, const AzgaarMapDocument& document) {
+    json_t* array = azgaarPackJsonArray(document, AzgaarMapDeals);
+    if (!array) return;
+    u32 count = static_cast<u32>(json_array_size(array));
+    world->deals.resize(count);
+    for (u32 i = 0u; i < count; ++i) {
+        json_t* entry = json_array_get(array, i);
+        if (!json_is_array(entry) || json_array_size(entry) != 9u) {
+            utils::warn("Azgaar deal record %u is not a nine-value tuple", i);
+            continue;
+        }
+        AzgaarDeal deal = {};
+        bool valid = true;
+        for (u32 k = 0u; k < 9u; ++k) {
+            json_t* value = json_array_get(entry, k);
+            if (!json_is_number(value)) {
+                utils::warn("Azgaar deal record %u has a non-numeric value at %u", i, k);
+                valid = false;
+                break;
+            }
+            deal.values[k] = json_number_value(value);
+        }
+        if (valid) world->deals[i] = deal;
+    }
+    json_decref(array);
+}
+
+static bool azgaarPackReadU32Array(json_t* array, std::vector<u32>* out) {
+    if (!json_is_array(array)) return false;
+    out->clear();
+    u32 count = static_cast<u32>(json_array_size(array));
+    out->resize(count);
+    for (u32 i = 0u; i < count; ++i) {
+        json_t* value = json_array_get(array, i);
+        if (!json_is_number(value)) {
+            utils::warn("Azgaar U32 array entry %u is not numeric", i);
+            out->clear();
+            return false;
+        }
+        double number = json_number_value(value);
+        if (number < 0.0 || number > 4294967295.0 || floor(number) != number) {
+            utils::warn("Azgaar U32 array entry %u has invalid value %.17g", i, number);
+            out->clear();
+            return false;
+        }
+        (*out)[i] = static_cast<u32>(number);
+    }
+    return true;
+}
+
+static void azgaarPackParseZones(AzgaarWorld* world, const AzgaarMapDocument& document) {
+    json_t* array = azgaarPackJsonArray(document, AzgaarMapZones);
+    if (!array) return;
+    u32 count = static_cast<u32>(json_array_size(array));
+    world->zones.resize(count);
+    for (u32 i = 0u; i < count; ++i) {
+        AzgaarZone& zone = world->zones[i];
+        zone = AzgaarZone{};
+        json_t* obj = json_array_get(array, i);
+        if (!json_is_object(obj)) continue;
+        zone.id = static_cast<u32>(jsonNumberOr(obj, "i", static_cast<double>(i)));
+        snprintf(zone.name, sizeof(zone.name), "%s", jsonStringOr(obj, "name", ""));
+        snprintf(zone.type, sizeof(zone.type), "%s", jsonStringOr(obj, "type", ""));
+        if (!azgaarPackReadU32Array(json_object_get(obj, "cells"), &zone.cells)) {
+            utils::warn("Azgaar zone %u has an invalid cells array", zone.id);
+            continue;
+        }
+        for (u32 cell : zone.cells) {
+            if (cell >= world->packCellCount) {
+                utils::warn("Azgaar zone %u references missing pack cell %u", zone.id, cell);
+                zone.cells.clear();
+                break;
+            }
+        }
+    }
+    json_decref(array);
+}
+
+static void azgaarPackParseIce(AzgaarWorld* world, const AzgaarMapDocument& document) {
+    json_t* array = azgaarPackJsonArray(document, AzgaarMapIce);
+    if (!array) return;
+    u32 count = static_cast<u32>(json_array_size(array));
+    world->ice.resize(count);
+    for (u32 i = 0u; i < count; ++i) {
+        AzgaarIce& ice = world->ice[i];
+        ice = AzgaarIce{};
+        json_t* obj = json_array_get(array, i);
+        if (!json_is_object(obj)) continue;
+        ice.id = static_cast<u32>(jsonNumberOr(obj, "i", static_cast<double>(i)));
+        ice.cell = static_cast<u32>(jsonNumberOr(obj, "cell", jsonNumberOr(obj, "cellId", 0.0)));
+        json_t* points = json_object_get(obj, "points");
+        if (!json_is_array(points)) continue;
+        u32 pointCount = static_cast<u32>(json_array_size(points));
+        ice.pointsPx.reserve(static_cast<size_t>(pointCount) * 2u);
+        for (u32 p = 0u; p < pointCount; ++p) {
+            json_t* point = json_array_get(points, p);
+            if (!json_is_array(point) || json_array_size(point) < 2u ||
+                !json_is_number(json_array_get(point, 0u)) || !json_is_number(json_array_get(point, 1u))) {
+                utils::warn("Azgaar ice record %u has a malformed polyline", ice.id);
+                ice.pointsPx.clear();
+                break;
+            }
+            ice.pointsPx.push_back(static_cast<float>(json_number_value(json_array_get(point, 0u))));
+            ice.pointsPx.push_back(static_cast<float>(json_number_value(json_array_get(point, 1u))));
+        }
+    }
+    json_decref(array);
+}
+
+static void azgaarPackParseJourneys(AzgaarWorld* world, const AzgaarMapDocument& document) {
+    json_t* array = azgaarPackJsonArray(document, AzgaarMapJourneys);
+    if (!array) return;
+    u32 count = static_cast<u32>(json_array_size(array));
+    world->journeys.resize(count);
+    for (u32 i = 0u; i < count; ++i) {
+        AzgaarJourney& journey = world->journeys[i];
+        journey = AzgaarJourney{};
+        json_t* obj = json_array_get(array, i);
+        if (!json_is_object(obj)) continue;
+        journey.id = i;
+        snprintf(journey.name, sizeof(journey.name), "%s", jsonStringOr(obj, "name", ""));
+        snprintf(journey.type, sizeof(journey.type), "%s", jsonStringOr(obj, "type", ""));
+        json_t* segments = json_object_get(obj, "segments");
+        if (!json_is_array(segments)) continue;
+        u32 segmentCount = static_cast<u32>(json_array_size(segments));
+        journey.segments.resize(segmentCount);
+        for (u32 s = 0u; s < segmentCount; ++s) {
+            AzgaarJourneySegment& segment = journey.segments[s];
+            segment = AzgaarJourneySegment{};
+            json_t* segmentObj = json_array_get(segments, s);
+            if (!json_is_object(segmentObj)) continue;
+            segment.id = static_cast<u32>(jsonNumberOr(segmentObj, "i", static_cast<double>(s)));
+            snprintf(segment.name, sizeof(segment.name), "%s", jsonStringOr(segmentObj, "name", ""));
+            segment.from = static_cast<u32>(jsonNumberOr(segmentObj, "from", 0.0));
+            segment.to = static_cast<u32>(jsonNumberOr(segmentObj, "to", 0.0));
+            snprintf(segment.transport, sizeof(segment.transport), "%s", jsonStringOr(segmentObj, "transport", ""));
+            segment.speed = static_cast<float>(jsonNumberOr(segmentObj, "speed", 0.0));
+            segment.distance = static_cast<float>(jsonNumberOr(segmentObj, "distance", 0.0));
+            segment.duration = static_cast<float>(jsonNumberOr(segmentObj, "duration", 0.0));
+            if (!azgaarParseRoutePoints(json_object_get(segmentObj, "points"), &segment.points)) {
+                utils::warn("Azgaar journey %u segment %u has a malformed polyline", i, s);
+            } else {
+                for (const AzgaarRoutePoint& point : segment.points) {
+                    if (point.cell >= world->packCellCount) {
+                        utils::warn("Azgaar journey %u segment %u references missing pack cell %u",
+                                    i,
+                                    s,
+                                    point.cell);
+                        segment.points.clear();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    json_decref(array);
+}
+
+static void azgaarPackParseText(json_t* obj, const char* key, char* out, u32 outSize) {
+    const char* text = jsonStringOr(obj, key, nullptr);
+    if (text) {
+        snprintf(out, outSize, "%s", text);
+        return;
+    }
+    json_t* value = json_object_get(obj, key);
+    if (json_is_number(value)) snprintf(out, outSize, "%.17g", json_number_value(value));
+    else if (outSize) out[0] = '\0';
+}
+
+static void azgaarPackParseEvents(AzgaarWorld* world, const AzgaarMapDocument& document) {
+    json_t* array = azgaarPackJsonArray(document, AzgaarMapEvents);
+    if (!array) return;
+    u32 count = static_cast<u32>(json_array_size(array));
+    world->events.resize(count);
+    for (u32 i = 0u; i < count; ++i) {
+        AzgaarEvent& event = world->events[i];
+        event = AzgaarEvent{};
+        json_t* obj = json_array_get(array, i);
+        if (!json_is_object(obj)) continue;
+        event.id = static_cast<u32>(jsonNumberOr(obj, "i", static_cast<double>(i)));
+        azgaarPackParseText(obj, "type", event.type, sizeof(event.type));
+        azgaarPackParseText(obj, "name", event.name, sizeof(event.name));
+        azgaarPackParseText(obj, "start", event.start, sizeof(event.start));
+        azgaarPackParseText(obj, "end", event.end, sizeof(event.end));
+        if (strcmp(event.type, "vassalage") == 0) {
+            event.vassal = static_cast<u32>(jsonNumberOr(obj, "vassal", 0.0));
+            event.suzerain = static_cast<u32>(jsonNumberOr(obj, "suzerain", 0.0));
+        } else {
+            json_t* attackers = json_object_get(obj, "attackers");
+            json_t* defenders = json_object_get(obj, "defenders");
+            if (attackers || defenders || strcmp(event.type, "war") == 0) {
+                if (!azgaarPackReadU32Array(attackers, &event.attackers)) {
+                    utils::warn("Azgaar event %u has an invalid attackers array", event.id);
+                }
+                if (!azgaarPackReadU32Array(defenders, &event.defenders)) {
+                    utils::warn("Azgaar event %u has an invalid defenders array", event.id);
+                }
+            }
+        }
+    }
+    json_decref(array);
+}
+
+static bool azgaarPackKeyU32(const char* text, u32* out) {
+    if (!text || !*text) return false;
+    char* end = nullptr;
+    unsigned long value = strtoul(text, &end, 10);
+    if (end == text || !end || *end != '\0' || value > 0xFFFFFFFFul) return false;
+    *out = static_cast<u32>(value);
+    return true;
+}
+
+static void azgaarPackParseRouteLinks(AzgaarWorld* world, const AzgaarMapDocument& document) {
+    const AzgaarMapRecord* record = document.get(AzgaarMapCellRoutes);
+    if (!record || record->size == 0u) {
+        utils::warn("Azgaar optional pack.cells.routes is %s; route links stay empty",
+                    record ? "empty" : "missing");
+        return;
+    }
+    json_error_t error = {};
+    json_t* root = azgaarJsonLoadLenient(record->data, record->size, &error);
+    if (!json_is_object(root)) {
+        utils::warn("Azgaar pack.cells.routes is malformed (%s); route links stay empty", error.text);
+        if (root) json_decref(root);
+        return;
+    }
+    const char* cellKey;
+    json_t* links;
+    json_object_foreach(root, cellKey, links) {
+        u32 cell = 0u;
+        if (!azgaarPackKeyU32(cellKey, &cell) || cell >= world->packCellCount || !json_is_object(links)) {
+            utils::warn("Azgaar route-link cell key '%s' is invalid", cellKey);
+            continue;
+        }
+        const char* neighborKey;
+        json_t* route;
+        json_object_foreach(links, neighborKey, route) {
+            u32 neighbor = 0u;
+            if (!azgaarPackKeyU32(neighborKey, &neighbor) || neighbor >= world->packCellCount ||
+                !json_is_number(route)) {
+                utils::warn("Azgaar route link %u/%s is invalid", cell, neighborKey);
+                continue;
+            }
+            double routeId = json_number_value(route);
+            if (routeId < 0.0 || routeId > 4294967295.0 || floor(routeId) != routeId) {
+                utils::warn("Azgaar route link %u/%s has an invalid route id", cell, neighborKey);
+                continue;
+            }
+            world->routeLinks.push_back({cell, neighbor, static_cast<u32>(routeId)});
+        }
+    }
+    json_decref(root);
+}
+
+bool azgaarPackParse(AzgaarWorld* world, const AzgaarMapDocument& document) {
+    if (world->packCells.empty() || world->packCellCount != world->packCells.size()) return false;
+    const u32 count = world->packCellCount;
+    std::vector<double> biome, burg, conf, culture, fl, population, river, s, state;
+    std::vector<double> religion, province, good, market, prosperity, development;
+    bool valid = true;
+    valid = azgaarPackReadArray(document, AzgaarMapPackBiome, count, true, &biome) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackBurg, count, true, &burg) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackConf, count, true, &conf) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackCulture, count, true, &culture) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackFl, count, true, &fl) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackPopulation, count, true, &population) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackRiver, count, true, &river) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackS, count, true, &s) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackState, count, true, &state) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackReligion, count, false, &religion) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackProvince, count, false, &province) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackGoods, count, false, &good) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackMarket, count, false, &market) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackProsperity, count, false, &prosperity) && valid;
+    valid = azgaarPackReadArray(document, AzgaarMapPackDevelopment, count, false, &development) && valid;
+    if (!valid) return false;
+
+    for (u32 i = 0u; i < count; ++i) {
+        AzgaarPackCell& cell = world->packCells[i];
+        if (!azgaarPackAssignU32(biome, i, &cell.biome) || !azgaarPackAssignU32(burg, i, &cell.burg) ||
+            !azgaarPackAssignU32(conf, i, &cell.conf) || !azgaarPackAssignU32(culture, i, &cell.culture) ||
+            !azgaarPackAssignU32(fl, i, &cell.fl) || !azgaarPackAssignU32(river, i, &cell.river) ||
+            !azgaarPackAssignI32(s, i, &cell.s) || !azgaarPackAssignU32(state, i, &cell.state) ||
+            !azgaarPackAssignU32(religion, i, &cell.religion) || !azgaarPackAssignU32(province, i, &cell.province) ||
+            !azgaarPackAssignU32(good, i, &cell.good) || !azgaarPackAssignU32(market, i, &cell.market) ||
+            !azgaarPackAssignU32(prosperity, i, &cell.prosperity) ||
+            !azgaarPackAssignU32(development, i, &cell.development)) {
+            utils::warn("Azgaar pack array contains an invalid ID at cell %u", i);
+            return false;
+        }
+        if (population[i] < 0.0) {
+            utils::warn("Azgaar pack population is negative at cell %u", i);
+            return false;
+        }
+        cell.population = static_cast<float>(population[i]);
+    }
+    world->packDataValid = true;
+
+    if (world->goods.empty()) {
+        json_t* goods = azgaarPackJsonArray(document, AzgaarMapGoods);
+        if (goods) {
+            azgaarPackParseGoodsArray(world, goods);
+            json_decref(goods);
+        }
+    }
+    azgaarPackParseRouteLinks(world, document);
+    azgaarPackParseNamedCollection(document, AzgaarMapCultures, &world->cultures);
+    azgaarPackParseNamedCollection(document, AzgaarMapReligions, &world->religions);
+    azgaarPackParseMarkets(world, document);
+    azgaarPackParseDeals(world, document);
+    azgaarPackParseZones(world, document);
+    azgaarPackParseIce(world, document);
+    azgaarPackParseJourneys(world, document);
+    azgaarPackParseEvents(world, document);
+    return true;
 }
 
 // Convert a "#rrggbb" hex colour to [0,1] RGB.  Returns neutral grey on error.
@@ -2574,28 +3215,51 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     const char* data = world->jsonData.data;
     u32 size         = world->jsonData.size;
 
+    AzgaarMapDocument document;
+    if (!document.load(data, size, path)) {
+        azgaarWorldDestroy(world);
+        return false;
+    }
+    const char* populationEnv = getenv("ENGINE_AZGAAR_POPULATION_PARSER");
+    world->populationDataEnabled = populationEnv && atoi(populationEnv) != 0;
+
     // --- header / settings ---
     u32 paramsLen = 0u;
-    const char* params =
-        azgaarMapSection(data, size, 0u, &paramsLen);  // version|...|seed|width|height|mapId
-    u32 settingsLen      = 0u;
-    const char* settings = azgaarMapSection(data, size, 1u, &settingsLen);
+    const char* params = azgaarRecordData(document.get(AzgaarMapParams), &paramsLen);
+    u32 settingsLen = 0u;
+    const char* settings = azgaarRecordData(document.get(AzgaarMapSettings), &settingsLen);
     if (!params || !settings) {
         utils::warn("Azgaar .map is missing header/settings: %s", path);
         azgaarWorldDestroy(world);
         return false;
     }
 
-    world->widthPx       = azgaarMapFieldDouble(params, paramsLen, 4u, 0.0);
-    world->heightPx      = azgaarMapFieldDouble(params, paramsLen, 5u, 0.0);
+    azgaarMapFieldStr(params,
+                      paramsLen,
+                      0u,
+                      world->version,
+                      sizeof(world->version),
+                      "unknown");
+    azgaarMapFieldStr(params, paramsLen, 3u, world->seed, sizeof(world->seed), "0");
+    world->mapId = static_cast<u64>(azgaarMapFieldDouble(params, paramsLen, 6u, 0.0));
+    world->widthPx  = azgaarMapFieldDouble(params, paramsLen, 4u, 0.0);
+    world->heightPx = azgaarMapFieldDouble(params, paramsLen, 5u, 0.0);
 
     // FMG 1.16x stores settings as a JSON object; older saves use pipe-delimited
     // fields.  Support both: the JSON payload carries distance/height units and
     // winds nested under `units` / `climate`.
+    char graphSampling[24] = "square";
+    double graphJitter = 0.9;
     bool settingsParsed = false;
     if (settingsLen > 0u && settings[0] == '{') {
         json_error_t settingsErr = {};
         json_t* root = json_loadb(settings, settingsLen, 0, &settingsErr);
+        if (!json_is_object(root)) {
+            utils::warn("Azgaar .map settings JSON is malformed: %s", settingsErr.text);
+            if (root) json_decref(root);
+            azgaarWorldDestroy(world);
+            return false;
+        }
         if (json_is_object(root)) {
             json_t* units    = json_object_get(root, "units");
             json_t* distance = json_is_object(units) ? json_object_get(units, "distance") : nullptr;
@@ -2625,6 +3289,17 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
             json_t* winds   = json_is_object(climate) ? json_object_get(climate, "winds")
                                                       : json_object_get(root, "winds");
             azgaarParseWindsArray(winds, world->winds);
+            json_t* graph = json_object_get(root, "graph");
+            snprintf(graphSampling,
+                     sizeof(graphSampling),
+                     "%s",
+                     jsonStringOr(graph, "sampling", "square"));
+            graphJitter = jsonNumberOr(graph, "jitter", 0.9);
+            const char* settingsSeed = jsonStringOr(root, "seed", nullptr);
+            if (settingsSeed && *settingsSeed && strcmp(world->seed, "0") == 0) {
+                snprintf(world->seed, sizeof(world->seed), "%s", settingsSeed);
+            }
+            if (world->populationDataEnabled) azgaarPackParseSettingsGoods(world, root);
             settingsParsed = true;
         }
         json_decref(root);
@@ -2645,6 +3320,12 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
                           world->mapName,
                           sizeof(world->mapName),
                           "Unnamed");
+        azgaarMapFieldStr(settings,
+                          settingsLen,
+                          2u,
+                          graphSampling,
+                          sizeof(graphSampling),
+                          "square");
         azgaarParseWinds(settings, settingsLen, world->winds);
     }
     if (world->heightExponent <= 0.0) world->heightExponent = 1.0;
@@ -2658,10 +3339,15 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     // pixel extent — that corrupts the authored scale and changes the world
     // size with the chosen resolution.
     world->metersPerPixel = world->distanceScale * unitToMeters(world->distanceUnit);
+    if (world->widthPx <= 0.0 || world->heightPx <= 0.0 || world->metersPerPixel <= 0.0) {
+        utils::warn("Azgaar .map has invalid dimensions or distance scale: %s", path);
+        azgaarWorldDestroy(world);
+        return false;
+    }
 
     // --- grid points + boundary + heights ---
-    u32 gridLen          = 0u;
-    const char* gridJson = azgaarMapSection(data, size, 6u, &gridLen);
+    u32 gridLen = 0u;
+    const char* gridJson = azgaarRecordData(document.get(AzgaarMapGrid), &gridLen);
     if (!gridJson) {
         utils::warn("Azgaar .map has no grid section: %s", path);
         azgaarWorldDestroy(world);
@@ -2682,6 +3368,35 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
         return false;
     }
     u32 pointCount = static_cast<u32>(json_array_size(pointsArr));
+    std::vector<AzgaarPackPoint> gridPoints(pointCount);
+    std::vector<AzgaarPackPoint> boundaryPoints;
+    std::vector<u8> lakeFeatures;
+    double gridSpacing = jsonNumberOr(grid, "spacing", 1.0);
+    json_t* boundaryArr = json_object_get(grid, "boundary");
+    if (json_is_array(boundaryArr)) {
+        u32 count = static_cast<u32>(json_array_size(boundaryArr));
+        boundaryPoints.resize(count);
+        for (u32 i = 0u; i < count; ++i) {
+            json_t* point = json_array_get(boundaryArr, i);
+            if (json_is_array(point) && json_array_size(point) >= 2u) {
+                boundaryPoints[i].x = json_number_value(json_array_get(point, 0u));
+                boundaryPoints[i].y = json_number_value(json_array_get(point, 1u));
+            }
+        }
+    }
+    json_t* featuresArr = json_object_get(grid, "features");
+    if (json_is_array(featuresArr)) {
+        u32 count = static_cast<u32>(json_array_size(featuresArr));
+        lakeFeatures.assign(count, 0u);
+        for (u32 i = 0u; i < count; ++i) {
+            json_t* feature = json_array_get(featuresArr, i);
+            if (!json_is_object(feature)) continue;
+            u32 id = static_cast<u32>(jsonNumberOr(feature, "i", static_cast<double>(i)));
+            if (id >= lakeFeatures.size()) lakeFeatures.resize(static_cast<size_t>(id) + 1u, 0u);
+            const char* type = jsonStringOr(feature, "type", "");
+            lakeFeatures[id] = strcmp(type, "lake") == 0 ? 1u : 0u;
+        }
+    }
     // cellsX/cellsY no longer used — pixel-resolution heightmap replaces the coarse grid
     if (pointCount == 0u) {
         utils::warn("Azgaar .map grid has no points");
@@ -2690,24 +3405,24 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
         return false;
     }
 
-    // heights (section 7): comma separated Uint8 values, one per grid cell.
-    u32 heightsLen         = 0u;
-    const char* heightsCsv = azgaarMapSection(data, size, 7u, &heightsLen);
+    // heights (section 7): exactly one integer Uint8 value per grid cell.
+    std::vector<double> heightValues;
+    if (!azgaarPackReadCsv(document.get(AzgaarMapGridHeights), pointCount, &heightValues)) {
+        utils::warn("Azgaar .map heights do not contain exactly %u values: %s", pointCount, path);
+        json_decref(grid);
+        azgaarWorldDestroy(world);
+        return false;
+    }
     std::vector<u8> heights(pointCount, 0u);
-    if (heightsCsv) {
-        u32 i            = 0u;
-        const char* s    = heightsCsv;
-        const char* endp = heightsCsv + heightsLen;
-        while (i < pointCount && s < endp) {
-            while (s < endp && (*s == ' ' || *s == '\n' || *s == '\r' || *s == '\t')) s++;
-            if (s >= endp) break;
-            char* term      = nullptr;
-            unsigned long v = strtoul(s, &term, 10);
-            if (term == s) break;
-            heights[i++] = static_cast<u8>(v > 255u ? 255u : v);
-            s            = term;
-            while (s < endp && *s == ',') s++;  // tolerate stray commas
+    for (u32 i = 0u; i < pointCount; ++i) {
+        double value = heightValues[i];
+        if (value < 0.0 || value > 100.0 || floor(value) != value) {
+            utils::warn("Azgaar .map height at cell %u is outside 0..100: %s", i, path);
+            json_decref(grid);
+            azgaarWorldDestroy(world);
+            return false;
         }
+        heights[i] = static_cast<u8>(value);
     }
 
     // precipitation (section 8) + temperature (section 11): per-grid-cell
@@ -2725,10 +3440,10 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     bool hasClimate = false;
     {
         u32 precLen = 0u, tempLen = 0u, featLen = 0u, coastLen = 0u;
-        const char* precCsv  = azgaarMapSection(data, size, 8u, &precLen);
-        const char* tempCsv  = azgaarMapSection(data, size, 11u, &tempLen);
-        const char* featCsv  = azgaarMapSection(data, size, 9u, &featLen);
-        const char* coastCsv = azgaarMapSection(data, size, 10u, &coastLen);
+        const char* precCsv = azgaarRecordData(document.get(AzgaarMapGridPrecipitation), &precLen);
+        const char* tempCsv = azgaarRecordData(document.get(AzgaarMapGridTemperature), &tempLen);
+        const char* featCsv = azgaarRecordData(document.get(AzgaarMapGridFeatures), &featLen);
+        const char* coastCsv = azgaarRecordData(document.get(AzgaarMapGridCoast), &coastLen);
         azgaarParseCsvInts(precCsv, precLen, prec.data(), pointCount);
         azgaarParseCsvInts(tempCsv, tempLen, temp.data(), pointCount);
         azgaarParseCsvInts(featCsv, featLen, feature.data(), pointCount);
@@ -2749,8 +3464,10 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     for (u32 i = 0u; i < pointCount; i++) {
         json_t* pt = json_array_get(pointsArr, i);
         if (json_is_array(pt) && json_array_size(pt) >= 2) {
-            world->cells[i].x = static_cast<float>(json_number_value(json_array_get(pt, 0)));
-            world->cells[i].y = static_cast<float>(json_number_value(json_array_get(pt, 1)));
+            gridPoints[i].x = json_number_value(json_array_get(pt, 0u));
+            gridPoints[i].y = json_number_value(json_array_get(pt, 1u));
+            world->cells[i].x = static_cast<float>(gridPoints[i].x);
+            world->cells[i].y = static_cast<float>(gridPoints[i].y);
         }
         world->cells[i].height = static_cast<float>(heights[i]);
         // Moisture approximates FMG's `4 + mean(land-neighbour prec + self)`;
@@ -2767,6 +3484,7 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
                                      : (heights[i] >= AZGAAR_SEA_LEVEL_HEIGHT
                                             ? AZGAAR_COAST_INTERIOR_LAND
                                             : AZGAAR_COAST_DEEP_WATER);
+        world->cells[i].coastType = coast[i];
         world->cells[i].feature = feature[i] > 0 ? static_cast<u32>(feature[i]) : 0u;
         if (heights[i] >= AZGAAR_SEA_LEVEL_HEIGHT && static_cast<float>(heights[i]) > maxLandH) {
             maxLandH = static_cast<float>(heights[i]);
@@ -2778,7 +3496,7 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     // JSON array; entry 0 is Marine.  Colours drive the terrain tint.
     {
         u32 biomesLen          = 0u;
-        const char* biomesJson = azgaarMapSection(data, size, 3u, &biomesLen);
+        const char* biomesJson = azgaarRecordData(document.get(AzgaarMapBiomes), &biomesLen);
         if (biomesJson && biomesLen > 0u) {
             json_t* biomesArr = json_loadb(biomesJson, biomesLen, 0, &jerr);
             if (json_is_array(biomesArr)) {
@@ -2846,6 +3564,51 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
                 }
             }
             json_decref(biomesArr);
+        }
+    }
+    if (world->populationDataEnabled) {
+        AzgaarPackBuildInput input = {};
+        input.cells = &world->cells;
+        input.points = &gridPoints;
+        input.boundary = &boundaryPoints;
+        input.lakeFeatures = &lakeFeatures;
+        input.spacing = static_cast<float>(gridSpacing);
+        input.sampling = graphSampling;
+        input.jitter = graphJitter;
+        char packError[256] = {};
+        if (!azgaarPackBuild(world, input, packError, sizeof(packError))) {
+            utils::warn("Azgaar pack geometry was not enabled: %s", packError);
+        } else if (!buildPackCellGrid(world)) {
+            utils::warn("Azgaar pack spatial index could not be built; population queries stay disabled");
+            world->packCells.clear();
+            world->packCellCount = 0u;
+            world->packCellGrid = AzgaarCellGrid{};
+        } else if (!azgaarPackParse(world, document)) {
+            utils::warn("Azgaar pack arrays failed validation; population queries stay disabled");
+            world->packCells.clear();
+            world->packCellCount = 0u;
+            world->packCellGrid = AzgaarCellGrid{};
+            world->packDataValid = false;
+        } else if (!azgaarValidatePackSpatialIndex(world)) {
+            utils::warn("Azgaar pack spatial index failed validation; population queries stay disabled");
+            world->packCells.clear();
+            world->packCellCount = 0u;
+            world->packCellGrid = AzgaarCellGrid{};
+            world->packDataValid = false;
+        } else {
+            utils::info("Azgaar pack cells reconstructed and validated: %u; records: links=%u goods=%u markets=%u "
+                        "deals=%u zones=%u ice=%u journeys=%u events=%u cultures=%u religions=%u",
+                        world->packCellCount,
+                        static_cast<u32>(world->routeLinks.size()),
+                        static_cast<u32>(world->goods.size()),
+                        static_cast<u32>(world->markets.size()),
+                        static_cast<u32>(world->deals.size()),
+                        static_cast<u32>(world->zones.size()),
+                        static_cast<u32>(world->ice.size()),
+                        static_cast<u32>(world->journeys.size()),
+                        static_cast<u32>(world->events.size()),
+                        static_cast<u32>(world->cultures.size()),
+                        static_cast<u32>(world->religions.size()));
         }
     }
     json_decref(grid);
@@ -2982,7 +3745,7 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
 
     // Political regions (states / provinces) for zone name lookups.
     u32 statesLen          = 0u;
-    const char* statesJson = azgaarMapSection(data, size, 14u, &statesLen);
+    const char* statesJson = azgaarRecordData(document.get(AzgaarMapStates), &statesLen);
     if (statesJson && statesLen > 0u) {
         json_t* states = json_loadb(statesJson, statesLen, 0, &jerr);
         if (json_is_array(states)) {
@@ -2993,7 +3756,7 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
         json_decref(states);
     }
     u32 provLen          = 0u;
-    const char* provJson = azgaarMapSection(data, size, 30u, &provLen);
+    const char* provJson = azgaarRecordData(document.get(AzgaarMapProvinces), &provLen);
     if (provJson && provLen > 0u) {
         json_t* provinces = json_loadb(provJson, provLen, 0, &jerr);
         if (json_is_array(provinces)) {
@@ -3011,7 +3774,7 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     // not map onto our grid cells, so blank them to force position-based
     // height sampling in the road corridor builder.
     u32 routesLen          = 0u;
-    const char* routesJson = azgaarMapSection(data, size, 37u, &routesLen);
+    const char* routesJson = azgaarRecordData(document.get(AzgaarMapRoutes), &routesLen);
     if (routesJson && routesLen > 0u) {
         json_t* routes = json_loadb(routesJson, routesLen, 0, &jerr);
         if (json_is_array(routes)) {
@@ -3028,17 +3791,17 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     // Workstream C (rivers): parse section 32 (metadata) + section 5 (SVG
     // centerlines) and join them into world->rivers.  Failure-tolerant: a
     // missing section simply yields zero rivers (warn + empty).
-    parseRivers(world, data, size);
+    parseRivers(world, document);
 
     // Workstream D (settlements): parse section 15 burgs into world->settlements
     // (positions -> world space, footprint from population, state colours).
     // Failure-tolerant: a missing section leaves zero settlements (D9).
-    parseSettlements(world, data, size);
+    parseSettlements(world, document);
 
     // Workstream E (landmarks): parse section 35 markers into world->markers
     // (positions -> world space, kind from the `type` string).  Failure-
     // tolerant: a missing section leaves zero markers.
-    parseMarkers(world, data, size);
+    parseMarkers(world, document);
 
     utils::info(
         "Azgaar .map loaded: %s %.0fx%.0f px, %.3f %s/px (%.1f m/px), height=%s exponent=%.2f, "
@@ -3081,6 +3844,17 @@ void azgaarWorldDestroy(AzgaarWorld* world) {
     world->settlements.clear();
     world->markers.clear();
     world->packCells.clear();
+    world->packCellGrid = AzgaarCellGrid{};
+    world->routeLinks.clear();
+    world->goods.clear();
+    world->markets.clear();
+    world->deals.clear();
+    world->zones.clear();
+    world->ice.clear();
+    world->journeys.clear();
+    world->events.clear();
+    world->cultures.clear();
+    world->religions.clear();
     world->states.clear();
     world->provinces.clear();
     world->biomes.clear();

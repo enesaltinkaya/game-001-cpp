@@ -1,5 +1,8 @@
 #pragma once
 
+#include "Defines.h"
+#include <vector>
+
 // Delaunator: Delaunay triangulation of a 2D point set.
 //
 // Faithful C port of Mapbox's "delaunator" (the same algorithm Azgaar's

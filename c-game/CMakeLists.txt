@@ -2,7 +2,27 @@ file(GLOB_RECURSE cSrc CONFIGURE_DEPENDS "*.cpp")
 # exclude scripts/ and any stray build/ dirs inside the source tree
 list(FILTER cSrc EXCLUDE REGEX ".*/scripts/.*")
 list(FILTER cSrc EXCLUDE REGEX ".*/build/.*")
+list(FILTER cSrc EXCLUDE REGEX ".*/tests/.*")
 add_executable(c-game ${cSrc})
+
+add_executable(azgaar-map-tests
+    tests/AzgaarMapTests.cpp
+    game/azgaar/AzgaarMapDocument.cpp
+    game/azgaar/AzgaarPack.cpp
+    game/azgaar/Delaunator.cpp)
+target_include_directories(azgaar-map-tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/game
+    ${CMAKE_SOURCE_DIR}/c-utils
+    ${thirdparty}
+    ${thirdparty}/libzip/git/${platform_dir}/
+    ${thirdparty}/ktx/git/include/
+    ${thirdparty}/sdl/git/include/
+    ${thirdparty}/jansson/git/${platform_dir}/include
+    ${thirdparty}/jansson/git/src)
+target_link_libraries(azgaar-map-tests PRIVATE
+    ${thirdparty}/jansson/git/${platform_dir}/lib/libjansson.a)
+target_compile_definitions(azgaar-map-tests PRIVATE
+    AZGAAR_TEST_MAP_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/pak_1/azgaar")
 
 # libktx.a bundles its own zstd beside the Basis encoder, which collides with
 # the project's libzstd.a (same ZSTD_* symbols, older bundled version).  Strip

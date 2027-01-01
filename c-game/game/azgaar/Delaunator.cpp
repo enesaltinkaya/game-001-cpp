@@ -3,14 +3,15 @@
 #include <math.h>
 #include <float.h>
 
-// Robust predicates are not available here; Azgaar's jittered grid points are
-// well separated so plain double arithmetic is sufficient (this matches what
-// d3-delaunay falls back to).  Convention: positive => counter-clockwise.
+// Match robust-predicates' orientation sign. Long double keeps the determinant
+// accurate on the regular, nearly-collinear FMG lattice.
 namespace game {
-static inline double orient2d(double ax, double ay,
-                              double bx, double by,
-                              double cx, double cy) {
-    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+static inline long double orient2d(double ax, double ay,
+                                   double bx, double by,
+                                   double cx, double cy) {
+    long double detleft = (static_cast<long double>(ay) - cy) * (static_cast<long double>(bx) - cx);
+    long double detright = (static_cast<long double>(ax) - cx) * (static_cast<long double>(by) - cy);
+    return detleft - detright;
 }
 
 static inline double delaunatorDist(double ax, double ay, double bx, double by) {
@@ -22,7 +23,7 @@ static inline double delaunatorDist(double ax, double ay, double bx, double by) 
 // Monotonically increases with real angle, but doesn't need expensive trig.
 static inline double pseudoAngle(double dx, double dy) {
     double denom = fabs(dx) + fabs(dy);
-    if (denom == 0.0) return 0.0;
+    if (denom == 0.0) return 0.25;
     double p = dx / denom;
     return (dy > 0.0 ? 3.0 - p : 1.0 + p) / 4.0;  // [0..1]
 }
@@ -326,6 +327,8 @@ static void delaunatorUpdate(DelaunayCtx& c) {
 
     double centerX, centerY;
     delaunatorCircumcenter(i0x, i0y, i1x, i1y, i2x, i2y, &centerX, &centerY);
+    c.cx = centerX;
+    c.cy = centerY;
 
     for (u32 i = 0; i < n; i++) {
         c.dists[i] = delaunatorDist(coords[2 * i], coords[2 * i + 1], centerX, centerY);

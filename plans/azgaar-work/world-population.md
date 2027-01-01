@@ -1,6 +1,6 @@
 # Azgaar world-population plan
 
-_Status: Draft — planning only; no implementation has been started._
+_Status: Phase 0 IN PROGRESS — foundation implemented behind `ENGINE_AZGAAR_POPULATION_PARSER=1`, but Phase 0 is NOT complete. Continue from the remaining acceptance checklist below; Phases 1–6 are pending._
 
 ## 1. Objective
 
@@ -182,6 +182,62 @@ placeholders for every unsupported marker, good, resource, or NPC.
   labels are debug-only. Provide a debug toggle for clean screenshots and performance tests.
 - A placeholder must retain its source ID and display metadata so replacing it with a
   final model later does not change placement or label identity.
+
+## 3.6 Phase 0 implementation notes
+
+The loader now resolves one logical layout per load instead of using physical
+indices directly. The first 47 records retain their legacy logical order. Newer
+layouts append records in this order:
+
+| Physical index | Logical record |
+| ---: | --- |
+| 47 | `addedLabels` |
+| 48 | `styleData` |
+| 49 | `relief` |
+| 50 | `layers` |
+| 51 | `graphOverride` |
+| 52 | `journeys` |
+| 53 | `legends` |
+| 54 | `pack.cells.prosperity` |
+| 55 | `pack.cells.development` |
+| 56 | `events` |
+
+The resolver accepts the legacy 47-record family and the structurally validated
+48–57-record extended families. Unknown version/count combinations fail with an
+actionable warning. Missing params, settings, grid, or heights records are
+required failures; missing or malformed optional records warn and disable only
+their consumers. A trailing empty CRLF record is retained, matching FMG's split
+behaviour.
+
+Pack geometry is reconstructed with the FMG 1.162 `Pack.generate` rules and the
+same Voronoi neighbor ordering. Raw `grid.cells.t` is preserved separately from
+the climate-adjusted coast field. The Delaunator port now matches FMG's
+`robust-predicates` orientation sign, seed circumcenter, and zero-angle hash
+behaviour. Pack array lengths and IDs are validated before population queries
+are enabled. The new arrays and record collections are opt-in through
+`ENGINE_AZGAAR_POPULATION_PARSER=1`; the default path does not build them.
+
+Validation added so far:
+
+- `build/c-game/azgaar-map-tests` covers synthetic layout failures and rebuilds
+  both reference maps twice. The active map produces 38,609 pack cells and the
+  legacy fixture produces 5,633, with deterministic representative positions.
+- A headless enabled run validates all pack arrays and compares indexed nearest
+  cell queries with linear queries at map boundaries and sampled cells.
+- Clean headless frames were inspected with the flag off and on. Byte hashes are
+  not a useful equality check because repeated default runs also vary at a
+  similar pixel level; no new population props are generated in Phase 0.
+
+### Remaining Phase 0 acceptance (not complete)
+
+- Run the full `azgaarWorldLoad` path for the active map, the legacy fixture, and
+  synthetic unknown-layout, missing-required, and missing-optional fixtures.
+  The current standalone tests exercise the document resolver and pack builder
+  directly, not that complete loader path.
+- Record before/after existing-instance hashes and repeated-load/tile-regeneration
+  hashes required by §4 and §5.
+- Record expected zone and population query results at known pack cells and map
+  boundaries, including the authored values they must return.
 
 ## 4. Phases
 
