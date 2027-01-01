@@ -52,6 +52,7 @@ build-win*
 out
 .aider*
 .serena
+.miniagent/
 *screenshot*
 !screenshot.md
 
