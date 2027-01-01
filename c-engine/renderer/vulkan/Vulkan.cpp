@@ -321,6 +321,9 @@ void vulkanInit(void) {
     addPass(&vulkanDebugNavMeshPass);
     addPass(&vulkanScenePass);
     addPass(&vulkanSkyboxPass);
+    // Ground decals must be composited before the river so visible water
+    // overlays them naturally instead of requiring per-pixel road holes.
+    addPass(&vulkanDecalPass);
     addPass(&vulkanAzgaarRiverPass);
     addPass(&vulkanAzgaarWaterPass);
     addPass(&vulkanAzgaarWeatherPass);
@@ -329,7 +332,6 @@ void vulkanInit(void) {
     addPass(&vulkanSsrPass);
     addPass(&vulkanAOPass);
     addPass(&vulkanVolumetricPass);
-    addPass(&vulkanDecalPass);
     addPass(&vulkanCompositePass);
     // Occluded silhouette targets (the player) are stamped black onto the
     // composite color before TAA/upscaling so the outline gets antialiased.
