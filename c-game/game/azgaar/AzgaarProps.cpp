@@ -976,6 +976,8 @@ namespace game {
 // authored vertex colours prevent the biome/instance tint flattening the wood.
 #define BRIDGE_SEG     12
     static constexpr u32 kBridgePlanks = 24;
+    static constexpr float kBridgeWoodUvScaleAlong  = 6.0f;
+    static constexpr float kBridgeWoodUvScaleAcross = 10.0f;
 
     static constexpr u32 kBridgeColliderSegments = BRIDGE_SEG;
     static constexpr u32 kBridgeRailStations     = 7;
@@ -1033,6 +1035,89 @@ namespace game {
         mb->hasVertexColors = true;
     }
 
+    static float bridgeUVOffset(float x, float y, float z, u32 salt) {
+        u32 h = salt * 0x9e3779b9u;
+        h ^= static_cast<u32>(static_cast<i32>(floorf(x * 1000.0f))) * 0x85ebca6bu;
+        h ^= static_cast<u32>(static_cast<i32>(floorf(y * 1000.0f))) * 0xc2b2ae35u;
+        h ^= static_cast<u32>(static_cast<i32>(floorf(z * 1000.0f))) * 0x27d4eb2fu;
+        h = (h ^ (h >> 16)) * 0x7feb352du;
+        h = (h ^ (h >> 15)) * 0x846ca68bu;
+        h ^= h >> 16;
+        return static_cast<float>(h & 0xFFFFFFu) / 16777215.0f;
+    }
+
+    // Map each box face in local space, with U following the longest member
+    // axis.  Longitudinal members keep their U coordinate continuous across
+    // segments; independent planks and posts get a deterministic offset so
+    // they do not all display the same grain.
+    static void mbBridgeBoxUV(MeshBuilder* mb,
+                              u32 start,
+                              float cx,
+                              float cy,
+                              float cz,
+                              float hx,
+                              float hy,
+                              float hz) {
+        int grainAxis = 0;
+        if (hy > hx && hy >= hz) grainAxis = 1;
+        else if (hz >= hx && hz >= hy) grainAxis = 2;
+
+        float offsetU = 0.0f;
+        float offsetV = 0.0f;
+        if (grainAxis == 2) {
+            // Do not offset U: adjacent rail/beam segments must join seamlessly.
+            offsetV = bridgeUVOffset(cx, 0.0f, 0.0f, 17u);
+        } else {
+            offsetU = bridgeUVOffset(cx, cy, cz, 11u);
+            offsetV = bridgeUVOffset(cx, cy, cz, 29u);
+        }
+
+        for (u32 i = start; i < mb->vertCount; i++) {
+            engine::PropsVertex* p = &mb->verts[i];
+            float x = p->position[0];
+            float y = p->position[1];
+            float z = p->position[2];
+            float u = 0.0f;
+            float v = 0.0f;
+            if (grainAxis == 0) {
+                if (fabsf(p->normal[0]) > 0.5f) {
+                    u = z;
+                    v = y;
+                } else if (fabsf(p->normal[2]) > 0.5f) {
+                    u = x;
+                    v = y;
+                } else {
+                    u = x;
+                    v = z;
+                }
+            } else if (grainAxis == 1) {
+                if (fabsf(p->normal[1]) > 0.5f) {
+                    u = x;
+                    v = z;
+                } else if (fabsf(p->normal[2]) > 0.5f) {
+                    u = y;
+                    v = x;
+                } else {
+                    u = y;
+                    v = z;
+                }
+            } else {
+                if (fabsf(p->normal[2]) > 0.5f) {
+                    u = x;
+                    v = y;
+                } else if (fabsf(p->normal[0]) > 0.5f) {
+                    u = z;
+                    v = y;
+                } else {
+                    u = z;
+                    v = x;
+                }
+            }
+            p->uv[0] = u * kBridgeWoodUvScaleAlong + offsetU;
+            p->uv[1] = v * kBridgeWoodUvScaleAcross + offsetV;
+        }
+    }
+
     // Axis-aligned box helper with an optional slope along local Z.  The box
     // is rotated around X after mbBox emits its flat, outward-facing verts.
     static void mbBridgeBox(MeshBuilder* mb,
@@ -1048,6 +1133,7 @@ namespace game {
         mbEnsureCapacity(mb, 24, 36);
         u32 start = mb->vertCount;
         mbBox(mb, cx, cz, cy - hy, cy + hy, hx, hz);
+        mbBridgeBoxUV(mb, start, cx, cy, cz, hx, hy, hz);
         float angle = -atanf(slope);
         float c     = cosf(angle);
         float s     = sinf(angle);
@@ -1127,6 +1213,32 @@ namespace game {
                     texId);
     }
 
+    static void mbBridgePileUV(MeshBuilder* mb,
+                               u32 start,
+                               float cx,
+                               float cz,
+                               float baseY,
+                               float radius) {
+        float offsetU = bridgeUVOffset(cx, baseY, cz, 43u);
+        float offsetV = bridgeUVOffset(cx, baseY, cz, 59u);
+        float aroundTiles = fmaxf(
+            1.0f,
+            floorf(2.0f * static_cast<float>(M_PI) * radius * kBridgeWoodUvScaleAcross + 0.5f));
+        for (u32 i = start; i < mb->vertCount; i++) {
+            engine::PropsVertex* p = &mb->verts[i];
+            if (fabsf(p->normal[1]) < 0.5f) {
+                float angle = atan2f(p->position[2] - cz, p->position[0] - cx);
+                float around = (angle + static_cast<float>(M_PI)) /
+                               (2.0f * static_cast<float>(M_PI));
+                p->uv[0] = (p->position[1] - baseY) * kBridgeWoodUvScaleAlong + offsetU;
+                p->uv[1] = around * aroundTiles + offsetV;
+            } else {
+                p->uv[0] = (p->position[0] - cx) * kBridgeWoodUvScaleAcross + offsetU;
+                p->uv[1] = (p->position[2] - cz) * kBridgeWoodUvScaleAcross + offsetV;
+            }
+        }
+    }
+
     static void mbBridgePile(MeshBuilder* mb,
                              float x,
                              float z,
@@ -1139,6 +1251,7 @@ namespace game {
         mbEnsureCapacity(mb, 6 * sides + 2, 12 * sides);
         u32 start = mb->vertCount;
         mbCylinder(mb, x, z, baseY, topY, radius, sides);
+        mbBridgePileUV(mb, start, x, z, baseY, radius);
         mbSetBridgeColorSince(mb, start, color, texId);
     }
 
@@ -1482,29 +1595,36 @@ namespace game {
         return texture && texture->id >= 0 ? static_cast<u32>(texture->id) : NO_PROPS_TEX;
     }
 
-    // A small deterministic grayscale map adds wood grain while preserving
-    // the bridge's authored part colours through the textured-prop path.
+    // A tileable wood map with longitudinal fibre, irregular growth rings and
+    // a subtle warm tint.  The bridge's authored part colours still multiply
+    // the texture through PROPS_VARIANT_FLAG_VERTEX_COLOR.
     static void createBridgeTexture(u32* outWood) {
-        const u32 size = 128;
+        const u32 size = 256;
         std::vector<u8> wood(static_cast<size_t>(size) * size * 4u);
-        const float invSize = 1.0f / static_cast<float>(size - 1);
-        auto hash = [](u32 x, u32 y, u32 seed) {
-            u32 h = x * 374761393u + y * 668265263u + seed * 1442695041u;
+        const float invSize = 1.0f / static_cast<float>(size);
+        const float tau = 2.0f * static_cast<float>(M_PI);
+        auto hash = [](i32 x, i32 y, u32 seed) {
+            u32 h = static_cast<u32>(x) * 374761393u +
+                    static_cast<u32>(y) * 668265263u + seed * 1442695041u;
             h = (h ^ (h >> 13)) * 1274126177u;
             h ^= h >> 16;
             return static_cast<float>(h & 0xFFFFFFu) / 16777215.0f;
         };
-        auto noise = [&hash](float x, float y, u32 seed) {
-            u32 x0 = static_cast<u32>(floorf(x));
-            u32 y0 = static_cast<u32>(floorf(y));
+        auto wrap = [](i32 value, i32 period) {
+            i32 wrapped = value % period;
+            return wrapped < 0 ? wrapped + period : wrapped;
+        };
+        auto noise = [&hash, &wrap](float x, float y, i32 periodX, i32 periodY, u32 seed) {
+            i32 x0 = static_cast<i32>(floorf(x));
+            i32 y0 = static_cast<i32>(floorf(y));
             float tx = x - floorf(x);
             float ty = y - floorf(y);
             tx = tx * tx * (3.0f - 2.0f * tx);
             ty = ty * ty * (3.0f - 2.0f * ty);
-            float a = hash(x0, y0, seed);
-            float b = hash(x0 + 1, y0, seed);
-            float c = hash(x0, y0 + 1, seed);
-            float d = hash(x0 + 1, y0 + 1, seed);
+            float a = hash(wrap(x0, periodX), wrap(y0, periodY), seed);
+            float b = hash(wrap(x0 + 1, periodX), wrap(y0, periodY), seed);
+            float c = hash(wrap(x0, periodX), wrap(y0 + 1, periodY), seed);
+            float d = hash(wrap(x0 + 1, periodX), wrap(y0 + 1, periodY), seed);
             float ab = a + (b - a) * tx;
             float cd = c + (d - c) * tx;
             return ab + (cd - ab) * ty;
@@ -1513,15 +1633,24 @@ namespace game {
             float v = static_cast<float>(y) * invSize;
             for (u32 x = 0; x < size; x++) {
                 float u = static_cast<float>(x) * invSize;
-                // Elongated grain rather than a regular sine stripe pattern.
-                float grain = noise(u * 36.0f, v * 3.0f, 0x42u);
-                float fine = noise(u * 90.0f, v * 11.0f, 0x43u);
-                float woodShade = fminf(0.76f + 0.18f * grain + 0.06f * fine, 1.0f);
+                float broad = noise(u * 2.0f, v * 2.0f, 2, 2, 0x41u);
+                float warp = (noise(u * 3.0f, v * 3.0f, 3, 3, 0x42u) - 0.5f) * 0.12f +
+                             (noise(u * 6.0f, v * 6.0f, 6, 6, 0x43u) - 0.5f) * 0.04f;
+                float warpedV = v + warp * 0.35f;
+                float phase = v * 7.0f + warp + (broad - 0.5f) * 0.20f;
+                float ring = powf(0.5f + 0.5f * cosf(phase * tau), 8.0f);
+                float grain = noise(u * 3.0f, warpedV * 48.0f, 3, 48, 0x44u);
+                float fine = noise(u * 12.0f, warpedV * 128.0f, 12, 128, 0x45u);
+                float fibre = noise(u * 2.0f, warpedV * 80.0f, 2, 80, 0x46u);
+                float woodShade = 0.80f + 0.20f * (grain - 0.5f) +
+                                  0.18f * (fine - 0.5f) + 0.12f * (fibre - 0.5f) +
+                                  0.05f * (broad - 0.5f) - 0.06f * ring;
+                woodShade = fmaxf(0.38f, fminf(1.0f, woodShade));
                 size_t i = (static_cast<size_t>(y) * size + x) * 4u;
                 u8 woodValue = static_cast<u8>(woodShade * 255.0f);
                 wood[i] = woodValue;
-                wood[i + 1] = woodValue;
-                wood[i + 2] = woodValue;
+                wood[i + 1] = static_cast<u8>(static_cast<float>(woodValue) * 0.97f);
+                wood[i + 2] = static_cast<u8>(static_cast<float>(woodValue) * 0.90f);
                 wood[i + 3] = 255;
             }
         }
