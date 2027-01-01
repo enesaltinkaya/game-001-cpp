@@ -170,6 +170,7 @@ void main() {
                 mapUV).r;
         }
     }
+    float lakeT = 1.0 - seaFoamMask;
 
     vec3 N = normalize(inWorldNormal);
     N = normalize(vec3(0.0, 1.0, 0.0) +
@@ -233,6 +234,9 @@ void main() {
     // so the water colour transitions smoothly from shallow to deep instead
     // of a constant shallow depth.
     float absorptionT = clamp(waterDepth / sceneBuffer.water.deepColor.a, 0.0, 1.0);
+    // Lakes keep one body tint at every depth: blending shallow to deep over
+    // the bed painted the shallow shelf as a separate bright-blue band.
+    absorptionT = mix(absorptionT, 1.0, lakeT);
     vec3 shallowTint = sceneBuffer.water.shallowColor.rgb;
     vec3 deepTint   = sceneBuffer.water.deepColor.rgb;
     vec3 waterColor = mix(shallowTint, deepTint, absorptionT) * bodyScale;
@@ -269,7 +273,6 @@ void main() {
     // screen-space distance to the nearest dry pixel along the four screen
     // axes: this gives a uniform feather at any bank slope or camera angle.
     const float LAKE_FADE_PX = 22.0;
-    float lakeT = 1.0 - seaFoamMask;
     float nearestShorePx = LAKE_FADE_PX;
     if (lakeT > 0.001 && lineDepth < 0.8) {
         const ivec2 dirs[4] = { ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1) };
@@ -323,13 +326,10 @@ void main() {
     // Shallow water: get more opaque as the terrain approaches the waterline
     // so the bright lagoon floor does not show through and make the near-shore
     // water read as dry "holes"; deep water keeps the translucent nadir so the
-    // open basin stays glassy-clear.
-    float shallowSolid = 1.0 - smoothstep(0.0, 2.5, waterDepth);
+    // open basin stays glassy-clear.  Lakes are excluded so their transparency
+    // is uniform (no opaque shallow band over the pale sand shelf).
+    float shallowSolid = (1.0 - smoothstep(0.0, 2.5, waterDepth)) * (1.0 - lakeT);
     alpha = max(alpha, mix(alpha, 0.9, shallowSolid));
-    // On lakes the shallow bed is pale sand; a translucent shallow film lets
-    // the white-mottled sand read as a milky band around the shore.  Keep
-    // lake shallows opaque (sea keeps its glassy shallow tint).
-    alpha = mix(alpha, max(alpha, 0.98), shallowSolid * lakeT);
     alpha = max(alpha, foamA);
     // Fully transparent over dry land (terrain above the water surface),
     // with a noise-widened soft band — no hard cutoff line.
