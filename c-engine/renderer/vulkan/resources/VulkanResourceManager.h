@@ -188,10 +188,13 @@ struct VulkanWaterData {
     float sunSpecularPower;
     float sunSpecularIntensity;
     float enabled;
+    u32 seaMaskIndex;  // RGBA8 world sea mask (255 = sea, 0 = lake); 0 = none
+    u32 pad[3];
 };
 
 void vulkanResourceSetWaterParams(const VulkanWaterData* params);
 VulkanWaterData vulkanResourceGetWaterData(void);
+void vulkanResourceSetWaterSeaMask(u32 index);
 
 /* Must match AzgaarPropsData in globalset.shader (std430 layout).  Pushed by
  * the game each frame for the Azgaar props pass (workstream B). */

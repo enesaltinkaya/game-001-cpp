@@ -238,6 +238,8 @@ static VulkanWaterData waterData = {
     .sunSpecularPower     = 64.0f,
     .sunSpecularIntensity = 1.5f,
     .enabled              = 0.0f,  // disabled by default; water scenes opt in
+    .seaMaskIndex         = 0u,
+    .pad                  = {0u, 0u, 0u},
 };
 
 // Azgaar props (instanced vegetation).  Disabled by default (enabled=0) so
@@ -1538,6 +1540,10 @@ void vulkanResourceSetWaterParams(const VulkanWaterData* params) {
 
 VulkanWaterData vulkanResourceGetWaterData(void) {
     return waterData;
+}
+
+void vulkanResourceSetWaterSeaMask(u32 index) {
+    waterData.seaMaskIndex = index;
 }
 
 // ── Azgaar props data (workstream B) ──────────────────────────────

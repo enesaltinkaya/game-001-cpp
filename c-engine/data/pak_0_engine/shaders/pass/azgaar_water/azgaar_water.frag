@@ -133,6 +133,23 @@ void main() {
     // terrain is genuinely submerged.
     if (terrainPos.y >= waterY) discard;
 
+    // Sea mask (world-space map UV): 1 = ocean / coastal shallows, 0 = inland
+    // lake.  Lakes get no shore or crest foam; sea coastlines keep it.
+    // Index 0 disables the mask, so non-Azgaar water keeps foam everywhere.
+    float seaFoamMask = 1.0;
+    uint seaMaskIndex = sceneBuffer.water.seaMaskIndex;
+    if (seaMaskIndex != 0u) {
+        vec2 mapExtent = sceneBuffer.terrain.worldMax.xz - sceneBuffer.terrain.worldMin.xz;
+        if (mapExtent.x > 1.0 && mapExtent.y > 1.0) {
+            vec2 mapUV = clamp(vec2((sceneBuffer.terrain.worldMax.x - inWorldPos.x) / mapExtent.x,
+                                    (sceneBuffer.terrain.worldMax.z - inWorldPos.z) / mapExtent.y),
+                               0.0, 1.0);
+            seaFoamMask = texture(
+                sampler2D(textures[nonuniformEXT(seaMaskIndex)], samplers[SAMPLER_LINEAR]),
+                mapUV).r;
+        }
+    }
+
     vec3 N = normalize(inWorldNormal);
     vec3 V = normalize(sceneBuffer.cameras[0].position.xyz - inWorldPos);
 
@@ -216,8 +233,12 @@ void main() {
     // landT = 1 where the terrain is above the displaced shoreline (dry
     // land); the water fades out on the water side of the line and is hard-
     // culled on the land side, so no translucent film over dry ground.
-    float landT         = smoothstep(shoreY - SHORE_FADE, shoreY, terrainY);
-    float foamA = clamp(max(crestFoam, shoreFoam), 0.0, 1.0);
+    // Lakes use a much tighter fade so the shoreline doesn't read as a wide
+    // translucent strip over the pale bed.
+    float lakeT     = 1.0 - seaFoamMask;
+    float shoreFade = mix(SHORE_FADE, 0.04, lakeT);
+    float landT     = smoothstep(shoreY - shoreFade, shoreY, terrainY);
+    float foamA = clamp(max(crestFoam, shoreFoam) * seaFoamMask, 0.0, 1.0);
     // Note: foamColor.a is the shore-foam *threshold* (metres) used above;
     // the foam itself is a full-strength white line (the old foamA * foamColor.a
     // capped the blend at 30% and turned the waterline into a grey haze).
@@ -244,6 +265,10 @@ void main() {
     // open basin stays glassy-clear.
     float shallowSolid = 1.0 - smoothstep(0.0, 2.5, waterDepth);
     alpha = max(alpha, mix(alpha, 0.9, shallowSolid));
+    // On lakes the shallow bed is pale sand; a translucent shallow film lets
+    // the white-mottled sand read as a milky band around the shore.  Keep
+    // lake shallows opaque (sea keeps its glassy shallow tint).
+    alpha = mix(alpha, max(alpha, 0.98), shallowSolid * lakeT);
     alpha = max(alpha, foamA);
     // Fully transparent over dry land (terrain above the water surface),
     // with a noise-widened soft band — no hard cutoff line.

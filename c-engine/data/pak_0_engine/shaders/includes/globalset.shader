@@ -189,6 +189,8 @@ struct WaterData {
     float sunSpecularPower;
     float sunSpecularIntensity;
     float enabled;
+    uint seaMaskIndex;   // RGBA8 world sea mask (255 = sea, 0 = lake); 0 = none
+    uint waterPad[3];
 };
 
 // Azgaar props (instanced vegetation / landmarks, workstream B).

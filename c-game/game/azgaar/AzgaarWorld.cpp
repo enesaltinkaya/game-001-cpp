@@ -1970,6 +1970,107 @@ std::vector<u8> azgaarWorldPackClimateTexture(const AzgaarWorld* world, u32* out
     return px;
 }
 
+// Ocean distance is measured in cell-grid buckets (~5 px, ~500 m per bucket).
+// Seeds are FMG ocean cells (feature id 1); an 8-neighbour BFS spreads
+// distance outward.  Ocean cells and the land immediately along the coast
+// stay at 1; inland lakes are several km away and drop to 0.
+#define AZGAAR_SEA_MASK_NEAR_BUCKETS 1.0f
+#define AZGAAR_SEA_MASK_FAR_BUCKETS  2.0f
+
+static float azgaarSeaMaskFromDistance(float bucketDist) {
+    float t = (bucketDist - AZGAAR_SEA_MASK_NEAR_BUCKETS) /
+              (AZGAAR_SEA_MASK_FAR_BUCKETS - AZGAAR_SEA_MASK_NEAR_BUCKETS);
+    if (t < 0.0f) t = 0.0f;
+    else if (t > 1.0f) t = 1.0f;
+    return 1.0f - t * t * (3.0f - 2.0f * t);
+}
+
+std::vector<u8> azgaarWorldPackSeaMaskTexture(const AzgaarWorld* world, u32* outWidth, u32* outHeight) {
+    std::vector<u8> px;
+    const AzgaarCellGrid& g = world ? world->cellGrid : AzgaarCellGrid{};
+    if (!world || world->cells.empty() || !world->climateGridWidth || !world->climateGridHeight ||
+        !g.cols || !g.rows || g.bucketSize <= 0.0f) {
+        return px;
+    }
+
+    const u32 cols = g.cols;
+    const u32 rows = g.rows;
+    const size_t bucketCount = static_cast<size_t>(cols) * rows;
+    const float far = 1e6f;
+    std::vector<float> dist(bucketCount, far);
+    std::vector<u32> queue;
+    queue.reserve(bucketCount);
+
+    for (u32 i = 0u; i < world->cellCount; i++) {
+        if (world->cells[i].feature != 1u) continue;
+        i32 bx = static_cast<i32>(world->cells[i].x * g.invBucketSize);
+        i32 by = static_cast<i32>(world->cells[i].y * g.invBucketSize);
+        if (bx < 0) bx = 0;
+        else if (bx >= static_cast<i32>(cols)) bx = static_cast<i32>(cols) - 1;
+        if (by < 0) by = 0;
+        else if (by >= static_cast<i32>(rows)) by = static_cast<i32>(rows) - 1;
+        u32 b = static_cast<u32>(by) * cols + static_cast<u32>(bx);
+        if (dist[b] >= far) {
+            dist[b] = 0.0f;
+            queue.push_back(b);
+        }
+    }
+
+    // Without ocean cells (e.g. a malformed .map), keep foam enabled
+    // everywhere rather than disabling it across the whole world.
+    if (queue.empty()) {
+        dist.assign(bucketCount, 0.0f);
+    } else {
+        for (size_t head = 0u; head < queue.size(); head++) {
+            u32 b = queue[head];
+            float nextDist = dist[b] + 1.0f;
+            i32 bx = static_cast<i32>(b % cols);
+            i32 by = static_cast<i32>(b / cols);
+            for (i32 dy = -1; dy <= 1; dy++) {
+                i32 ny = by + dy;
+                if (ny < 0 || ny >= static_cast<i32>(rows)) continue;
+                for (i32 dx = -1; dx <= 1; dx++) {
+                    i32 nx = bx + dx;
+                    if (nx < 0 || nx >= static_cast<i32>(cols)) continue;
+                    u32 n = static_cast<u32>(ny) * cols + static_cast<u32>(nx);
+                    if (dist[n] > nextDist) {
+                        dist[n] = nextDist;
+                        queue.push_back(n);
+                    }
+                }
+            }
+        }
+    }
+
+    const u32 w = world->climateGridWidth;
+    const u32 h = world->climateGridHeight;
+    const size_t n = static_cast<size_t>(w) * h;
+    px.resize(n * 4u);
+    for (u32 gy = 0u; gy < h; gy++) {
+        float yPx = (static_cast<float>(gy) + 0.5f) * static_cast<float>(world->heightPx) / h;
+        for (u32 gx = 0u; gx < w; gx++) {
+            float xPx = (static_cast<float>(gx) + 0.5f) * static_cast<float>(world->widthPx) / w;
+            u32 cell = nearestCellIndex(world, xPx, yPx);
+            float m = 1.0f;
+            if (cell != static_cast<u32>(-1)) {
+                i32 bx = static_cast<i32>(world->cells[cell].x * g.invBucketSize);
+                i32 by = static_cast<i32>(world->cells[cell].y * g.invBucketSize);
+                if (bx < 0) bx = 0;
+                else if (bx >= static_cast<i32>(cols)) bx = static_cast<i32>(cols) - 1;
+                if (by < 0) by = 0;
+                else if (by >= static_cast<i32>(rows)) by = static_cast<i32>(rows) - 1;
+                m = azgaarSeaMaskFromDistance(dist[static_cast<u32>(by) * cols + static_cast<u32>(bx)]);
+            }
+            u8 v = static_cast<u8>(m * 255.0f + 0.5f);
+            size_t i = (static_cast<size_t>(gy) * w + gx) * 4u;
+            px[i + 0u] = px[i + 1u] = px[i + 2u] = px[i + 3u] = v;
+        }
+    }
+    if (outWidth) *outWidth = w;
+    if (outHeight) *outHeight = h;
+    return px;
+}
+
 std::vector<u8> azgaarWorldPackBiomeColorTexture(const AzgaarWorld* world, u32* outWidth, u32* outHeight) {
     std::vector<u8> px;
     if (!world || world->biomeColorGrid.empty() || !world->biomeColorGridWidth ||

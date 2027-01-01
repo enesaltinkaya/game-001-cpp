@@ -100,7 +100,9 @@ void azgaarWaterInit(const AzgaarWorld* world) {
                         ? world->winds[0] * static_cast<float>(M_PI) / 180.0f
                         : 0.5f;
 
-    // Upload initial water params
+    // Upload initial water params (preserve the world sea mask uploaded by
+    // the climate setup, which runs before water init).
+    const u32 seaMaskIndex = engine::vulkanResourceGetWaterData().seaMaskIndex;
     engine::VulkanWaterData params = {
         .surfaceY              = {seaLevel,
                                   AZGAAR_WATER_GRID_SIZE,
@@ -131,6 +133,8 @@ void azgaarWaterInit(const AzgaarWorld* world) {
         .sunSpecularPower     = 64.0f,
         .sunSpecularIntensity = 1.5f,
         .enabled              = 1.0f,
+        .seaMaskIndex         = seaMaskIndex,
+        .pad                  = {0u, 0u, 0u},
     };
     engine::vulkanResourceSetWaterParams(&params);
 

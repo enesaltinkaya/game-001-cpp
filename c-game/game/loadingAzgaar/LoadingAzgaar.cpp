@@ -81,6 +81,7 @@ static bool worldLoaded;  // azgaarWorld holds valid data
 // the heightmap terrain pass for biome tint / snow / beach blending.
 static engine::VulkanImage climateBiomeColorImg;
 static engine::VulkanImage climateFieldImg;
+static engine::VulkanImage waterSeaMaskImg;
 static AzgaarHeightmapSource azgaarHeightmapSrc;
 // Heightmap host for the loading stage: the window is generated while the
 // loading screen is up, then activated as the active heightmap world at the
@@ -171,12 +172,15 @@ AzgaarHeightmapSource* loadingAzgaarGetHeightmapSource(void) {
 static void azgaarClimateDestroy(void) {
     if (climateBiomeColorImg.img) engine::vulkanDestroyImage(&climateBiomeColorImg, VK_NULL_HANDLE);
     if (climateFieldImg.img) engine::vulkanDestroyImage(&climateFieldImg, VK_NULL_HANDLE);
+    if (waterSeaMaskImg.img) engine::vulkanDestroyImage(&waterSeaMaskImg, VK_NULL_HANDLE);
     climateBiomeColorImg = engine::VulkanImage{};
     climateFieldImg      = engine::VulkanImage{};
+    waterSeaMaskImg      = engine::VulkanImage{};
     // Clear the SceneBuffer slots so nothing samples stale (freed) pool
     // indices after the world is gone.
     engine::vulkanResourceSetTerrainClimateTextures(0, 0);
     engine::vulkanResourceSetTerrainClimateParams(0.0f, 0.0f, 0.0f, 0.0f);
+    engine::vulkanResourceSetWaterSeaMask(0);
 }
 
 static engine::VulkanImage azgaarClimateUploadTexture(const char* name,
@@ -238,6 +242,16 @@ static void azgaarClimateUpload(const AzgaarWorld* world) {
                                                   w,
                                                   h);
 
+    u32 maskW = 0, maskH = 0;
+    std::vector<u8> seaMaskPixels = azgaarWorldPackSeaMaskTexture(world, &maskW, &maskH);
+    if (!seaMaskPixels.empty()) {
+        waterSeaMaskImg = azgaarClimateUploadTexture("azgaar_water_sea_mask",
+                                                      VK_FORMAT_R8G8B8A8_UNORM,
+                                                      seaMaskPixels.data(),
+                                                      maskW,
+                                                      maskH);
+    }
+
     if (!climateBiomeColorImg.img || !climateFieldImg.img) {
         azgaarClimateDestroy();
         return;
@@ -245,6 +259,7 @@ static void azgaarClimateUpload(const AzgaarWorld* world) {
 
     engine::vulkanResourceSetTerrainClimateTextures(climateBiomeColorImg.sampledPoolIndex,
                                              climateFieldImg.sampledPoolIndex);
+    engine::vulkanResourceSetWaterSeaMask(waterSeaMaskImg.img ? waterSeaMaskImg.sampledPoolIndex : 0u);
 
     // Blend thresholds (deg C / m above sea level).  Same env-var pattern as
     // ENGINE_AZGAAR_HM_SIGMA.  ENGINE_AZGAAR_CLIMATE_DISABLED turns every
