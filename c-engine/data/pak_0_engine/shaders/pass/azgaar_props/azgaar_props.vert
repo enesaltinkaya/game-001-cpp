@@ -133,8 +133,11 @@ void main() {
     float t    = float(sceneBuffer.time) / 1000.0;
     float sway = sin(t * wind.z + inPhase) * wind.w * swayW;
 
-    vec3 worldPos = inPos + local;
-    worldPos.xz += wind.xy * sway; // world-space drift (independent of yaw)
+    // Work in the camera's render-anchor space before adding the small local
+    // and wind offsets. At large world coordinates, adding them to `inPos`
+    // first rounds the sway to float32 world-space steps.
+    vec3 relPos = worldToAnchor(inPos) + local;
+    relPos.xz += wind.xy * sway; // world-space drift (independent of yaw)
 
     // Player reaction (v1, stateless): radial push away from the player's
     // ground position.  Amplitude = standing base + speed-scaled term, so the
@@ -151,9 +154,8 @@ void main() {
     float pAmp   = (PROPS_PLAYER_BASE + PROPS_PLAYER_SPEED_SCALE * player.w) * pFall * swayW *
                    pc.playerPush;
     vec2  pDir   = (inPos.xz - player.xz) / max(pDist, 1e-3);
-    worldPos.xz += pDir * pAmp;
+    relPos.xz += pDir * pAmp;
 
-    vec3 relPos = worldToAnchor(worldPos);
     gl_Position = sceneBuffer.cameras[0].viewProjectionRender * vec4(relPos, 1.0);
 
     outWorldPos = anchorToWorld(relPos);

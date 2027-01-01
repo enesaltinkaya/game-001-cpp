@@ -119,10 +119,12 @@ void main() {
     float tPrev   = float(sceneBuffer.prevTime) / 1000.0;
     float swayPrev = sin(tPrev * wind.z + inPhase) * wind.w * swayW;
 
-    vec3 worldPosCur  = inPos + local;
-    worldPosCur.xz   += wind.xy * swayCur;
-    vec3 worldPosPrev = inPos + local;
-    worldPosPrev.xz  += wind.xy * swayPrev;
+    // Convert the instance origin before adding local/animation offsets so
+    // small sway displacements retain float32 precision at large world coords.
+    vec3 relPosCur  = worldToAnchor(inPos) + local;
+    relPosCur.xz   += wind.xy * swayCur;
+    vec3 relPosPrev = prevWorldToAnchor(inPos) + local;
+    relPosPrev.xz  += wind.xy * swayPrev;
 
     // Player reaction: same radial push as azgaar_props.vert (must match
     // exactly, the pre-pass writes the depth the colour pass tests against).
@@ -135,11 +137,9 @@ void main() {
     float pAmp   = (PROPS_PLAYER_BASE + PROPS_PLAYER_SPEED_SCALE * player.w) * pFall * swayW *
                    pc.playerPush;
     vec2  pDir   = (inPos.xz - player.xz) / max(pDist, 1e-3);
-    worldPosCur.xz  += pDir * pAmp;
-    worldPosPrev.xz += pDir * pAmp;
+    relPosCur.xz  += pDir * pAmp;
+    relPosPrev.xz += pDir * pAmp;
 
-    vec3 relPosCur  = worldToAnchor(worldPosCur);
-    vec3 relPosPrev = prevWorldToAnchor(worldPosPrev);
     gl_Position    = sceneBuffer.cameras[0].viewProjectionRender * vec4(relPosCur, 1.0);
     outClipCurrent = sceneBuffer.cameras[0].viewProjectionNoJitterRender * vec4(relPosCur, 1.0);
     outClipPrev    = sceneBuffer.cameras[0].prevViewProjectionNoJitterRender * vec4(relPosPrev, 1.0);

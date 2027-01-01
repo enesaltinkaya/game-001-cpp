@@ -1,23 +1,14 @@
 {
   "phases": [
     {
-      "name": "Observe",
+      "name": "Investigate",
       "tasks": [
         {
-          "content": "Inspect the supplied screenshot and identify the close bridge",
+          "content": "Trace prop sway animation and camera transform usage with ENGINE_GRASS=0",
           "status": "completed"
         },
         {
-          "content": "Determine why the close road/bridge transition differs from the fixed far bridge",
-          "status": "completed"
-        }
-      ]
-    },
-    {
-      "name": "Fix",
-      "tasks": [
-        {
-          "content": "Improve the close bridge transition while preserving the far-bridge fix",
+          "content": "Identify the cause of non-smooth swaying and assess a fix",
           "status": "completed"
         }
       ]
@@ -26,11 +17,15 @@
       "name": "Verify",
       "tasks": [
         {
-          "content": "Build and capture the close transition for comparison",
+          "content": "Validate the diagnosis against relevant code and, if practical, runtime behavior",
           "status": "completed"
         },
         {
-          "content": "Restore the original player location if it changes",
+          "content": "Patch near prop colour and depth shaders to add local/wind offsets after anchor subtraction",
+          "status": "completed"
+        },
+        {
+          "content": "Build shaders and run a headless validation with ENGINE_GRASS=0",
           "status": "completed"
         }
       ]
