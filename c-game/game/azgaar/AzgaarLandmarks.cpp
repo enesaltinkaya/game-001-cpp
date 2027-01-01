@@ -703,6 +703,51 @@ void azgaarLandmarksInit(const AzgaarWorld* world,
     }
 }
 
+static void landFootprintAxes(float yaw, float axes[2][2]) {
+    float c = cosf(yaw);
+    float s = sinf(yaw);
+    axes[0][0] = c;   axes[0][1] = -s;  // local X
+    axes[1][0] = s;   axes[1][1] = c;   // local Z
+}
+
+static bool landFootprintsOverlap(float ax, float az, float ayaw, float ahx, float ahz,
+                                  float bx, float bz, float byaw, float bhx, float bhz) {
+    float a[2][2], b[2][2];
+    landFootprintAxes(ayaw, a);
+    landFootprintAxes(byaw, b);
+    const float axes[4][2] = {
+        {a[0][0], a[0][1]}, {a[1][0], a[1][1]},
+        {b[0][0], b[0][1]}, {b[1][0], b[1][1]},
+    };
+    for (u32 i = 0; i < 4u; ++i) {
+        float axisX = axes[i][0], axisZ = axes[i][1];
+        float ar = ahx * fabsf(a[0][0] * axisX + a[0][1] * axisZ) +
+                   ahz * fabsf(a[1][0] * axisX + a[1][1] * axisZ);
+        float br = bhx * fabsf(b[0][0] * axisX + b[0][1] * axisZ) +
+                   bhz * fabsf(b[1][0] * axisX + b[1][1] * axisZ);
+        float distance = fabsf((bx - ax) * axisX + (bz - az) * axisZ);
+        if (distance > ar + br) return false;
+    }
+    return true;
+}
+
+bool azgaarLandmarksBridgeFootprintOverlap(float wx, float wz, float yaw,
+                                           float halfX, float halfZ) {
+    // A small clearance keeps roof eaves and the bridge end posts from touching.
+    constexpr float clearance = 0.5f;
+    for (u32 i = 0; i < g_instanceCount; ++i) {
+        const engine::PropInstance& bridge = g_instances[i];
+        if (bridge.species != AZGAAR_PROP_BRIDGE) continue;
+        float widthScale = bridge.widthScale > 0.0f ? bridge.widthScale : 1.0f;
+        float bridgeHalfX = AZGAAR_BRIDGE_HALF_WIDTH * bridge.scale * widthScale + clearance;
+        float bridgeHalfZ = bridge.scale * 0.5f + clearance;
+        if (landFootprintsOverlap(wx, wz, yaw, halfX, halfZ,
+                                  bridge.pos[0], bridge.pos[2], bridge.yaw,
+                                  bridgeHalfX, bridgeHalfZ)) return true;
+    }
+    return false;
+}
+
 void azgaarLandmarksClear(void) {
     azgaarPropsClearGlobal(true);
     g_instances.clear();

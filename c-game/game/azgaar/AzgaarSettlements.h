@@ -20,13 +20,17 @@
  * (mapSeed, settlement id) so regeneration after streaming is bit-identical.
  */
 
+// Prepare the road hash and D8 plateau before river/heightmap workers start.
+// Building generation is separate so it can run after bridges are available.
+namespace game {
+void azgaarSettlementsPrepare(const AzgaarWorld* world);
+
 // Generate the building clusters for the whole map and upload them to the
 // azgaar_props pass' global instance buffer.  No-op when disabled or empty.
 // `groundAt` is the heightmap source' exact heightAt callback (the surface
 // the terrain mesh is built from: natural + fBm detail + D8 plateau).  Each
 // building's Y is sampled through it so houses sit flush with the ground
-// instead of floating.
-namespace game {
+// instead of floating.  Call after azgaarLandmarksInit for bridge clearance.
 void azgaarSettlementsInit(const AzgaarWorld* world,
                             float (*groundAt)(void* userData, float wx, float wz),
                             void* groundUserData);

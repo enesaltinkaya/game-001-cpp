@@ -1,5 +1,6 @@
 #include "azgaar/AzgaarSettlements.h"
 #include "azgaar/AzgaarProps.h"
+#include "azgaar/AzgaarLandmarks.h"
 #include "azgaar/AzgaarRoadCorridor.h"
 #include "azgaar/AzgaarWorld.h"
 #include "renderer/vulkan/pass/azgaar_props/VulkanAzgaarPropsPass.h"
@@ -10,14 +11,15 @@
 /*
  * AzgaarSettlements (workstream D)
  * ---------------------------------------------------------------------
- * 1. azgaarSettlementsInit: builds every settlement's building cluster
- *    (deterministic: seeded by map name + settlement id), groups the
- *    instances by species, and uploads them to the azgaar_props pass'
- *    global whole-map instance buffer.
- * 2. azgaarSettlementsPlateauY: the D8 terrain plateau — blends the natural
+ * 1. azgaarSettlementsPrepare: builds the road hash and D8 terrain plateau.
+ * 2. azgaarSettlementsInit: builds every settlement's building cluster after
+ *    landmarks (deterministic: seeded by map name + settlement id), groups the
+ *    instances by species, and uploads them to the azgaar_props pass' global
+ *    whole-map instance buffer.
+ * 3. azgaarSettlementsPlateauY: the D8 terrain plateau — blends the natural
  *    height toward the settlement's flatY so towns sit on level ground
  *    (y' = mix(y, flatY, 1 - smoothstep(0.55r, r, d)).
- * 3. azgaarSettlementsNearest: the closest settlement whose footprint
+ * 4. azgaarSettlementsNearest: the closest settlement whose footprint
  *    (radiusM + 30 m) contains the query point (for the zone banner).
  *
  * Kill switch: ENGINE_AZGAAR_SETTLE_DISABLED=1 disables the instances and
@@ -151,6 +153,13 @@ static void settPush(engine::PropInstance* temp, u32 cap, u32* w,
     if (species == AZGAAR_PROP_HOUSE || species == AZGAAR_PROP_HUT) {
         float roadY;
         if (azgaarRoadCorridorSample(x, z, y, &roadY)) return;
+
+        // Use the roof footprint, including eaves, rather than just the centre.
+        // Bridges are generated after the plateau is prepared but before the
+        // building clusters are uploaded.
+        float halfX = (species == AZGAAR_PROP_HOUSE ? 0.55f : 0.42f) * scale;
+        float halfZ = (species == AZGAAR_PROP_HOUSE ? 0.48f : 0.42f) * scale;
+        if (azgaarLandmarksBridgeFootprintOverlap(x, z, yaw, halfX, halfZ)) return;
     }
     // Building Y is sampled after the river carve, so a settlement plateau
     // does not guarantee that the candidate is on dry ground.  Keep ordinary
@@ -508,16 +517,12 @@ static void settRoadBuild(const AzgaarWorld* world) {
 // plateau call could be mid-loop over the old grid).  The new grid is built
 // into a local struct and swapped in with `count` published last (see
 // settGridBuild).  The old grid's arrays are freed only after the swap.
-void azgaarSettlementsInit(const AzgaarWorld* world,
-                            float (*groundAt)(void* userData, float wx, float wz),
-                            void* groundUserData) {
-    if (!world) return;
+static void settPrepare(const AzgaarWorld* world) {
     g_world    = world;
     g_mapSeed  = settMapSeed(world->mapName);
-    g_disabled  = getenv("ENGINE_AZGAAR_SETTLE_DISABLED") != nullptr;
-    if (g_disabled || world->settlementCount == 0) return;
-
+    g_disabled = getenv("ENGINE_AZGAAR_SETTLE_DISABLED") != nullptr;
     settRoadBuild(world);
+    if (g_disabled || world->settlementCount == 0) return;
 
     // Publish the plateau grid BEFORE generating instances: groundAt (the
     // heightmap source' heightAt) applies the D8 plateau, and each building's
@@ -525,6 +530,18 @@ void azgaarSettlementsInit(const AzgaarWorld* world,
     SettGrid newGrid = {};
     settGridBuild(world, &newGrid);
     g_grid = newGrid;
+}
+
+void azgaarSettlementsPrepare(const AzgaarWorld* world) {
+    if (world) settPrepare(world);
+}
+
+void azgaarSettlementsInit(const AzgaarWorld* world,
+                            float (*groundAt)(void* userData, float wx, float wz),
+                            void* groundUserData) {
+    if (!world) return;
+    if (g_world != world) settPrepare(world);
+    if (g_disabled || world->settlementCount == 0) return;
 
     // Budget the temp buffer exactly (n per the plan's formula + specials).
     u32 cap = 0;

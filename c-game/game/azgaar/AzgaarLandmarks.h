@@ -43,6 +43,12 @@ void azgaarLandmarksInit(const AzgaarWorld* world,
                          void* bridgeGroundUserData = nullptr);
 void azgaarLandmarksClear(void);
 
+// Returns true when an oriented building footprint (centre, yaw and local
+// half-extents in metres) intersects any generated bridge deck/railing.
+// Call after azgaarLandmarksInit so both authored and automatic bridges exist.
+bool azgaarLandmarksBridgeFootprintOverlap(float wx, float wz, float yaw,
+                                           float halfX, float halfZ);
+
 // Sacred-forest density boost at (wx, wz): 3.0f inside any disc, 1.0f
 // outside.  Read-only and pool-thread safe (the disc count is published
 // last, same discipline as the settlement plateau grid).

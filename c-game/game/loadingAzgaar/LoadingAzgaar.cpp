@@ -474,13 +474,10 @@ static void loadingAzgaarStartLoad(void* _) {
     // buildings can be kept clear of the rendered roads.
     azgaarRoadCorridorBuild(&azgaarWorld);
 
-    // Build the settlement building clusters and upload them to the
-    // azgaar_props pass' global instance buffer (workstream D).  Runs BEFORE
-    // any heightmap tile is generated, so the D8 plateau grid is live for
-    // every tile (houses must not float above the ground).  Each building's
-    // Y is sampled through the source' heightAt (natural + detail + plateau);
-    // the tile filter preserves the flat plateau interiors under building pads.
-    azgaarSettlementsInit(&azgaarWorld, azgaarHeightmapSrc.vtable.heightAt, &azgaarHeightmapSrc);
+    // Prepare the settlement road hash and D8 plateau before the river and
+    // heightmap workers start. Building instances are generated after
+    // landmarks below, so residential placement can reject bridge footprints.
+    azgaarSettlementsPrepare(&azgaarWorld);
 
     // The river worker only reads the finalized world and height source. Start
     // it now so climate uploads and road setup overlap its resampling work.
@@ -687,6 +684,9 @@ void LoadingAzgaarSystem::update() {
                                     &azgaarHeightmapSrc,
                                     azgaarHeightmapRenderHeightAt,
                                     &azgaarHeightmapSrc);
+                // Place buildings only after the actual bridge transforms exist.
+                azgaarSettlementsInit(&azgaarWorld, azgaarHeightmapSrc.vtable.heightAt,
+                                      &azgaarHeightmapSrc);
                 loadStage = AZGAAR_LOAD_STAGE_ANIMATIONS;
                 emitAnimationsLoadedIfTerrainReady();
             }
