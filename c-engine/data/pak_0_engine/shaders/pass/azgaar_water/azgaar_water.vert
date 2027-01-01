@@ -12,13 +12,10 @@
 //
 // Wave displacement is a sum-of-sines (Gerstner-like) computed from
 // sceneBuffer.water params.  Analytic normals are accumulated and passed
-// to the fragment shader for lighting.
-//
-// Near the beach the Gerstner crests/troughs would dip the surface below
-// the (shallow) terrain and poke dry patches into the water ("holes").  The
-// wave amplitude is therefore attenuated by water depth: sampled from the
-// scene depth buffer, the swell fades out over the last few metres so the
-// near-shore surface stays nearly flat while open water keeps full swells.
+// to the fragment shader for lighting; the fragment amortises the swell by
+// the per-pixel water depth reconstructed from the scene depth buffer, so
+// the attenuation is smooth instead of faceted by the 16 m grid vertices
+// (and cannot be corrupted by a closer occluder such as the player).
 
 layout(location = 0) in vec3 inPosition;   // local grid pos (-0.5..0.5)
 layout(location = 1) in vec3 inNormal;     // (0,1,0)
@@ -45,40 +42,8 @@ layout(push_constant) uniform WaterPushConstants {
     float projM11;
     float projM20;
     float projM21;
+    uint  materialIndex;
 } pc;
-
-// ── Water-depth sampling (mirrors azgaar_water.frag terrainPosAtPixel) ──
-// Project the undisturbed surface point to the screen, fetch the scene depth
-// there and recover the terrain height, so the wave amplitude can be damped
-// as the seabed approaches.  A sub-pixel TAA jitter offset between the
-// unjittered projection and the jittered depth is negligible for this
-// smoothly-varying attenuation.
-float terrainHeightAt(vec2 xz, float y) {
-    // Project through the anchored VP the terrain depth was rasterized with,
-    // so the sample lands on the same pixel as the scene depth buffer even
-    // when the camera is far from the origin.
-    vec3 worldP  = vec3(xz.x, y, xz.y);
-    vec4 clip    = sceneBuffer.cameras[0].viewProjectionRender *
-                   vec4(worldToAnchor(worldP), 1.0);
-    if (clip.w <= 0.0) return y;  // behind the camera — leave undisturbed
-    vec2 ndcV = clip.xy / clip.w;
-    vec2 uvV  = vec2(ndcV.x * 0.5 + 0.5, 0.5 - ndcV.y * 0.5);  // y down (0=top)
-    vec2 pxV  = clamp(uvV * vec2(pc.width, pc.height), vec2(0.0), vec2(float(pc.width - 1), float(pc.height - 1)));
-    float d   = texelFetch(sampler2D(textures[nonuniformEXT(pc.depthIndex)],
-                                     samplers[SAMPLER_NEAREST]),
-                           ivec2(pxV), 0).r;
-    float linZ = (pc.nearZ * pc.farZ) / (pc.nearZ + (pc.farZ - pc.nearZ) * d);
-    vec2 uvF   = (pxV + 0.5) / vec2(pc.width, pc.height);
-    vec2 ndcF  = vec2(uvF.x * 2.0 - 1.0, 1.0 - uvF.y * 2.0);
-    vec3 viewPos = vec3((ndcF.x + pc.projM20) * linZ / pc.projM00,
-                        (ndcF.y + pc.projM21) * linZ / pc.projM11,
-                        -linZ);
-    // Recover the anchor-relative position with the anchored inverse view:
-    // inverting the world-space view at 20+ km from the origin loses ~mm of
-    // height, which makes the flat shoreline jitter as the camera moves.
-    vec3 rel = (sceneBuffer.cameras[0].invViewRender * vec4(viewPos, 1.0)).xyz;
-    return anchorToWorld(rel).y;
-}
 
 // Grid parameters (must match AzgaarWater.c CPU side)
 #define AZGAAR_WATER_GRID_SIZE    8192.0
@@ -137,21 +102,11 @@ void main() {
         totalAmp += qa;
     }
 
-    // ── 4. Depth-based wave attenuation (calm near the beach) ─────────
-    // Sample the terrain height below this vertex and damp the swell as the
-    // seabed approaches, so the near-shore surface stays nearly flat and the
-    // Gerstner crests/troughs no longer poke dry "holes" into the shallow
-    // water.  Open water (deep) keeps the full swell.
-    float terrainY = terrainHeightAt(worldXZ, surfaceY);
-    float waterDepth = max(surfaceY - terrainY, 0.0);
-    float depthCalm  = smoothstep(0.0, 8.0, waterDepth);   // 0 shallow → 1 deep
-    float waveScale  = mix(0.10, 1.0, depthCalm);
-
-    // Scale the accumulated normal perturbation (waveNormal = (0,1,0)+perturb)
-    // by the same factor so the ripple shading calms down with the swell.
-    waveNormal = vec3(0.0, 1.0, 0.0) + (waveNormal - vec3(0.0, 1.0, 0.0)) * waveScale;
+    // ── 4. Leave the swell full-strength here ─────────────────────────－
+    // Depth attenuation is applied per-pixel in the fragment shader, where
+    // the reconstructed water depth is smooth and is not corrupted by the
+    // coarse grid vertices or a nearer occluder (the player).
     waveNormal = normalize(waveNormal);
-    waveHeight *= waveScale;
 
     float worldY = surfaceY + waveHeight;
     vec3 worldPos = vec3(worldXZ.x, worldY, worldXZ.y);

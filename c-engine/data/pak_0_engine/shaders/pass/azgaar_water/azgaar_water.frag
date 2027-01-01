@@ -40,6 +40,7 @@ layout(push_constant) uniform WaterPushConstants {
     float projM11;
     float projM20;  // jittered-VP x translation term (TAA), 0 when jitter off
     float projM21;  // jittered-VP y translation term (TAA)
+    uint  materialIndex;
 } pc;
 
 // ── Scene depth sampling ───────────────────────────────────────────────
@@ -47,6 +48,12 @@ layout(push_constant) uniform WaterPushConstants {
 // so it is sampled here to recover the terrain height below the water.
 float linearizeDepth(float d) {
     return (pc.nearZ * pc.farZ) / max(pc.nearZ + (pc.farZ - pc.nearZ) * d, 1e-7);
+}
+
+// Ground flag from the scene material G-buffer (1 = terrain, 0 = entity/prop).
+float groundAtPixel(ivec2 coord) {
+    return texelFetch(sampler2D(textures[nonuniformEXT(pc.materialIndex)],
+                                samplers[SAMPLER_NEAREST]), coord, 0).a;
 }
 
 vec3 terrainPosAtPixel(ivec2 coord) {
@@ -138,6 +145,16 @@ void main() {
     // terrain is genuinely submerged.
     if (terrainPos.y >= waterY) discard;
 
+    // Per-pixel water depth drives wave attenuation and absorption.  Doing
+    // the swell attenuation here (not per vertex) keeps the near-shore
+    // transition smooth instead of faceted by the 16 m grid triangles, and
+    // avoids a closer occluder (the player standing in the water) damping
+    // the whole triangle behind them.
+    float terrainY  = terrainPos.y;
+    float waterDepth = max(waterY - terrainY, 0.0);
+    float depthCalm  = smoothstep(0.0, 8.0, waterDepth);   // 0 shallow → 1 deep
+    float waveScale  = mix(0.10, 1.0, depthCalm);
+
     // Sea mask (world-space map UV): 1 = ocean / coastal shallows, 0 = inland
     // lake.  Lakes get no shore or crest foam; sea coastlines keep it.
     // Index 0 disables the mask, so non-Azgaar water keeps foam everywhere.
@@ -156,6 +173,8 @@ void main() {
     }
 
     vec3 N = normalize(inWorldNormal);
+    N = normalize(vec3(0.0, 1.0, 0.0) +
+                  (N - vec3(0.0, 1.0, 0.0)) * waveScale);
     vec3 V = normalize(sceneBuffer.cameras[0].position.xyz - inWorldPos);
 
     // ── 1. Procedural fragment ripples (multi-octave) ───────────────────
@@ -206,8 +225,6 @@ void main() {
     // Uses the terrain position reconstructed in the early-out block above
     // so the water colour transitions smoothly from shallow to deep instead
     // of a constant shallow depth.
-    float terrainY   = terrainPos.y;
-    float waterDepth = max(waterY - terrainY, 0.0);
     float absorptionT = clamp(waterDepth / sceneBuffer.water.deepColor.a, 0.0, 1.0);
     vec3 shallowTint = sceneBuffer.water.shallowColor.rgb;
     vec3 deepTint   = sceneBuffer.water.deepColor.rgb;
@@ -220,7 +237,8 @@ void main() {
     // ripple detail *modulates* the crest foam (breaks it into organic
     // patches) instead of acting as an independent low-threshold foam
     // source — the old additive term lit broad swaths of open water.
-    float crestFoam = smoothstep(0.75, 1.0, inWaveHeightFactor)
+    float crestMetric = 0.5 + (inWaveHeightFactor - 0.5) * waveScale;
+    float crestFoam = smoothstep(0.75, 1.0, crestMetric)
                     * (0.4 + 0.6 * smoothstep(0.3, 0.8, abs(ripple)));
 
     // Shore foam: a band around the *displaced waterline* (lineDepth > 0
@@ -248,10 +266,18 @@ void main() {
     float nearestShorePx = LAKE_FADE_PX;
     if (lakeT > 0.001 && lineDepth < 0.8) {
         const ivec2 dirs[4] = { ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1) };
+        const ivec2 maxCoord = ivec2(int(pc.width) - 1, int(pc.height) - 1);
         for (int d = 0; d < 4; d++) {
             float prevDepth = lineDepth;
             for (int step = 4; step <= 24; step += 4) {
-                vec3 p = terrainPosAtPixel(ivec2(gl_FragCoord.xy) + dirs[d] * step);
+                ivec2 coord = clamp(ivec2(gl_FragCoord.xy) + dirs[d] * step,
+                                    ivec2(0), maxCoord);
+                // The player/props are in the scene depth buffer too, but
+                // they are not shore: treating their pixels as dry terrain
+                // fades a transparent halo around the character standing in
+                // the water.  Only actual ground pixels count as shoreline.
+                if (groundAtPixel(coord) < 0.5) continue;
+                vec3 p = terrainPosAtPixel(coord);
                 float depth = waterY - p.y;
                 if (depth <= 0.0) {
                     float hitDist = float(step - 4) +

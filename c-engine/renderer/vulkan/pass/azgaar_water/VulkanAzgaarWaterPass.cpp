@@ -29,6 +29,7 @@ typedef struct WaterPushConstants {
     float projM11;
     float projM20;  // jittered-VP translation terms (TAA sub-pixel offset)
     float projM21;
+    u32 materialIndex;  // scene material G-buffer (ground flag for shore fade)
 } WaterPushConstants;
 
 static VulkanPipe pipe;
@@ -251,7 +252,8 @@ void VulkanAzgaarWaterPass::update() {
 
     VulkanImage* sceneColor  = vulkanFrameResourcesGetSceneColor();
     VulkanImage* depthImage  = vulkanFrameResourcesGetDepth();
-    if (!sceneColor || !depthImage) return;
+    VulkanImage* materialImage = vulkanFrameResourcesGetMaterial();
+    if (!sceneColor || !depthImage || !materialImage) return;
 
     // Skip the whole pass when no water can be on screen: water disabled,
     // camera underwater, or the entire frustum above the sea plane.
@@ -285,8 +287,11 @@ void VulkanAzgaarWaterPass::update() {
     }
 
     // The depth buffer is no longer a render attachment here, so it can be
-    // sampled as a texture.  Ensure it is in SHADER_READ_ONLY_OPTIMAL.
+    // sampled as a texture.  Ensure it is in SHADER_READ_ONLY_OPTIMAL.  The
+    // material G-buffer supplies the ground flag so the lake shore fade does
+    // not treat the player/props as dry terrestrial shoreline.
     vulkanTransition(cmd, depthImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+    vulkanTransition(cmd, materialImage, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
 
     vulkanBeginRender(.cmd      = cmd,
                       .pipe      = &pipe,
@@ -310,6 +315,7 @@ void VulkanAzgaarWaterPass::update() {
         .projM11    = cam->cameraUbo.projection[1][1],
         .projM20    = cam->cameraUbo.projection[2][0],
         .projM21    = cam->cameraUbo.projection[2][1],
+        .materialIndex = (u32)materialImage->sampledPoolIndex,
     };
     vulkanPush(cmd, &pipe, sizeof(pc), &pc);
 

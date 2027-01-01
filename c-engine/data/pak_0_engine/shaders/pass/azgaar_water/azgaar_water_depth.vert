@@ -16,14 +16,10 @@
 // (sceneBuffer.prevTime), not the current time.
 //
 // This pre-pass runs in its OWN render pass (no depth attachment — see
-// VulkanDepthPass.cpp), after the scene depth pass, so the scene depth
-// buffer can be sampled as a texture exactly like azgaar_water.vert:
-//   * the swell is attenuated by water depth (identical depthCalm curve),
-//     so the motion vectors match the surface the color pass displays;
-//   * vertices over dry land (terrain above the undisturbed sea level)
-//     are collapsed outside the clip volume, so no motion vector is ever
-//     written over the beach or over the player character standing on it.
-// The fragment shader applies the color pass' per-pixel early-out as well.
+// VulkanDepthPass.cpp), after the scene depth pass.  The colour pass applies
+// the swell attenuation per pixel in the fragment shader; here the displacement
+// is the full wave state and the fragment early-out discards dry pixels so
+// motion vectors only cover pixels the colour pass actually draws.
 
 layout(location = 0) in vec3 inPosition;   // local grid pos (-0.5..0.5)
 layout(location = 1) in vec3 inNormal;     // (0,1,0)
@@ -50,28 +46,6 @@ layout(push_constant) uniform WaterPushConstants {
     float projM20;
     float projM21;
 } pc;
-
-// ── Water-depth sampling (mirrors azgaar_water.vert terrainHeightAt) ───
-float terrainHeightAt(vec2 xz, float y) {
-    vec3 worldP  = vec3(xz.x, y, xz.y);
-    vec4 clip    = sceneBuffer.cameras[0].viewProjectionRender *
-                   vec4(worldToAnchor(worldP), 1.0);
-    if (clip.w <= 0.0) return y;  // behind the camera — leave undisturbed
-    vec2 ndcV = clip.xy / clip.w;
-    vec2 uvV  = vec2(ndcV.x * 0.5 + 0.5, 0.5 - ndcV.y * 0.5);  // y down (0=top)
-    vec2 pxV  = clamp(uvV * vec2(pc.width, pc.height), vec2(0.0), vec2(float(pc.width - 1), float(pc.height - 1)));
-    float d   = texelFetch(sampler2D(textures[nonuniformEXT(pc.depthIndex)],
-                                     samplers[SAMPLER_NEAREST]),
-                           ivec2(pxV), 0).r;
-    float linZ = (pc.nearZ * pc.farZ) / (pc.nearZ + (pc.farZ - pc.nearZ) * d);
-    vec2 uvF   = (pxV + 0.5) / vec2(pc.width, pc.height);
-    vec2 ndcF  = vec2(uvF.x * 2.0 - 1.0, 1.0 - uvF.y * 2.0);
-    vec3 viewPos = vec3((ndcF.x + pc.projM20) * linZ / pc.projM00,
-                        (ndcF.y + pc.projM21) * linZ / pc.projM11,
-                        -linZ);
-    vec3 rel = (sceneBuffer.cameras[0].invViewRender * vec4(viewPos, 1.0)).xyz;
-    return anchorToWorld(rel).y;
-}
 
 // Grid parameters (must match AzgaarWater.c CPU side)
 #define AZGAAR_WATER_GRID_SIZE    8192.0
@@ -130,37 +104,8 @@ void main() {
     waterWaveAt(worldXZ, tCur, hCur, nCur);
     waterWaveAt(worldXZ, tPrev, hPrev, nPrev);
 
-    // 4. Depth-based wave attenuation (identical to azgaar_water.vert) —
-    // the motion vectors must track the CALMED surface the color pass
-    // actually displays near the shore, not the full open-ocean swell.
-    float terrainY = terrainHeightAt(worldXZ, surfaceY);
-    float waterDepth = max(surfaceY - terrainY, 0.0);
-    float depthCalm  = smoothstep(0.0, 8.0, waterDepth);   // 0 shallow → 1 deep
-    float waveScale  = mix(0.10, 1.0, depthCalm);
-
-    nCur  = vec3(0.0, 1.0, 0.0) + (nCur  - vec3(0.0, 1.0, 0.0)) * waveScale;
-    nPrev = vec3(0.0, 1.0, 0.0) + (nPrev - vec3(0.0, 1.0, 0.0)) * waveScale;
-    nCur  = normalize(nCur);
-    nPrev = normalize(nPrev);
-    hCur  *= waveScale;
-    hPrev *= waveScale;
-
-    // 5. Dry-land vertex cull: where the terrain is at or above the
-    // undisturbed sea level there is no water, so no motion vector must be
-    // written (the old in-pass depth-tested draw used GREATER_OR_EQUAL and
-    // stamped the swell's motion vectors over the dry beach and the player
-    // character standing on it, making them swim with the waves in TAA/FSR).
-    // Collapsing the vertex outside the clip volume discards its fragments.
-    // The fragment shader' per-pixel early-out (azgaar_water_depth.frag)
-    // covers the remaining mixed triangles at the waterline.
-    if (terrainY >= surfaceY) {
-        gl_Position    = vec4(0.0, 0.0, -2.0, 1.0);  // outside NDC → clipped
-        outClipCurrent = gl_Position;
-        outClipPrev    = gl_Position;
-        outViewNormal  = vec3(0.0, 1.0, 0.0);
-        return;
-    }
-
+    // 4. Keep the full wave state here (matches the colour pass); the
+    // fragment early-out below discards dry/occluder pixels per pixel.
     vec3 worldPosCur  = vec3(worldXZ.x, surfaceY + hCur,  worldXZ.y);
     vec3 worldPosPrev = vec3(worldXZ.x, surfaceY + hPrev, worldXZ.y);
 

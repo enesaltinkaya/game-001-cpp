@@ -58,7 +58,17 @@ void main() {
     // instead of stamping the swell animation over the dry beach or the
     // character standing on it.
     float waterY = sceneBuffer.water.surfaceY.x;
-    if (terrainHeightAtPixel() >= waterY) discard;
+    float terrainY = terrainHeightAtPixel();
+    if (terrainY >= waterY) discard;
+
+    // Match the colour pass' per-pixel swell attenuation so the view normal
+    // written for water pixels does not retain the full open-water slope in
+    // the calm shallow band.
+    float waterDepth = max(waterY - terrainY, 0.0);
+    float waveScale  = mix(0.10, 1.0, smoothstep(0.0, 8.0, waterDepth));
+    vec3 upView = normalize((sceneBuffer.cameras[0].view * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
+    vec3 n = normalize(inViewNormal);
+    n = normalize(upView + (n - upView) * waveScale);
 
     vec2 ndcCurrent = inClipCurrent.xy / inClipCurrent.w;
     vec2 ndcPrev    = inClipPrev.xy    / inClipPrev.w;
@@ -66,6 +76,5 @@ void main() {
     pixelVelocity.y = -pixelVelocity.y;
     outVelocity = clamp(pixelVelocity, vec2(-32767.0), vec2(32767.0));
 
-    vec3 n = normalize(inViewNormal);
     outViewNormalXY = n.xy;
 }
