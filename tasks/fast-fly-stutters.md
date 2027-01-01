@@ -1,0 +1,114 @@
+# Fast-fly stutter investigation
+
+## Context
+
+Investigate intermittent slowdowns during automatic camera flight with:
+
+```bash
+FAST_FLY=1 FAST_FLY_SPEED=500 FAST_FLY_CELL=72111
+```
+
+The current `scripts/run.sh` also exports those exact fast-fly settings. Runs used the hidden, silent headless path through `scripts/run.sh`, with `ENGINE_GPULOG` and `ENGINE_FRAME_TIMES_LOG` for per-system CPU and per-pass GPU timings.
+
+No source changes were made during the investigation.
+
+## Result
+
+The recurring stutters are primarily **CPU-side streaming, prop culling, and terrain resource upload work**, not GPU execution. The camera update itself is cheap (about **0.004 ms median** in the frame log).
+
+The initial load/warm-up hitch is separate from the recurring in-flight stutters.
+
+## Measurements
+
+Steady-state rows below exclude the first two seconds of recording to avoid the initialization/catch-up spike.
+
+| Measurement | Normal props | `ENGINE_AZGAAR_PROPS_DISABLED=1` |
+|---|---:|---:|
+| Median CPU frame | **4.853 ms** | **3.858 ms** |
+| p99 CPU frame | **13.610 ms** | **7.286 ms** |
+| Frames over 10 ms CPU | **60 / 3,502** | **24 / 3,478** |
+| Frames over 15 ms CPU | **30** | **6** |
+| Median GPU time | 3.718 ms | 3.837 ms |
+| `azgaar_props_cpu` median | 1.220 ms | 0.041 ms |
+| `azgaar_props_cpu` p99 | 2.055 ms | 0.059 ms |
+
+The props-disabled run is a diagnostic A/B comparison, not a visual-quality benchmark. It shows that the props pipeline accounts for a substantial part of the CPU cost, while large terrain-related spikes remain after props are disabled.
+
+## Causes and source references
+
+### 1. Prop re-culling is triggered continuously at 500 m/s
+
+- `c-game/game/azgaar/AzgaarProps.cpp:4490` defines `PROPS_CULL_MOVE` as **8 m**.
+- `propsCullUpdate()` checks that threshold at `AzgaarProps.cpp:5050-5060`.
+- The ECS fixed update is 60 Hz (`c-utils/timer/Timer.cpp:5,26-28,49-55`). At 500 m/s, the camera travels **8.333 m per fixed tick**, just above the threshold, so the dirty check can trigger on every update.
+- Per-tile scatter/cull jobs are queued from `azgaarPropsUpdate()` (`AzgaarProps.cpp:6893-7047`) and compacted by `propsCullJob()` (`AzgaarProps.cpp:4876-5032`).
+- Whole-map settlement/landmark sets use `PROPS_CULL_GLOBAL_MOVE = 64 m` (`AzgaarProps.cpp:4491-4496`). At 500 m/s that is still about **7.8 re-culls per second**. The source notes that full-map compaction can cost approximately **50 ms** and can saturate a pool worker (`AzgaarProps.cpp:4491-4496,5227-5234`).
+- The A/B measurement above supports this as a major variable-cost contributor.
+
+### 2. Terrain tile generation and Jolt heightfield streaming
+
+- Terrain tiles are **2048 m** with a **5×5** streaming window (`c-engine/ecs/system/heightmap/HeightmapTerrain.h:30-43`). At 500 m/s, a tile boundary is crossed every **4.096 s**; moving one tile along an axis brings five new tiles into the window and evicts five old ones.
+- `heightmapTerrainGenerateGrids()` evaluates a 512×512 height grid and derives the physics grid (`HeightmapTerrain.cpp:219-264`). Generation runs on one shared builder thread (`HeightmapTerrain.cpp:329-404`). Observed generation times were approximately **70–190 ms per tile**, creating bursts and, after the fast-fly teleport, a large queued backlog.
+- `heightmapTerrainSyncPhysics()` creates Jolt heightfield bodies on the main thread, with a budget of eight bodies per update (`HeightmapTerrain.cpp:660-725`). Observed ordinary body creation was about **5 ms per body**; the initial six-body catch-up reached about **31 ms** in `heightmapTerrain`.
+- Eviction also destroys the Jolt body on the main thread (`HeightmapTerrain.cpp:94-107,463-473`).
+- These terrain spikes persist with props disabled: the steady `heightmapTerrain` maximum was **5.252 ms**, and **24** frames still exceeded 10 ms CPU time.
+
+### 3. Terrain GPU resource creation/upload is CPU-heavy
+
+- `VulkanHeightmapTerrainPass.cpp:69` budgets **three tile uploads per frame**.
+- `heightmapPassUploadTile()` (`VulkanHeightmapTerrainPass.cpp:422-505`) creates the R32F height image, VBO and descriptor, and records image/buffer copies.
+- Before that, `latticeBuildCorners()` generates **512² corner vertices**, including bilinear height sampling and border-aware normal calculation (`VulkanHeightmapTerrainPass.cpp:157-199` and following).
+- Steady `heightmap_terrain_cpu` spikes reached **12.293 ms** with props and **11.537 ms** without props; the startup maximum was **33.961 ms**. Renderer post-update spikes reached roughly **15–19 ms**.
+- The terrain GPU pass itself had a median of only about **0.745 ms**, so the large spikes are primarily CPU resource generation/recording rather than GPU execution.
+
+### 4. Initial warm-up/catch-up is a separate issue
+
+The clean run recorded an initial **690 ms CPU frame**, followed by a **250 ms wall-frame** with **15 fixed-update substeps**. That is initialization/deferred-work catch-up, not the recurring flight pattern. Future sessions should keep warm-up rows separate when calculating steady-state p99 and hitch counts.
+
+## Suggested continuation targets
+
+These are investigation targets only; no fixes have been implemented:
+
+1. **Speed-aware prop culling:** evaluate distance/speed-based dirty thresholds or scheduling that avoids per-tick tile compaction and frequent whole-map global compaction. Preserve the existing frustum/sweep margins and visual culling behavior.
+2. **Bound terrain physics work:** evaluate time-budgeted Jolt body creation/destruction and safe off-main-thread scheduling. Jolt thread affinity and terrain deterministic regeneration must be preserved.
+3. **Reduce terrain upload critical-path work:** evaluate cheaper/parallel corner generation and resource creation, or time-based upload budgeting instead of counting only uploads. Preserve Vulkan command/fence synchronization.
+4. **Inspect the single terrain builder and grid duplication:** the render and physics grids are both 512², and the current generation path copies the height grid when their dimensions match (`HeightmapTerrain.cpp:243-251`). Measure whether sharing/avoiding that copy or adding bounded parallelism helps without changing deterministic terrain output.
+5. For each fix, repeat the same route and compare median, p99, frames over 10/15 ms, tile-transition behavior, collision correctness, and visuals—not just the median.
+
+## Reproduction
+
+Representative clean run:
+
+```bash
+TERM=xterm \
+ENGINE_GPULOG=/tmp2/fastfly-clean-frame.csv \
+ENGINE_GPULOG_SECONDS=20 \
+ENGINE_FRAME_TIMES_LOG=/tmp2/fastfly-clean-times.txt \
+./scripts/run.sh play hidden log 35000
+```
+
+Diagnostic props-disabled run:
+
+```bash
+TERM=xterm \
+ENGINE_AZGAAR_PROPS_DISABLED=1 \
+ENGINE_GPULOG=/tmp2/fastfly-noprops-frame.csv \
+ENGINE_GPULOG_SECONDS=16 \
+ENGINE_FRAME_TIMES_LOG=/tmp2/fastfly-noprops-times.txt \
+./scripts/run.sh play hidden log 32000
+```
+
+Raw CSVs from the investigation:
+
+- `/tmp2/fastfly-clean-frame.csv`
+- `/tmp2/fastfly-clean-times.txt`
+- `/tmp2/fastfly-noprops-frame.csv`
+- `/tmp2/fastfly-noprops-times.txt`
+
+`ENGINE_HITCH_DEBUG=1` was used in an earlier detailed trace for event timings, but it produces substantial logging and can perturb frame timing; the clean A/B runs omitted it.
+
+## State and constraints
+
+- Hidden/`FAST_FLY` transform-save guards are present in `c-engine/ecs/system/transform/TransformDb.cpp:13-17` and `c-game/game/player/Player.cpp:302-306`; the investigation did not intentionally overwrite the parked player/camera.
+- Before this note was added, `git status --short` was clean and no source diff existed.
+- Read `docs/azgaar-terrain.md`, `docs/vegetation-map.md`, and `docs/grass-blades.md` before changing those systems. Read `docs/renderdoc-capture.md` first if GPU/RenderDoc debugging becomes necessary.
