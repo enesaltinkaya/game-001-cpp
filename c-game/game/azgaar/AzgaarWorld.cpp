@@ -836,19 +836,26 @@ static float azgaarRiverCarveDepthImpl(
         float bankNoise = azgaarRiverBankNoiseAt(centerX, centerZ);
         float hw, dep, inner;
         azgaarRiverBankProfile(w, bankNoise, &hw, &dep, &inner);
-        if (d2 >= hw * hw) continue;
         float d = sqrtf(d2);
-        float profile = 1.0f - azgaarRiverSmoothstep(inner, hw, d);
+        // Include the maximum shoreline displacement in the early-out.  The
+        // noise is applied to the falloff distance below, so the carve still
+        // reaches exactly zero at its (slightly irregular) outer edge.
+        if (d >= hw + 0.45f) continue;
+
+        // Organic shoreline without a height discontinuity.  Perturb only the
+        // falloff portion of the cross-section: the centre stays flat, and the
+        // noise vanishes with the profile at the outer bank.  Adding noise to
+        // (1 - profile) instead makes a non-zero carve jump to zero at hw and
+        // produces the saw-tooth notches visible on the 4 m terrain lattice.
+        float edgeNoise = sinf(wx * 0.35f + wz * 0.21f) * 0.60f +
+                          sinf(wx * 0.09f - wz * 0.27f) * 0.40f;
+        float falloffT = azgaarRiverSmoothstep(inner, hw, d);
+        float bankD = d + edgeNoise * 0.45f * falloffT;
+        float profile = 1.0f - azgaarRiverSmoothstep(inner, hw, bankD);
         float carve;
         if (useBedY) {
             float bedY = s.bedYA + (s.bedYB - s.bedYA) * t;
             carve = (naturalY - bedY) * profile;
-            // Organic shoreline on the 4 m lattice: perturb the bank falloff
-            // instead of the flat bed centre so the waterline notches and
-            // curves instead of following straight mesh facets.
-            float edgeNoise = sinf(wx * 0.35f + wz * 0.21f) * 0.60f +
-                              sinf(wx * 0.09f - wz * 0.27f) * 0.40f;
-            carve += edgeNoise * 0.45f * (1.0f - profile);
             if (carve < 0.0f) carve = 0.0f;
         } else {
             carve = dep * profile;

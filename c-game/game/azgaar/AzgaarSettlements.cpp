@@ -223,9 +223,10 @@ static float settWaterDir(const AzgaarWorld* world, const AzgaarSettlement* s) {
 // instances generated).  Placement is deterministic (seed, salt) so
 // regeneration after streaming is bit-identical.
 //
-// Each building's Y comes from `groundAt` (the heightmap source' exact
-// heightAt: natural + fBm detail + D8 plateau) so buildings sit flush with
-// the rendered terrain.  `flatY` is only the fallback when no callback.
+// Each building's Y comes from `groundAt` (the heightmap source' heightAt:
+// natural + fBm detail + D8 plateau).  Tile filtering preserves the flat
+// plateau interiors under building pads.  `flatY` is only the fallback when
+// no callback.
 static u32 settGenOne(const AzgaarWorld* world, const AzgaarSettlement* s, u32 seed,
                        engine::PropInstance* temp, u32 cap, u32* w,
                        float (*groundAt)(void* userData, float wx, float wz),
@@ -237,9 +238,9 @@ static u32 settGenOne(const AzgaarWorld* world, const AzgaarSettlement* s, u32 s
     float seaY = azgaarSeaLevelMeters(world);
     bool  waterS = s->flatY < seaY;
 
-    // Sample the exact ground height the terrain will have at (x, z): natural
-    // + detail + plateau (the source' heightAt).  Falls back to the natural
-    // centre height when no callback is provided.
+    // Sample the source ground height at (x, z): natural + detail + plateau
+    // (the source' heightAt).  Falls back to the natural centre height when no
+    // callback is provided.
     #define SETT_GROUND(x, z) (groundAt ? groundAt(groundUd, x, z) : s->flatY)
 
     // Regular buildings: jittered golden-angle spiral, radius grows with sqrt

@@ -175,7 +175,16 @@ static float azgaarHeightmapHeightAt(void* userData, float wx, float wz) {
 float azgaarHeightmapRenderHeightAt(void* userData, float wx, float wz) {
     AzgaarHeightmapSource* src = static_cast<AzgaarHeightmapSource*>(userData);
     if (!src || !src->world) return 0.0f;
-    if (src->vtable.smoothHeights) return azgaarHeightmapHeightAt(userData, wx, wz);
+    if (src->vtable.smoothHeights) {
+        // Use the filtered physics grid whenever its tile is resident.  The
+        // source-only fallback is used only while streaming has not published
+        // that tile yet.
+        if (engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
+            ht && ht->source.userData == src) {
+            return engine::heightmapTerrainSamplePhysics(ht, wx, wz);
+        }
+        return azgaarHeightmapHeightAt(userData, wx, wz);
+    }
 
     const float tileSize = HEIGHTMAP_TILE_SIZE_M;
     const i32 tileX = static_cast<i32>(floorf(wx / tileSize));
@@ -223,6 +232,81 @@ static u32 azgaarHeightmapSourceSeed(const char* name) {
     return h ? h : 1u;
 }
 
+// A one-cell binomial filter removes the remaining single-texel sawteeth
+// without changing the tile resolution.  The halo is sampled from the pure
+// source callback, so shared tile borders receive the same filtered values and
+// the physics grid is resampled from this exact surface afterwards.
+static void azgaarHeightmapSmoothHeights(void* userData,
+                                         float* heights,
+                                         u32 dim,
+                                         float originX,
+                                         float originZ,
+                                         float sizeMeters) {
+    if (dim < 3u) return;
+
+    const u32 stride = dim + 2u;
+    const float step = sizeMeters / static_cast<float>(dim - 1u);
+    const size_t paddedCount = static_cast<size_t>(stride) * stride;
+    const size_t horizontalCount = static_cast<size_t>(stride) * dim;
+
+    // One allocation holds the padded input and the horizontal intermediates.
+    // The inner loops use raw rows: bounds are needed only while filling the
+    // one-cell halo, not for every filter tap.
+    std::vector<float> scratch(paddedCount + 2u * horizontalCount);
+    float* padded = scratch.data();
+    float* horizontal = padded + paddedCount;
+    float* minHorizontal = horizontal + horizontalCount;
+    for (u32 z = 0; z < stride; ++z) {
+        const float wz = originZ + (static_cast<float>(z) - 1.0f) * step;
+        for (u32 x = 0; x < stride; ++x) {
+            const bool inside = x > 0u && x + 1u < stride && z > 0u && z + 1u < stride;
+            const float wx = originX + (static_cast<float>(x) - 1.0f) * step;
+            padded[static_cast<size_t>(z) * stride + x] = inside
+                ? heights[static_cast<size_t>(z - 1u) * dim + (x - 1u)]
+                : azgaarHeightmapHeightAt(userData, wx, wz);
+        }
+    }
+
+    // Horizontal [1 2 1]/4 pass, also reducing each row's three-tap minimum
+    // for the local-bed guard in the vertical pass.
+    for (u32 z = 0; z < stride; ++z) {
+        const float* row = padded + static_cast<size_t>(z) * stride;
+        float* out = horizontal + static_cast<size_t>(z) * dim;
+        float* minOut = minHorizontal + static_cast<size_t>(z) * dim;
+        const float left0 = row[0], center0 = row[1], right0 = row[2];
+        out[0] = (left0 + 2.0f * center0 + right0) * 0.25f;
+        minOut[0] = std::min(left0, std::min(center0, right0));
+        for (u32 x = 1; x + 1u < dim; ++x) {
+            const float left = row[x], center = row[x + 1u], right = row[x + 2u];
+            out[x] = (left + 2.0f * center + right) * 0.25f;
+            minOut[x] = std::min(left, std::min(center, right));
+        }
+        const float left1 = row[dim - 1u], center1 = row[dim], right1 = row[dim + 1u];
+        out[dim - 1u] = (left1 + 2.0f * center1 + right1) * 0.25f;
+        minOut[dim - 1u] = std::min(left1, std::min(center1, right1));
+    }
+
+    // Vertical [1 2 1]/4 pass, writing the final grid in place.
+    for (u32 z = 0; z < dim; ++z) {
+        const float* top = horizontal + static_cast<size_t>(z) * dim;
+        const float* middle = top + dim;
+        const float* bottom = middle + dim;
+        const float* minTop = minHorizontal + static_cast<size_t>(z) * dim;
+        const float* minMiddle = minTop + dim;
+        const float* minBottom = minMiddle + dim;
+        float* out = heights + static_cast<size_t>(z) * dim;
+        for (u32 x = 0; x < dim; ++x) {
+            const float* neighbourhood = padded + static_cast<size_t>(z) * stride + x;
+            const float original = neighbourhood[stride + 1u];
+            const float localMin = std::min(minTop[x], std::min(minMiddle[x], minBottom[x]));
+            float filtered = (top[x] + 2.0f * middle[x] + bottom[x]) * 0.25f;
+            // Do not lift a local bed minimum while smoothing its banks.
+            if (original <= localMin) filtered = original;
+            out[x] = filtered;
+        }
+    }
+}
+
 void azgaarHeightmapSourceInit(AzgaarHeightmapSource* src,
                                AzgaarWorld* world,
                                const char* mapName) {
@@ -231,9 +315,6 @@ void azgaarHeightmapSourceInit(AzgaarHeightmapSource* src,
     src->detailEnabled = true;
     src->vtable.heightAt = azgaarHeightmapHeightAt;
     src->vtable.userData = src;
-    // The carved trough is already smooth (smoothstep falloff >= 8 m plus
-    // along-flow bed smoothing); a tile blur lifted the rendered bed above
-    // the water ribbon and broke the river into patches.
-    src->vtable.smoothHeights = nullptr;
+    src->vtable.smoothHeights = azgaarHeightmapSmoothHeights;
     azgaarRiverCarveBuild(world, azgaarHeightmapNaturalHeightCallback, src);
 }}  // namespace game

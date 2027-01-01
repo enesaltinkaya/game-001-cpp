@@ -374,17 +374,17 @@ static void azgaarHeightmapAttach(void) {
     }
 
     // The initial window takes ~1.2 s to generate on the builder thread;
-    // verify the grid-vs-source agreement once it is ready.
+    // verify the public grid/physics sampling agreement once it is ready.
     utils::futureTaskAdd(4000, azgaarHeightmapVerifyGrid, nullptr);
 }
 
 // Free the tile data and clear the active pointer (the host struct itself is
 // a file-static and survives; re-init happens on the next load).
 // Phase 1 verification: once the initial window is generated, confirm the
-// CPU-grid sample path returns the same values as the source at texel-center
-// coordinates (grid vertices store the source value verbatim, so the
-// bilinear sampler must return it exactly). Catches coordinate-mapping bugs
-// in tile origin / grid spacing before GPU and physics phases build on top.
+// CPU-grid and physics sample paths agree at texel-center coordinates.  When
+// a source post-process is active, compare those filtered paths; otherwise
+// retain the direct source check.  This catches coordinate-mapping bugs in
+// tile origin / grid spacing before GPU and physics phases build on top.
 struct HmVerifyPoint {
     i32 tileX, tileZ;
     i32 texX, texZ;
@@ -399,7 +399,7 @@ static void azgaarHeightmapVerifyGrid(void* _) {
     }
 
     const HmVerifyPoint points[5] = {
-        {0, 0, 256, 256},
+        {loadCenterTileX, loadCenterTileZ, HEIGHTMAP_TEX / 2, HEIGHTMAP_TEX / 2},
         {0, 0, 100, 401},
         {-1, 0, 300, 128},
         {-2, 2, 511, 0},   // border corner (shared with neighbours)
@@ -413,11 +413,13 @@ static void azgaarHeightmapVerifyGrid(void* _) {
         float wz   = static_cast<float>(points[i].tileZ) * HEIGHTMAP_TILE_SIZE_M + static_cast<float>(points[i].texZ) * step;
 
         float yGrid = engine::heightmapTerrainSample(ht, wx, wz);
-        float ySrc  = azgaarHeightmapSrc.vtable.heightAt(&azgaarHeightmapSrc, wx, wz);
+        float ySrc  = ht->source.smoothHeights
+                          ? engine::heightmapTerrainSamplePhysics(ht, wx, wz)
+                          : azgaarHeightmapSrc.vtable.heightAt(&azgaarHeightmapSrc, wx, wz);
         float diff  = fabsf(yGrid - ySrc);
         bool ok     = (diff < 1e-3f);
         if (!ok) failures++;
-        utils::info("azgaarHeightmap: verify tile(%d,%d) texel(%d,%d) grid=%.4f m source=%.4f m diff=%.6f m %s",
+        utils::info("azgaarHeightmap: verify tile(%d,%d) texel(%d,%d) grid=%.4f m expected=%.4f m diff=%.6f m %s",
              points[i].tileX,
              points[i].tileZ,
              points[i].texX,
@@ -476,8 +478,8 @@ static void loadingAzgaarStartLoad(void* _) {
     // azgaar_props pass' global instance buffer (workstream D).  Runs BEFORE
     // any heightmap tile is generated, so the D8 plateau grid is live for
     // every tile (houses must not float above the ground).  Each building's
-    // Y is sampled through the source' exact heightAt (natural + detail +
-    // plateau) so buildings sit flush with the rendered terrain.
+    // Y is sampled through the source' heightAt (natural + detail + plateau);
+    // the tile filter preserves the flat plateau interiors under building pads.
     azgaarSettlementsInit(&azgaarWorld, azgaarHeightmapSrc.vtable.heightAt, &azgaarHeightmapSrc);
 
     // The river worker only reads the finalized world and height source. Start
@@ -612,7 +614,7 @@ void LoadingAzgaarSystem::removed() {
 
 static void azgaarRiverBuildWorker(void) {
     azgaarRiversBuildCpu(&azgaarWorld,
-                         azgaarHeightmapSrc.vtable.heightAt,
+                         azgaarHeightmapRenderHeightAt,
                          &azgaarHeightmapSrc);
     riverBuildDone.store(true, std::memory_order_release);
 }
@@ -681,7 +683,7 @@ void LoadingAzgaarSystem::update() {
                 // can span their river; also publishes the sacred-forest density
                 // discs the props scatter queries during gameplay.
                 azgaarLandmarksInit(&azgaarWorld,
-                                    azgaarHeightmapSrc.vtable.heightAt,
+                                    azgaarHeightmapRenderHeightAt,
                                     &azgaarHeightmapSrc,
                                     azgaarHeightmapRenderHeightAt,
                                     &azgaarHeightmapSrc);

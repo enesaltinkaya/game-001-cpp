@@ -244,11 +244,17 @@ static void heightmapTerrainGenerateGrids(HeightmapTerrain* ht, HeightmapTile* t
     // with the fine grid's endpoints, so the physics surface shares tile
     // borders exactly (and borders with neighbouring physics grids).
     std::vector<float> physics(static_cast<size_t>(psn) * psn);
-    float scale    = static_cast<float>(tex - 1) / static_cast<float>(psn - 1);
-    for (u32 z = 0; z < psn; ++z) {
-        float gz = static_cast<float>(z) * scale;
-        for (u32 x = 0; x < psn; ++x) {
-            physics[static_cast<size_t>(z) * psn + x] = heightmapGridBilinear(heights.data(), tex, static_cast<float>(x) * scale, gz);
+    if (tex == psn) {
+        // Matching grids need no interpolation: copying is bit-identical to
+        // the old integer-coordinate bilinear resample and avoids a full pass.
+        physics = heights;
+    } else {
+        float scale = static_cast<float>(tex - 1) / static_cast<float>(psn - 1);
+        for (u32 z = 0; z < psn; ++z) {
+            float gz = static_cast<float>(z) * scale;
+            for (u32 x = 0; x < psn; ++x) {
+                physics[static_cast<size_t>(z) * psn + x] = heightmapGridBilinear(heights.data(), tex, static_cast<float>(x) * scale, gz);
+            }
         }
     }
 

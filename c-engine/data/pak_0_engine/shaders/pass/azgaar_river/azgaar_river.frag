@@ -82,13 +82,11 @@ vec3 sceneWorldPosAt(ivec2 pixel) {
     vec3 viewPos = vec3((ndc.x + pc.projM20) * linZ / pc.projM00,
                         (ndc.y + pc.projM21) * linZ / pc.projM11,
                         -linZ);
-    vec3 worldFromView = (sceneBuffer.cameras[0].invView * vec4(viewPos, 1.0)).xyz;
-    vec3 anchor = sceneBuffer.cameras[0].worldAnchor.xyz +
-                  sceneBuffer.cameras[0].worldAnchorResidual.xyz;
-    if (length(anchor) > 0.0) {
-        return anchorToWorld(worldFromView - sceneBuffer.cameras[0].position.xyz);
-    }
-    return worldFromView;
+    // Reconstruct in the camera's anchored frame.  At Azgaar world coordinates
+    // the world-space invView loses enough height precision to make the river
+    // waterline and refracted bed break along terrain triangles.
+    vec3 rel = (sceneBuffer.cameras[0].invViewRender * vec4(viewPos, 1.0)).xyz;
+    return anchorToWorld(rel);
 }
 
 // Reconstruct the visible scene position, including the player and props.
