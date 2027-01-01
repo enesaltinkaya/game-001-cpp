@@ -72,12 +72,14 @@ VulkanImage r_vulkanCreateImg(VulkanImageInfo info) {
     } else {
         vmaCreateInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     }
+    vulkanVmaLock();
     vmaCreateImage(vulkan.vmaAllocator,
                    &imageCreateInfo,
                    &vmaCreateInfo,
-&image.img,
-                    &image.vma,
-                    nullptr);
+                   &image.img,
+                   &image.vma,
+                   nullptr);
+    vulkanVmaUnlock();
     if (!image.img) {
         utils::warn("r_vulkanCreateImg: VMA image allocation failed (name=%s, format=%d)",
              info.name, static_cast<int>(info.format));

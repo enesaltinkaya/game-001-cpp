@@ -203,6 +203,26 @@ bool heightmapTerrainCopyTile(HeightmapTerrain* ht,
     return copied;
 }
 
+bool heightmapTerrainCopyTileView(const HeightmapTerrain* ht,
+                                  const HeightmapTileView* view,
+                                  float* outHeights) {
+    if (!ht || !ht->initialized || !view || !outHeights) return false;
+
+    utils::threadLock(&heightmapLock);
+    bool copied = false;
+    if (ht->registered) {
+        HeightmapTile* tile = heightmapTerrainFindTile(const_cast<HeightmapTerrain*>(ht), view->tileX, view->tileZ);
+        const size_t count = (size_t)HEIGHTMAP_TEX * HEIGHTMAP_TEX;
+        if (tile && tile->state == HEIGHTMAP_TILE_READY && tile->readyStamp == view->readyStamp &&
+            tile->heights.size() == count) {
+            memcpy(outHeights, tile->heights.data(), sizeof(float) * count);
+            copied = true;
+        }
+    }
+    utils::threadUnlock(&heightmapLock);
+    return copied;
+}
+
 bool heightmapTerrainCopyPhysicsTile(HeightmapTerrain* ht,
                                      i32 tileX,
                                      i32 tileZ,

@@ -6,10 +6,11 @@
  * VulkanHeightmapTerrainPass
  * -------------------------
  * Renders the engine's HeightmapTerrain (see ecs/system/heightmap/) from a
- * precomputed per-tile indexed corner VBO/IBO: at height-upload time the
- * pass generates the tile's 512^2 render-lattice corners (world pos +
- * normal, replicating the old implicit-lattice VS float-for-float) and
- * shares one 511-segment lattice IBO across all tiles.  The vertex shader
+ * precomputed per-tile indexed corner VBO/IBO: a bounded upload worker
+ * generates the tile's 512^2 render-lattice corners (world pos + normal,
+ * replicating the old implicit-lattice VS float-for-float), creates the GPU
+ * resources, and submits their copies asynchronously. The pass shares one
+ * 511-segment lattice IBO across all tiles.  The vertex shader
  * is a thin transform of those corners — no lattice enumeration, no
  * height-texel fetches.  The rasterized surface is still exactly the
  * tensor-product bilinear surface the CPU/physics grids define (same
@@ -37,6 +38,8 @@ public:
     VulkanHeightmapTerrainPass();
     void added() override;
     void removed() override;
+    // Stop asynchronous tile uploads before Vulkan device teardown.
+    void shutdown();
     void preUpdate() override;
     void update() override;
 };

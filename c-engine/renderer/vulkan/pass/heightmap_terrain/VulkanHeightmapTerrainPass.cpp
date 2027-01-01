@@ -17,6 +17,13 @@
 #include "ecs/system/transform/TransformComponent.h"
 #include "thread/Thread.h"
 
+#include <atomic>
+#include <cassert>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+
 namespace engine {
 
 VulkanHeightmapTerrainPass vulkanHeightmapTerrainPass;
@@ -66,7 +73,7 @@ void vulkanHeightmapTerrainPrewarm(HeightmapTerrain* ht, float anchorX, float an
     prewarmAnchorZ = anchorZ;
 }
 
-#define HEIGHTMAP_PASS_UPLOADS_PER_FRAME 3 // GPU uploads budgeted per frame
+#define HEIGHTMAP_PASS_UPLOADS_PER_FRAME 3 // tile jobs queued per frame
 
 // Heights stay f32 end to end (CPU grid -> R32F texture): R32F linear
 // filtering is guaranteed by core Vulkan, so there is no driver format
@@ -86,6 +93,7 @@ typedef struct HeightmapCornerVertex {
 
 static VulkanBuffer latticeIbo;
 static u32 latticeIdxCount = 0;
+static std::mutex latticeIboMutex;
 
 // Bilinear fetch of the CPU height grid in TEXEL SPACE (s in [0, dim-1],
 // texel centres at integers), replicating the linear sampler's spec formula
@@ -119,6 +127,7 @@ static float latticeBilinear(const float* grid, u32 dim, float sx, float sy) {
 // addressing, same border-aware one-sided stencil normals). The render
 // surface is thus geometry-identical; the VS becomes a thin transform.
 static bool latticeIboEnsure(void) {
+    std::lock_guard lock(latticeIboMutex);
     if (latticeIbo.buf) return true;
 
     latticeIdxCount = 6u * (u32)LATTICE_SEG * (u32)LATTICE_SEG;
@@ -229,12 +238,12 @@ static void latticeBuildCorners(const HeightmapTileView* v, HeightmapCornerVerte
 // Managed on the main renderer thread; the CPU side (grids) lives in
 // HeightmapTerrain.
 typedef struct HeightmapGpuTile {
-    bool         inUse;
-    i32          tileX, tileZ;
-    u64          readyStamp;
-    VulkanImage  heightTex;
-    VulkanDesc   heightDesc;
-    VulkanBuffer cornerVbo; // (worldPos, normal) per lattice corner, 512^2
+    bool          inUse;
+    i32           tileX, tileZ;
+    u64           readyStamp;
+    VulkanImage*  heightTex = nullptr;
+    VulkanDesc*   heightDesc = nullptr;
+    VulkanBuffer* cornerVbo = nullptr; // (worldPos, normal) per lattice corner, 512^2
 } HeightmapGpuTile;
 
 static std::vector<HeightmapGpuTile> gpuTiles;
@@ -243,11 +252,42 @@ static HeightmapTerrain*       cachedHt = NULL;
 // Descriptor pools of evicted tiles may still be referenced by in-flight
 // command buffers, so destruction is deferred a few frames.
 typedef struct DeferredDescDestroy {
-    VulkanDesc desc;
-    u32        framesLeft;
+    VulkanDesc* desc;
+    u32         framesLeft;
 } DeferredDescDestroy;
 
 static std::vector<DeferredDescDestroy> deferredDescs;
+
+struct HeightmapUploadJob {
+    u64 generation = 0;
+    i32 tileX = 0, tileZ = 0;
+    u64 readyStamp = 0;
+    float originX = 0.0f, originZ = 0.0f, sizeMeters = 0.0f;
+    std::vector<float> heights;
+
+    // These pointers are transferred to gpuTiles only after the copy fence.
+    VulkanImage*  heightTex = nullptr;
+    VulkanDesc*   heightDesc = nullptr;
+    VulkanBuffer* cornerVbo = nullptr;
+    VulkanCommand* cmd = nullptr;
+    bool commandFinished = false;
+    bool failed = false;
+    std::atomic<bool> done{false};
+};
+using HeightmapUploadJobPtr = std::shared_ptr<HeightmapUploadJob>;
+
+static constexpr size_t HEIGHTMAP_UPLOAD_MAX_PENDING = 8;
+static std::mutex heightmapUploadMutex;
+static std::condition_variable heightmapUploadCond;
+static std::deque<HeightmapUploadJobPtr> heightmapUploadQueue;
+static std::vector<HeightmapUploadJobPtr> heightmapUploadJobs; // render thread only
+static utils::Thread* heightmapUploadWorker = nullptr;
+static bool heightmapUploadWorkerRunning = false;
+static std::atomic<bool> heightmapUploadStopRequested{false};
+static std::atomic<u64> heightmapUploadGeneration{1};
+
+static void heightmapUploadInvalidate(void);
+static void* heightmapUploadThreadMain(void* _);
 
 // ── Public API ────────────────────────────────────────────────────────────
 
@@ -394,115 +434,143 @@ static void swapchainCreated(void*) {
 
 // ── GPU tile cache ────────────────────────────────────────────────────────
 
+static void heightmapPassDestroyImage(VulkanImage* image) {
+    if (!image) return;
+    const bool onHeap = image->onHeap;
+    if (image->img) {
+        vulkanDestroyImage(image, VK_NULL_HANDLE);
+    } else {
+        utils::stringDestroy(&image->name);
+        if (onHeap) delete image;
+    }
+    if (!onHeap) delete image;
+}
+
+static void heightmapPassDestroyBuffer(VulkanBuffer* buffer) {
+    if (!buffer) return;
+    if (buffer->buf || buffer->virtualBlock) vulkanDestroyBuffer(buffer, VK_NULL_HANDLE);
+    delete buffer;
+}
+
+static void heightmapPassDestroyDesc(VulkanDesc* desc) {
+    if (!desc) return;
+    if (desc->set || desc->pool || desc->layout) vulkanDestroyDesc(desc);
+    delete desc;
+}
+
 static void heightmapGpuTileDestroy(HeightmapGpuTile* e) {
-    if (e->heightTex.img) vulkanDestroyImage(&e->heightTex, VK_NULL_HANDLE);
-    if (e->cornerVbo.buf) vulkanDestroyBuffer(&e->cornerVbo, VK_NULL_HANDLE);
-    if (e->heightDesc.set) {
+    heightmapPassDestroyImage(e->heightTex);
+    heightmapPassDestroyBuffer(e->cornerVbo);
+    if (e->heightDesc) {
         deferredDescs.push_back((DeferredDescDestroy{.desc = e->heightDesc, .framesLeft = 3}));
-        e->heightDesc = VulkanDesc{};
     }
     *e = HeightmapGpuTile{};
 }
 
 static void heightmapPassReset(void) {
+    heightmapUploadInvalidate();
     for (u32 i = 0; i < gpuTiles.size(); i++) {
         if (gpuTiles[i].inUse) heightmapGpuTileDestroy(&gpuTiles[i]);
     }
     gpuTiles.clear();
 }
 
-// Upload one tile's CPU height grid to the GPU (R32F) and (re)bind the
-// entry's descriptor set. The CPU height grid is f32 and the texture is R32F,
-// so the grid pointer is copied straight to the image (no staging buffer of
-// our own, no conversion).  The copy is recorded into the FRAME command buffer
-// (preUpdate runs after vulkanSwapchainBegin), not into a transient command
-// whose fence the main thread would wait on: the copy executes in queue order
-// before the terrain / depth prepass draws that sample the image, and the CPU
-// never stalls behind a GPU that is busy rendering the trees.
-static bool heightmapPassUploadTile(HeightmapGpuTile* e, const HeightmapTileView* v) {
+// Upload jobs own their CPU snapshot and Vulkan resources. The worker records
+// copies into a transient command buffer; the render thread adopts them only
+// after the upload fence signals.
+static void heightmapUploadJobDestroyResources(HeightmapUploadJob* job) {
+    // Call only after the upload fence has completed or the device is idle.
+    assert(!job->cmd);
+    heightmapPassDestroyImage(job->heightTex);
+    heightmapPassDestroyBuffer(job->cornerVbo);
+    heightmapPassDestroyDesc(job->heightDesc);
+    job->heightTex = nullptr;
+    job->heightDesc = nullptr;
+    job->cornerVbo = nullptr;
+}
+
+// Runs on the terrain upload worker. All heavy CPU generation and Vulkan
+// resource/command recording stays off the render thread.
+static void heightmapUploadProcessJob(const HeightmapUploadJobPtr& job) {
     static int hitchOn = -1;
     if (hitchOn < 0) hitchOn = getenv("ENGINE_HITCH_DEBUG") != NULL;
     double hitchT0 = utils::nanos();
 
-    // preUpdate runs after vulkanSwapchainBegin(), so vulkan.currentCmd is the
-    // frame's command buffer.  Everything below is recorded into it (see the
-    // comment above the function): no transient command, no fence wait.
-    VulkanCommand* cmd = vulkan.currentCmd;
-    if (!cmd) return false;  // no frame command buffer yet: retry next frame
+    const u32 tex = HEIGHTMAP_TEX;
+    const size_t n = (size_t)tex * tex;
+    const u32 cornerCount = ((u32)LATTICE_SEG + 1u) * ((u32)LATTICE_SEG + 1u);
+    std::vector<HeightmapCornerVertex> corners(cornerCount);
+    HeightmapTileView view = {
+        .tileX      = job->tileX,
+        .tileZ      = job->tileZ,
+        .readyStamp = job->readyStamp,
+        .originX    = job->originX,
+        .originZ    = job->originZ,
+        .sizeMeters = job->sizeMeters,
+        .heights    = job->heights.data(),
+    };
+    latticeBuildCorners(&view, corners.data());
 
-    const u32   tex = HEIGHTMAP_TEX;
-    const size_t n  = (size_t)tex * tex;
+    auto fail = [&](const char* message) {
+        utils::warn("heightmapTerrain: %s tile(%d,%d)", message, job->tileX, job->tileZ);
+        heightmapUploadJobDestroyResources(job.get());
+        job->failed = true;
+    };
 
-    VulkanImage heightImg = vulkanCreateImage(
-        .name   = utils::strtmp("heightmap_height_%d_%d", v->tileX, v->tileZ),
+    if (!latticeIboEnsure()) {
+        fail("lattice IBO creation failed");
+        return;
+    }
+
+    job->heightTex = new VulkanImage(vulkanCreateImage(
+        .name   = utils::strtmp("heightmap_height_%d_%d", job->tileX, job->tileZ),
         .format = heightFormat,
         .usage  = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
         .width  = (int)tex,
-        .height = (int)tex);
-    // NOTE: deliberately pooled (no .noPool). The per-tile descriptor set is all
-    // the terrain pass itself needs, but the grass pass samples these heights
-    // bindlessly (it generates tufts camera-centred, so it must be able to pick
-    // the tile covering an arbitrary point) and reads the pool index through
-    // heightmapTerrainSnapshotGpuTiles().
-    if (!heightImg.img) {
-        utils::warn("heightmapTerrain: height image creation failed tile(%d,%d)", v->tileX, v->tileZ);
-        return false;
+        .height = (int)tex));
+    // Deliberately pooled: grass samples these heights bindlessly.
+    if (!job->heightTex->img) {
+        fail("height image creation failed");
+        return;
     }
 
-    // Corner VBO (pos+normal per lattice corner) — same heights as the
-    // texture, precomputed on the CPU so the VS no longer enumerates the
-    // implicit lattice or re-fetches up to 5 texels per vertex.
-    if (!latticeIboEnsure()) {
-        vulkanDestroyImage(&heightImg, VK_NULL_HANDLE);
-        return false;
-    }
-    const u32 cornerCount = ((u32)LATTICE_SEG + 1u) * ((u32)LATTICE_SEG + 1u);
-    static std::vector<HeightmapCornerVertex> cornerScratch;
-    cornerScratch.resize(cornerCount);
-    latticeBuildCorners(v, cornerScratch.data());
-
-    VulkanBuffer vbo = vulkanCreateGpuBuffer(
-        utils::strtmp("heightmap_cornervbo_%d_%d", v->tileX, v->tileZ),
+    job->cornerVbo = new VulkanBuffer(vulkanCreateGpuBuffer(
+        utils::strtmp("heightmap_cornervbo_%d_%d", job->tileX, job->tileZ),
         (u64)cornerCount * sizeof(HeightmapCornerVertex),
         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-    if (!vbo.buf) {
-        utils::warn("heightmapTerrain: corner VBO creation failed tile(%d,%d)", v->tileX, v->tileZ);
-        vulkanDestroyImage(&heightImg, VK_NULL_HANDLE);
-        return false;
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT));
+    if (!job->cornerVbo->buf) {
+        fail("corner VBO creation failed");
+        return;
     }
 
-    if (!e->heightDesc.set) {
-        e->heightDesc = vulkanCreateDesc(.name = "heightmap_height_set", .combinedImageSamplers = 1);
+    job->heightDesc = new VulkanDesc(vulkanCreateDesc(.name = "heightmap_height_set", .combinedImageSamplers = 1));
+    if (!job->heightDesc->set) {
+        fail("height descriptor creation failed");
+        return;
     }
 
-    // Record both copies into the frame command buffer.  They execute in queue
-    // order before the terrain / depth prepass draws that bind them.
-    vulkanTransition(cmd, &heightImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 1);
+    VulkanCommand* cmd = vulkanTransientBegin();
+    vulkanTransition(cmd, job->heightTex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 1);
     vulkanCopy(.cmd = cmd,
-               .source.data = (void*)v->heights,
-               .target.img  = &heightImg,
+               .source.data = (void*)job->heights.data(),
+               .target.img  = job->heightTex,
                .size        = (u32)(n * sizeof(float)));
-    vulkanTransition(cmd, &heightImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
+    vulkanTransition(cmd, job->heightTex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 1);
     vulkanCopy(.cmd = cmd,
-               .source.data = cornerScratch.data(),
-               .target.buf  = &vbo,
+               .source.data = corners.data(),
+               .target.buf  = job->cornerVbo,
                .size        = (u32)(cornerCount * sizeof(HeightmapCornerVertex)));
-    vulkanUpdateDesc(&e->heightDesc, VULKAN_BINDING_COMBINED_IMAGE_SAMPLER, &heightImg, 0, 0);
+    vulkanUpdateDesc(job->heightDesc, VULKAN_BINDING_COMBINED_IMAGE_SAMPLER, job->heightTex, 0, 0);
+
+    job->cmd = cmd;
+    vulkanTransientEndAsync(cmd);
 
     if (hitchOn)
-        utils::info("HITCH: heightmap upload tile(%d,%d) record %.1f ms (frame cmd, no fence wait)",
-                    v->tileX,
-                    v->tileZ,
+        utils::info("HITCH: heightmap upload tile(%d,%d) prepare+record %.1f ms (worker, async)",
+                    job->tileX,
+                    job->tileZ,
                     (utils::nanos() - hitchT0) / 1e6);
-
-    e->cornerVbo    = vbo;
-    e->heightTex    = heightImg;
-    e->tileX        = v->tileX;
-    e->tileZ        = v->tileZ;
-    e->readyStamp   = v->readyStamp;
-    e->inUse        = true;
-    return true;
 }
 
 static bool gpuTileHasView(const HeightmapGpuTile* e, const HeightmapTileView* v) {
@@ -526,6 +594,190 @@ static HeightmapGpuTile* gpuTileAcquireFree(void) {
     return NULL;
 }
 
+static bool heightmapUploadHasJob(const HeightmapTileView* v) {
+    const u64 generation = heightmapUploadGeneration.load(std::memory_order_acquire);
+    for (const HeightmapUploadJobPtr& job : heightmapUploadJobs) {
+        if (job->generation == generation && job->tileX == v->tileX &&
+            job->tileZ == v->tileZ && job->readyStamp == v->readyStamp) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool heightmapUploadEnqueue(const HeightmapTerrain* ht, const HeightmapTileView* v) {
+    if (heightmapUploadStopRequested.load(std::memory_order_acquire) ||
+        heightmapUploadJobs.size() >= HEIGHTMAP_UPLOAD_MAX_PENDING) {
+        return false;
+    }
+
+    auto job = std::make_shared<HeightmapUploadJob>();
+    job->generation = heightmapUploadGeneration.load(std::memory_order_acquire);
+    job->tileX = v->tileX;
+    job->tileZ = v->tileZ;
+    job->readyStamp = v->readyStamp;
+    job->originX = v->originX;
+    job->originZ = v->originZ;
+    job->sizeMeters = v->sizeMeters;
+    // Own a stamp-checked snapshot: tile views are invalidated on eviction.
+    job->heights.resize((size_t)HEIGHTMAP_TEX * HEIGHTMAP_TEX);
+    if (!heightmapTerrainCopyTileView(ht, v, job->heights.data())) return false;
+
+    {
+        std::lock_guard lock(heightmapUploadMutex);
+        if (heightmapUploadStopRequested.load(std::memory_order_acquire) ||
+            heightmapUploadGeneration.load(std::memory_order_acquire) != job->generation ||
+            heightmapUploadJobs.size() >= HEIGHTMAP_UPLOAD_MAX_PENDING) {
+            return false;
+        }
+        heightmapUploadJobs.push_back(job);
+        heightmapUploadQueue.push_back(job);
+        if (!heightmapUploadWorkerRunning) {
+            heightmapUploadWorkerRunning = true;
+            heightmapUploadWorker = utils::threadNew(heightmapUploadThreadMain, nullptr);
+        }
+    }
+    heightmapUploadCond.notify_one();
+    return true;
+}
+
+static void heightmapUploadInvalidate(void) {
+    heightmapUploadGeneration.fetch_add(1, std::memory_order_acq_rel);
+    heightmapUploadCond.notify_all();
+}
+
+static void* heightmapUploadThreadMain(void* _) {
+    (void)_;
+    utils::threadSetName("heightmapUpload");
+
+    for (;;) {
+        HeightmapUploadJobPtr job;
+        {
+            std::unique_lock lock(heightmapUploadMutex);
+            heightmapUploadCond.wait(lock, [] {
+                return heightmapUploadStopRequested.load(std::memory_order_acquire) ||
+                       !heightmapUploadQueue.empty();
+            });
+            if (heightmapUploadQueue.empty()) {
+                if (heightmapUploadStopRequested.load(std::memory_order_acquire)) break;
+                continue;
+            }
+            job = heightmapUploadQueue.front();
+            heightmapUploadQueue.pop_front();
+            if (heightmapUploadStopRequested.load(std::memory_order_acquire) ||
+                job->generation != heightmapUploadGeneration.load(std::memory_order_acquire)) {
+                job->done.store(true, std::memory_order_release);
+                continue;
+            }
+        }
+
+        heightmapUploadProcessJob(job);
+        job->done.store(true, std::memory_order_release);
+    }
+    return nullptr;
+}
+
+static bool heightmapUploadViewMatches(const HeightmapUploadJob* job,
+                                       const HeightmapTileView* views,
+                                       u32 viewCount) {
+    for (u32 i = 0; i < viewCount; i++) {
+        if (views[i].tileX == job->tileX && views[i].tileZ == job->tileZ &&
+            views[i].readyStamp == job->readyStamp) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Render-thread completion and adoption. No fence wait is performed here.
+static void heightmapUploadCollect(const HeightmapTileView* views, u32 viewCount) {
+    const u64 generation = heightmapUploadGeneration.load(std::memory_order_acquire);
+    for (size_t i = 0; i < heightmapUploadJobs.size();) {
+        HeightmapUploadJobPtr job = heightmapUploadJobs[i];
+        if (!job->done.load(std::memory_order_acquire)) {
+            i++;
+            continue;
+        }
+        if (job->cmd && !job->commandFinished) {
+            if (vkGetFenceStatus(vulkan.device, job->cmd->fence) != VK_SUCCESS) {
+                i++;
+                continue;
+            }
+            vulkanTransientFinish(job->cmd);
+            job->cmd = nullptr;
+            job->commandFinished = true;
+        }
+
+        const bool wanted = job->generation == generation && !job->failed &&
+                            heightmapUploadViewMatches(job.get(), views, viewCount);
+        if (!wanted) {
+            heightmapUploadJobDestroyResources(job.get());
+            heightmapUploadJobs.erase(heightmapUploadJobs.begin() + i);
+            continue;
+        }
+
+        HeightmapGpuTile* e = gpuTileAcquireFree();
+        if (!e) {
+            // Keep the completed job for the next frame rather than losing it.
+            i++;
+            continue;
+        }
+        e->heightTex = job->heightTex;
+        job->heightTex = nullptr;
+        e->heightDesc = job->heightDesc;
+        job->heightDesc = nullptr;
+        e->cornerVbo = job->cornerVbo;
+        job->cornerVbo = nullptr;
+        e->tileX = job->tileX;
+        e->tileZ = job->tileZ;
+        e->readyStamp = job->readyStamp;
+        e->inUse = true;
+        utils::info("heightmapTerrain: uploaded GPU textures for tile(%d,%d) stamp=%llu",
+                    job->tileX,
+                    job->tileZ,
+                    (unsigned long long)job->readyStamp);
+        heightmapUploadJobs.erase(heightmapUploadJobs.begin() + i);
+    }
+}
+
+static void heightmapUploadShutdown(void) {
+    utils::Thread* worker = nullptr;
+    bool hadWork = false;
+    {
+        std::lock_guard lock(heightmapUploadMutex);
+        heightmapUploadStopRequested.store(true, std::memory_order_release);
+        worker = heightmapUploadWorker;
+        hadWork = !heightmapUploadJobs.empty() || !heightmapUploadQueue.empty();
+    }
+    heightmapUploadCond.notify_all();
+
+    if (worker) {
+        utils::threadJoin(worker);
+        utils::threadDestroy(worker);
+    }
+    {
+        std::lock_guard lock(heightmapUploadMutex);
+        heightmapUploadWorker = nullptr;
+        heightmapUploadWorkerRunning = false;
+    }
+
+    // The worker is joined, so no new submissions can race this drain.
+    if (worker || hadWork) vulkanWaitIdle("heightmap upload shutdown");
+    for (HeightmapUploadJobPtr& job : heightmapUploadJobs) {
+        if (job->cmd) {
+            vulkanTransientFinish(job->cmd);
+            job->cmd = nullptr;
+            job->commandFinished = true;
+        }
+        heightmapUploadJobDestroyResources(job.get());
+    }
+    heightmapUploadJobs.clear();
+    {
+        std::lock_guard lock(heightmapUploadMutex);
+        heightmapUploadQueue.clear();
+    }
+}
+
 // ── Frame entry: cache maintenance + budgeted uploads ────────────────────
 
 void VulkanHeightmapTerrainPass::preUpdate() {
@@ -537,7 +789,7 @@ void VulkanHeightmapTerrainPass::preUpdate() {
         if (deferredDescs[i].framesLeft > 1) {
             deferredDescs[i].framesLeft--;
         } else {
-            vulkanDestroyDesc(&deferredDescs[i].desc);
+            heightmapPassDestroyDesc(deferredDescs[i].desc);
             deferredDescs[(u32)i] = deferredDescs.back();
             deferredDescs.pop_back();
         }
@@ -555,6 +807,7 @@ void VulkanHeightmapTerrainPass::preUpdate() {
             heightmapPassReset();
             cachedHt = NULL;
         }
+        heightmapUploadCollect(nullptr, 0);
         return;
     }
 
@@ -570,10 +823,14 @@ void VulkanHeightmapTerrainPass::preUpdate() {
     setTerrainDefaults();
 
     u32 snapCap = static_cast<i32>(gpuTiles.size());
-    if (snapCap == 0) return;
+    if (snapCap == 0) {
+        heightmapUploadCollect(nullptr, 0);
+        return;
+    }
     std::vector<HeightmapTileView> views(snapCap);
     u32 viewCount           = heightmapTerrainSnapshotTiles(ht, views.data(), snapCap);
     if (viewCount == 0) {
+        heightmapUploadCollect(nullptr, 0);
         return;
     }
 
@@ -584,7 +841,10 @@ void VulkanHeightmapTerrainPass::preUpdate() {
         }
     }
 
-    // 2) Upload tiles the cache is missing, nearest to the camera first so
+    heightmapUploadCollect(views.data(), viewCount);
+    if (viewCount == 0) return;
+
+    // 2) Queue tiles the cache is missing, nearest to the camera first so
     // the visible ring fills before the distant window edge. During loading
     // prewarm there is no gameplay camera yet; use the spawn anchor instead.
     float anchorX = 0.0f, anchorZ = 0.0f;
@@ -626,26 +886,16 @@ void VulkanHeightmapTerrainPass::preUpdate() {
 
     u32 budget = HEIGHTMAP_PASS_UPLOADS_PER_FRAME;
     for (u32 j = 0; j < viewCount && budget > 0; j++) {
-        bool        have    = false;
+        bool have = false;
         for (u32 i = 0; i < gpuTiles.size(); i++) {
             if (gpuTileHasView(&gpuTiles[i], &views[j])) {
                 have = true;
                 break;
             }
         }
-        if (have) continue;
-
-        HeightmapGpuTile* e = gpuTileAcquireFree();
-        if (!e) break; // pool exhausted (shouldn't happen: cap = window^2)
-        if (heightmapPassUploadTile(e, &views[j])) {
-            budget--;
-            utils::info("heightmapTerrain: uploaded GPU textures for tile(%d,%d) stamp=%llu",
-                 views[j].tileX,
-                 views[j].tileZ,
-                 (unsigned long long)views[j].readyStamp);
-        } else {
-            // Keep retrying next frame; do not consume budget.
-        }
+        if (have || heightmapUploadHasJob(&views[j])) continue;
+        if (!heightmapUploadEnqueue(ht, &views[j])) break;
+        budget--;
     }
 }
 
@@ -660,9 +910,9 @@ u32 heightmapTerrainSnapshotGpuTiles(HeightmapGpuTileInfo* out, u32 cap) {
     u32 n = 0;
     for (u32 i = 0; i < gpuTiles.size() && n < cap; i++) {
         const HeightmapGpuTile* e = &gpuTiles[i];
-        if (!e->inUse || !e->heightTex.img) continue;
+        if (!e->inUse || !e->heightTex || !e->heightTex->img) continue;
 
-        out[n].heightIndex = (u32)e->heightTex.sampledPoolIndex;
+        out[n].heightIndex = (u32)e->heightTex->sampledPoolIndex;
         out[n].originX     = (float)e->tileX * ht->tileSizeMeters;
         out[n].originZ     = (float)e->tileZ * ht->tileSizeMeters;
         out[n].sizeMeters  = ht->tileSizeMeters;
@@ -732,9 +982,9 @@ static void heightmapPassDrawTiles(VulkanCommand* cmd,
             .debugHeightRamp = (float)debugRamp,
         };
 
-        vulkanBindDesc(cmd, pipe, &e->heightDesc, 1);
+        vulkanBindDesc(cmd, pipe, e->heightDesc, 1);
         vulkanPush(cmd, pipe, sizeof(pc), &pc);
-        vulkanBindVertex(cmd, &e->cornerVbo, 0, NULL, 0, NULL, 0);
+        vulkanBindVertex(cmd, e->cornerVbo, 0, NULL, 0, NULL, 0);
         vulkanBindIndex(cmd, &latticeIbo, 0, VK_INDEX_TYPE_UINT32);
         vulkanDrawIndexed(cmd, 3 * 2 * seg * seg, 1);
 
@@ -864,9 +1114,9 @@ void vulkanHeightmapTerrainDrawPrepass(void) {
             .debugHeightRamp = 0.0f,
         };
 
-        vulkanBindDesc(cmd, &prepassPipe, &e->heightDesc, 1);
+        vulkanBindDesc(cmd, &prepassPipe, e->heightDesc, 1);
         vulkanPush(cmd, &prepassPipe, sizeof(pc), &pc);
-        vulkanBindVertex(cmd, &e->cornerVbo, 0, NULL, 0, NULL, 0);
+        vulkanBindVertex(cmd, e->cornerVbo, 0, NULL, 0, NULL, 0);
         vulkanBindIndex(cmd, &latticeIbo, 0, VK_INDEX_TYPE_UINT32);
         vulkanDrawIndexed(cmd, 3 * 2 * seg * seg, 1);
 
@@ -878,16 +1128,23 @@ void vulkanHeightmapTerrainDrawPrepass(void) {
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────
 
+void VulkanHeightmapTerrainPass::shutdown() {
+    heightmapUploadShutdown();
+}
+
 void VulkanHeightmapTerrainPass::added() {
+    heightmapUploadStopRequested.store(false, std::memory_order_release);
+    heightmapUploadGeneration.fetch_add(1, std::memory_order_acq_rel);
     utils::signalSubscribe("swapchainCreated", swapchainCreated);
     recreatePipelines();
 }
 
 void VulkanHeightmapTerrainPass::removed() {
     prewarmHt = nullptr;
+    shutdown();
     heightmapPassReset();
     gpuTiles.clear();
-    for (u32 i = 0; i < deferredDescs.size(); i++) vulkanDestroyDesc(&deferredDescs[i].desc);
+    for (u32 i = 0; i < deferredDescs.size(); i++) heightmapPassDestroyDesc(deferredDescs[i].desc);
     deferredDescs.clear();
 
     vulkanDestroyPipe(&scenePipe);

@@ -185,6 +185,12 @@ bool heightmapTerrainCopyTile(HeightmapTerrain* ht,
                               i32 tileZ,
                               float* outHeights);
 
+// Lock-safe copy of the exact READY generation described by a tile view.
+// The view's raw height pointer is not retained by the caller.
+bool heightmapTerrainCopyTileView(const HeightmapTerrain* ht,
+                                  const HeightmapTileView* view,
+                                  float* outHeights);
+
 // Lock-safe bulk copy of one tile's physics grid ([HEIGHTMAP_PHYSICS_PSN]^2,
 // metres) into outHeights. The physics grid is what the Jolt heightfield is
 // built from and what the render lattice lifts, so it is the exact

@@ -366,6 +366,8 @@ void vulkanInit(void) {
 }
 
 static void vulkanDestroyDelayed(void* _) {
+    // Stop terrain upload workers before waiting for the device to drain.
+    vulkanHeightmapTerrainPass.shutdown();
     vulkanWaitIdle("wait before cleaning up");
     frameLogFlush();
 
