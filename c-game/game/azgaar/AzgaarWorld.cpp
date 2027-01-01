@@ -872,7 +872,18 @@ float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz) {
 float azgaarRiverCarveHeight(const AzgaarWorld* world, float wx, float wz,
                              float naturalY) {
     float carve = azgaarRiverCarveDepthImpl(world, wx, wz, naturalY, true);
-    return naturalY - carve;
+    float y = naturalY - carve;
+    // Carving a river through coastal land must not dig below sea level:
+    // the global ocean/lake plane would flood the channel upstream of the
+    // coast and blend over the river ribbon.  Leave natural water beds
+    // (naturalY < seaLevel) untouched; on dry land keep a small margin above
+    // sea level so waves and shoreline noise cannot bleed into the channel.
+    float seaLevel = azgaarSeaLevelMeters(world);
+    if (naturalY >= seaLevel) {
+        float bedFloor = fminf(naturalY, seaLevel + 0.25f);
+        if (y < bedFloor) y = bedFloor;
+    }
+    return y;
 }
 
 // FMG burg group strings (section 15 "group" field) -> AzgaarBurgGroup.

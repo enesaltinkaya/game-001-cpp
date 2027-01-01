@@ -528,6 +528,14 @@ void main() {
                                 ribbonHalfWidth - abs(inCrossCoord));
     float waterCoverage = shoreFade * edgeFade;
 
+    // Where the river enters a natural lake/ocean (the carved bed passes
+    // below sea level), hand the surface over to the global water plane so
+    // the two shaders do not overlap and blend over each other.
+    if (hasScene && sceneBuffer.water.enabled > 0.5) {
+        float seaLevel = sceneBuffer.water.surfaceY.x;
+        waterCoverage *= smoothstep(-1.0, 0.0, scenePos.y - seaLevel);
+    }
+
     vec3 finalWaterColor = mix(surfaceColor, foamLit, foam);
     if (any(isnan(finalWaterColor)) || any(isinf(finalWaterColor))) finalWaterColor = vec3(0.0);
     finalWaterColor = clamp(finalWaterColor, vec3(0.0), vec3(65504.0));
