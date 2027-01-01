@@ -110,6 +110,7 @@ void main() {
     // displaced line (no translucent film over dry land) and blends into it
     // from the water side over SHORE_FADE.
     const float SHORE_FADE = 0.25;  // metres of fade below the shoreline
+    const float SHORE_ALPHA_FADE = 0.35;  // metres of shallow-water alpha feather
     // The shoreline irregularity is STATIC (no time term): a drifting waterline
     // made the beach puddle's outline morph continuously (the noise offset
     // walked ~7 m/s through the 50 m wavelength field), so the water read as
@@ -134,26 +135,24 @@ void main() {
     float dryT     = smoothstep(0.0, 0.05, terrainPos.y - waterY);
     float shoreY   = waterY + displace * (1.0 - dryT) + min(displace, 0.0) * dryT;
     // Hard cull over dry land, keyed to the *undisturbed* sea level: the
-    // meander/foam/fade banding only ever shapes the water-side edge.  The old
-    // test (terrain > displaced line + 0.05) let the animated film — ripples,
-    // shore foam, shallow tint — bleed up to ~0.5 m *above* sea level onto
-    // dry sand, ghosting a moving water sheet over the beach and over the
-    // player character standing on it (their pixels reconstruct to
-    // character height ≈ sea level, inside the old band).  Any pixel whose
-    // surface (terrain, or the character in front of it) is at or above
-    // sea level gets no water at all: the animation runs only where the
-    // terrain is genuinely submerged.
+    // meander/foam/fade banding only ever shapes the water-side edge.  Any
+    // pixel whose surface (terrain, or the character in front of it) is at or
+    // above sea level gets no water; the alpha feather below blends the edge
+    // smoothly into the terrain instead of ending on a hard shaded row.
     if (terrainPos.y >= waterY) discard;
 
-    // Per-pixel water depth drives wave attenuation and absorption.  Doing
-    // the swell attenuation here (not per vertex) keeps the near-shore
-    // transition smooth instead of faceted by the 16 m grid triangles, and
-    // avoids a closer occluder (the player standing in the water) damping
-    // the whole triangle behind them.
+    // Per-pixel water depth drives wave attenuation, absorption and the
+    // transparent shoreline feather.  Doing the swell attenuation here (not
+    // per vertex) keeps the near-shore transition smooth instead of faceted
+    // by the 16 m grid triangles, and avoids a closer occluder (the player
+    // standing in the water) damping the whole triangle behind them.
     float terrainY  = terrainPos.y;
     float waterDepth = max(waterY - terrainY, 0.0);
     float depthCalm  = smoothstep(0.0, 8.0, waterDepth);   // 0 shallow → 1 deep
     float waveScale  = mix(0.10, 1.0, depthCalm);
+    // Fade the water alpha out as the seabed approaches the waterline so the
+    // edge dissolves transparently into the terrain.
+    float shoreAlpha = smoothstep(0.0, SHORE_ALPHA_FADE, waterDepth);
 
     // Sea mask (world-space map UV): 1 = ocean / coastal shallows, 0 = inland
     // lake.  Lakes get no shore or crest foam; sea coastlines keep it.
@@ -327,6 +326,9 @@ void main() {
     // Fully transparent over dry land (terrain above the water surface),
     // with a noise-widened soft band — no hard cutoff line.
     alpha = mix(alpha, 0.0, landT);
+    // Transparent gradient across the shallow water edge, blending the
+    // water surface smoothly into the terrain.
+    alpha *= shoreAlpha;
 
     if (any(isnan(color)) || any(isinf(color))) color = vec3(0.0);
     color = clamp(color, vec3(0.0), vec3(65504.0));
