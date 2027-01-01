@@ -1,0 +1,35 @@
+{
+  "phases": [
+    {
+      "name": "Investigate",
+      "tasks": [
+        {
+          "content": "Inspect the screenshot and identify the crossing geometry or rendering",
+          "status": "completed"
+        },
+        {
+          "content": "Determine a suitable visual improvement",
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "name": "Implement",
+      "tasks": [
+        {
+          "content": "Apply the focused fix if the cause is clear",
+          "status": "completed"
+        }
+      ]
+    },
+    {
+      "name": "Verify",
+      "tasks": [
+        {
+          "content": "Build and capture a headless screenshot to check the result",
+          "status": "completed"
+        }
+      ]
+    }
+  ]
+}

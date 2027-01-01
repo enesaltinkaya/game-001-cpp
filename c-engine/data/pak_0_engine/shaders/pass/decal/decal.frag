@@ -192,9 +192,9 @@ void main() {
     vec3 a = abs(local);
     if (any(greaterThan(a, vec3(1.0)))) discard;
 
-    // Road pieces are clipped to a capsule in their local XZ frame (round
-    // joins) and partitioned at the shared bisector planes, so adjacent
-    // pieces meet without a gap or a double-painted overlap.
+    // Road pieces use a capsule in their local XZ frame. Real route joins
+    // leave the caps open so the weighted road layer can blend the overlap;
+    // artificial split-piece boundaries are clipped to avoid duplicate coverage.
     float roadRadial = abs(local.x);
     if (roadDecal) {
         const float eps = 1e-5;

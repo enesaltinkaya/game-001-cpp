@@ -292,18 +292,15 @@ if (info.clearColor1Enabled) {
             attachementStates[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             attachementStates[i].alphaBlendOp        = VK_BLEND_OP_ADD;
         } else if (info.blendRoad && i == 0) {
-            // Road layer accumulation. Source-over into a cleared premultiplied
-            // RGBA layer: RGB accumulates srcRGB*srcA + dstRGB*(1-srcA), and
-            // alpha accumulates coverage srcA + dstA*(1-srcA). The composite
-            // pass then adds the premultiplied road over the scene. This
-            // avoids additive/max-alpha junction artifacts while keeping
-            // overlapping opaque road interiors idempotent.
+            // Accumulate a coverage-weighted colour sum and a coverage sum.
+            // Overlapping routes then blend instead of the last decal
+            // replacing the first; the composite pass normalizes coverage > 1.
             attachementStates[i].blendEnable         = VK_TRUE;
             attachementStates[i].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-            attachementStates[i].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            attachementStates[i].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
             attachementStates[i].colorBlendOp        = VK_BLEND_OP_ADD;
             attachementStates[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-            attachementStates[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            attachementStates[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             attachementStates[i].alphaBlendOp        = VK_BLEND_OP_ADD;
         } else if (info.blendRiver) {
             // Accumulate premultiplied river colour and coverage. The R8

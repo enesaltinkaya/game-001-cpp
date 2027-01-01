@@ -63,19 +63,6 @@ static void worldXZ(const AzgaarWorld* world, const AzgaarRoutePoint* pt, float*
     azgaarMapToWorld(world, pt->x, pt->y, wx, wz);
 }
 
-// Join plane normal is the bisector (u + neighbor). In the current segment's
-// local frame the boundary is z = -x * ratio + const, where
-// ratio = dot(b, right) / dot(b, forward). `u` and `neighbor` are normalized
-// world XZ travel directions. The plane partitions adjacent capsules at the
-// join; the capsule itself rounds the outer corner.
-static float joinRatio(float ux, float uz, float nx, float nz) {
-    float bx = ux + nx;
-    float bz = uz + nz;
-    float bu = bx * ux + bz * uz;
-    if (bu <= 1e-4f) return 0.0f;
-    return (bx * uz - bz * ux) / bu;
-}
-
 static float addRouteSegment(const AzgaarWorld* world,
                              const AzgaarRoute* route,
                              u32 segIndex,
@@ -97,28 +84,6 @@ static float addRouteSegment(const AzgaarWorld* world,
     float halfW = width * 0.5f;
     float maxLen = routeMaxLen(route->group);
 
-    // Bisector planes partition adjacent round-join capsules at the bends.
-    // Interior piece boundaries stay perpendicular to the segment so split
-    // pieces share the same plane.
-    float startRatio = 0.0f;
-    if (segIndex > 0u) {
-        float px, pz;
-        worldXZ(world, &route->points[segIndex - 1u], &px, &pz);
-        float pdx = awx - px;
-        float pdz = awz - pz;
-        float plen = sqrtf(pdx * pdx + pdz * pdz);
-        if (plen >= 1.0f) startRatio = joinRatio(ux, uz, pdx / plen, pdz / plen);
-    }
-    float endRatio = 0.0f;
-    if (segIndex + 2u < route->pointCount) {
-        float nx, nz;
-        worldXZ(world, &route->points[segIndex + 2u], &nx, &nz);
-        float ndx = nx - bwx;
-        float ndz = nz - bwz;
-        float nlen = sqrtf(ndx * ndx + ndz * ndz);
-        if (nlen >= 1.0f) endRatio = joinRatio(ux, uz, ndx / nlen, ndz / nlen);
-    }
-
     u32 pieces = static_cast<u32>(ceilf(len / maxLen));
     if (pieces < 1u) pieces = 1u;
 
@@ -128,8 +93,6 @@ static float addRouteSegment(const AzgaarWorld* world,
         float lp = len * (t1 - t0);
         if (lp < 1e-4f) continue;
 
-        float ratioStart = p == 0u ? startRatio : 0.0f;
-        float ratioEnd = p + 1u == pieces ? endRatio : 0.0f;
         // The projector box includes one half-width on each end so the
         // capsule's rounded join cap is fully inside the box volume.
         float boxLen = lp + 2.0f * halfW;
@@ -175,15 +138,13 @@ static float addRouteSegment(const AzgaarWorld* world,
         glm_quatv(d.rotation, yaw, Y_UP);
         routeColor(route->group, d.color);
 
-        // Local normalized XZ join partition planes. The capsule clip in the
-        // shader rounds the outer corner; the bisector planes divide the
-        // rounded corner between adjacent segments so it is neither gapped nor
-        // double-painted.
+        // Round caps overlap at real route joins; the weighted road layer
+        // blends them. Only artificial split-piece boundaries are partitioned.
         float zEnd = (lp * 0.5f) * invHalfLen;
-        d.clip[0] = -(halfW * ratioStart) * invHalfLen;
-        d.clip[1] = -zEnd;
-        d.clip[2] = -(halfW * ratioEnd) * invHalfLen;
-        d.clip[3] = zEnd;
+        d.clip[0] = 0.0f;
+        d.clip[1] = p == 0u ? -1.0f : -zEnd;
+        d.clip[2] = 0.0f;
+        d.clip[3] = p + 1u == pieces ? 1.0f : zEnd;
         d.capsule[0] = zEnd;
         d.capsule[1] = halfLen / halfW;
 

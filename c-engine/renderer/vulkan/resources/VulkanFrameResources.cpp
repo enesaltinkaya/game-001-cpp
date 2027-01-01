@@ -262,9 +262,8 @@ static void recreate(void) {
                           .width  = window.renderWidth,
                           .height = window.renderHeight);
 
-    // Offscreen layer where road decals accumulate with a union blend (replace
-    // RGB / MAX alpha) so overlapping junction rectangles stay idempotent; the
-    // decal pass composites it onto the scene once.
+    // Offscreen layer where road decals accumulate coverage-weighted colour
+    // and coverage; the decal pass composites the weighted result once.
     frameResources.roadLayer =
         vulkanCreateImage(.name   = "RoadLayer",
                           .format = VK_FORMAT_R16G16B16A16_SFLOAT,

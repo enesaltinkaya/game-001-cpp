@@ -19,7 +19,7 @@ typedef struct DecalGpu {
     vec4 params0; // opacity, normalThreshold, edgeFeather, time
     vec4 params1; // uvScale.xy, uvOffset.xy
     u32  params2[4]; // flags, textureId, normalTextureId, unused
-    vec4 params3; // road join clip planes (slope/intercept x2)
+    vec4 params3; // road split-piece clip planes (slope/intercept x2)
     vec4 params4; // road capsule: endpoint |z|, box-half-len/half-width
 } DecalGpu;
 
@@ -63,11 +63,11 @@ void VulkanDecalPass::added() {
                                 .blend = 1,
                                 .blendPreserveAlpha = 1,
                                 .noCull = 1);
-    // Road decals render into a dedicated RGBA16F premultiplied layer with
-    // alpha-over accumulation, avoiding double-blended / darkened overlaps.
+    // Road decals render into a dedicated RGBA16F coverage-weighted layer.
+    // Overlapping routes blend instead of one decal replacing another.
     // Reuses the same decal shaders; only the blend and the (cleared) color
-    // attachment differ. Road instances carry join clip planes in params3 and
-    // round-join capsule parameters in params4.
+    // attachment differ. Road instances carry split-piece clip planes in
+    // params3 and round-cap capsule parameters in params4.
     roadPipeline = vulkanCreatePipe(.name = "decal_road",
                                     .vs = "shaders/pass/decal/spv/decal.vert.spv",
                                     .fs = "shaders/pass/decal/spv/decal.frag.spv",
@@ -179,9 +179,9 @@ void VulkanDecalPass::update() {
     DecalGpu* gpu  = static_cast<DecalGpu*>(decalBuffer[fi].vmaInfo.pMappedData);
 
     // Road decals are packed at the front of the instance buffer so they can be
-    // drawn separately into a premultiplied road layer, where overlapping
-    // junction rectangles compose smoothly instead of darkening. Non-road
-    // decals follow and are blended normally.
+    // drawn separately into a coverage-weighted road layer, where overlapping
+    // routes blend instead of overwriting each other. Non-road decals follow
+    // and are blended normally.
     size_t np = 0, nt = 0;
     const DecalInstance* persistent = decalGetPersistent(&np);
     const DecalInstance* transient = decalGetTransient(&nt);
@@ -209,7 +209,7 @@ void VulkanDecalPass::update() {
         .materialIndex = material ? (u32)material->sampledPoolIndex : 0xffffffffu,
     };
 
-    // --- Roads: render into the premultiplied layer, then composite onto sceneColor ---
+    // --- Roads: render into the weighted layer, then composite onto sceneColor ---
     if (roadCount > 0) {
         VulkanImage* roadLayer = vulkanFrameResourcesGetRoadLayer();
         if (roadLayer) {
