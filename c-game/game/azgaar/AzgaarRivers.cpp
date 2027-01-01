@@ -50,7 +50,6 @@ struct RiverHashPoint {
 #define AZGAAR_RIVER_INDICES_PER_SEGMENT 6u
 #define AZGAAR_RIVER_WATER_DEPTH_MIN_M 0.45f
 #define AZGAAR_RIVER_WATER_DEPTH_MAX_M 3.0f
-#define AZGAAR_RIVER_BANK_FREEBOARD_M 0.35f   // water surface stays this far below the lower bank
 #define AZGAAR_RIVER_BUCKET_M    10.0f   // hash bucket size
 #define AZGAAR_RIVER_HASH_STRIDE 2u     // store every 2nd ribbon sample (~8 m)
 #define AZGAAR_RIVER_SAMPLE_CHUNK 256u  // independent ground samples per worker job

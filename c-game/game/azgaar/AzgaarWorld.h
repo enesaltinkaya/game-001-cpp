@@ -139,6 +139,10 @@ struct AzgaarRiverCarveSeg {
     float bx, bz;
     float widthA, widthB;
     float bedYA, bedYB; // smoothed bed elevation at each centerline endpoint
+    // Sea-level bed floor (only when the banks can hold the ribbon above it);
+    // A sentinel (< -1e20) means the channel is carved normally and the
+    // global water plane fills it (low coastal flats / river mouths).
+    float floorYA, floorYB;
     u32   riverId;      // source river id (for confluence overlap blending)
     u32   riverIndex;   // index into AzgaarWorld::rivers
     u32   pointA;       // centerline point indices for water-surface lookup
@@ -352,6 +356,15 @@ float azgaarRiverWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
 #define AZGAAR_RIVER_MIN_CARVE_WIDTH_M 12.0f
 // Shared by the smoothed carve centerline and the water ribbon builder.
 #define AZGAAR_RIVER_SPACING_M 4.0f
+// The ribbon water surface stays this far below the lower uncarved bank.
+#define AZGAAR_RIVER_BANK_FREEBOARD_M 0.35f
+// Dry-land river beds are floored this far above sea level so the global
+// ocean/lake water plane does not flood the carved channel.
+#define AZGAAR_RIVER_SEA_BED_FLOOR_M 0.25f
+// Minimum water depth that must fit between the bed floor and the lower bank
+// for the ribbon to render; below that the channel is carved normally and the
+// global water plane fills it (river mouth / low coastal flat).
+#define AZGAAR_RIVER_MIN_RIBBON_DEPTH_M 0.15f
 
 // Width of the carved channel at fraction `frac`: the river's ribbon width
 // clamped up to AZGAAR_RIVER_MIN_CARVE_WIDTH_M.

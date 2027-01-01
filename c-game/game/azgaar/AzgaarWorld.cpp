@@ -608,6 +608,7 @@ void azgaarRiverCarveBuild(AzgaarWorld* world,
     float worldW = 2.0f * halfW;
     float worldH = 2.0f * halfH;
     if (worldW <= 0.0f || worldH <= 0.0f) return;
+    const float seaLevel = azgaarSeaLevelMeters(world);
 
     idx.minX     = -halfW;
     idx.minZ     = -halfH;
@@ -639,6 +640,7 @@ void azgaarRiverCarveBuild(AzgaarWorld* world,
         // polyline corners and avoids 3 expensive natural-height queries per
         // terrain/ribbon height sample.
         std::vector<float> bedSmooth(n, 0.0f);
+        std::vector<float> bedFloor(n, -1e30f);
         {
             std::vector<float> bedRaw(n, 0.0f);
             for (u32 i = 0; i < n; ++i) {
@@ -665,7 +667,20 @@ void azgaarRiverCarveBuild(AzgaarWorld* world,
                 float centerY = naturalAt(wx[i], wz[i]);
                 float bankL   = naturalAt(wx[i] + px * hw, wz[i] + pz * hw);
                 float bankR   = naturalAt(wx[i] - px * hw, wz[i] - pz * hw);
-                bedRaw[i] = fminf(centerY, fminf(bankL, bankR)) - dep;
+                float bankMin = fminf(bankL, bankR);
+                // Floor the channel bed above sea level only where the lower
+                // bank is high enough to keep the ribbon above that floor
+                // (freeboard + minimum water depth).  Low coastal flats have
+                // banks barely above sea level: flooring those channels leaves
+                // no room for water and the ribbon is occluded by the bank
+                // terrain, so carve normally and let the global water plane
+                // fill the channel (the river joins the lake/sea there).
+                if (bankMin > seaLevel + AZGAAR_RIVER_SEA_BED_FLOOR_M +
+                                   AZGAAR_RIVER_BANK_FREEBOARD_M +
+                                   AZGAAR_RIVER_MIN_RIBBON_DEPTH_M) {
+                    bedFloor[i] = seaLevel + AZGAAR_RIVER_SEA_BED_FLOOR_M;
+                }
+                bedRaw[i] = fminf(centerY, bankMin) - dep;
             }
             // +/-3 samples (~12 m) triangular smoothing along the flow.
             for (u32 i = 0; i < n; ++i) {
@@ -695,6 +710,8 @@ void azgaarRiverCarveBuild(AzgaarWorld* world,
             s.widthB = azgaarRiverCarveWidthMeters(world, river, fracB);
             s.bedYA  = bedSmooth[i];
             s.bedYB  = bedSmooth[i + 1u];
+            s.floorYA = bedFloor[i];
+            s.floorYB = bedFloor[i + 1u];
             s.riverId = river->id;
             s.riverIndex = r;
             s.pointA = i;
@@ -767,7 +784,9 @@ float azgaarRiverBankNoiseAt(float wx, float wz) {
 }
 
 static float azgaarRiverCarveDepthImpl(
-    const AzgaarWorld* world, float wx, float wz, float naturalY, bool useBedY) {
+    const AzgaarWorld* world, float wx, float wz, float naturalY, bool useBedY,
+    float* outFloorY = nullptr) {
+    if (outFloorY) *outFloorY = -1e30f;
     if (!world) return 0.0f;
     const AzgaarRiverCarveIndex& idx = world->riverCarve;
     if (idx.segs.empty()) return 0.0f;
@@ -787,6 +806,7 @@ static float azgaarRiverCarveDepthImpl(
 
     float best = 0.0f;
     float overlap = 0.0f;
+    float winnerFloor = -1e30f;
     u32 bestRiverId = 0xFFFFFFFFu;
     for (u32 i = start; i < end; ++i) {
         const AzgaarRiverCarveSeg& s = idx.segs[idx.cellSegs[i]];
@@ -837,6 +857,7 @@ static float azgaarRiverCarveDepthImpl(
             if (s.riverId != bestRiverId) overlap = best;
             best = carve;
             bestRiverId = s.riverId;
+            winnerFloor = s.floorYA + (s.floorYB - s.floorYA) * t;
         } else if (s.riverId != bestRiverId && carve > overlap) {
             overlap = carve;
         }
@@ -862,6 +883,7 @@ static float azgaarRiverCarveDepthImpl(
         }
         best += 1.2f * overlap + 1.5f * nearOther;
     }
+    if (outFloorY) *outFloorY = winnerFloor;
     return best;
 }
 
@@ -871,16 +893,16 @@ float azgaarRiverCarveDepth(const AzgaarWorld* world, float wx, float wz) {
 
 float azgaarRiverCarveHeight(const AzgaarWorld* world, float wx, float wz,
                              float naturalY) {
-    float carve = azgaarRiverCarveDepthImpl(world, wx, wz, naturalY, true);
+    float segFloor = -1e30f;
+    float carve = azgaarRiverCarveDepthImpl(world, wx, wz, naturalY, true, &segFloor);
     float y = naturalY - carve;
-    // Carving a river through coastal land must not dig below sea level:
-    // the global ocean/lake plane would flood the channel upstream of the
-    // coast and blend over the river ribbon.  Leave natural water beds
-    // (naturalY < seaLevel) untouched; on dry land keep a small margin above
-    // sea level so waves and shoreline noise cannot bleed into the channel.
+    // Dry-land channels stay above sea level so the global water plane does
+    // not flood them, but only where the banks can actually hold the ribbon
+    // above that floor (segFloor is unset for low coastal flats, where the
+    // plane has to fill the channel instead).
     float seaLevel = azgaarSeaLevelMeters(world);
-    if (naturalY >= seaLevel) {
-        float bedFloor = fminf(naturalY, seaLevel + 0.25f);
+    if (naturalY >= seaLevel && segFloor > -1e20f) {
+        float bedFloor = fminf(naturalY, segFloor);
         if (y < bedFloor) y = bedFloor;
     }
     return y;
