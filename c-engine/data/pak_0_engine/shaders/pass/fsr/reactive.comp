@@ -175,7 +175,7 @@ void main() {
         if (reflReactive <= 0.0 && roughness >= 0.25 &&
             upFacing > 0.7 && metallic < 0.1) {
             float grazing = pow(clamp(1.0 - NdotV, 0.0, 1.0), 3.0);
-            terrainReactive = grazing * 0.4;
+            terrainReactive = grazing * 0.1;
         }
     }
 

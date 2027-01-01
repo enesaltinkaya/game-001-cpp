@@ -508,7 +508,7 @@ Mask terms (max-combined, sky pixels write 0):
    shader; FSR's internal shading-change tracking handles these edges
    better).
 5. **Terrain at grazing angles** — up-facing, non-metal, rough ≥ 0.25,
-   weight ≤ 0.4. Dominates vegetated/terrain-heavy frames.
+   weight ≤ 0.1. Dominates vegetated/terrain-heavy frames.
 
 The DOF pass max-blends its CoC mask into `FsrReactiveMask` after the
 dispatch (`vulkanDofPassApplyReactiveMask`), and
