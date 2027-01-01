@@ -206,6 +206,7 @@ void azgaarRoadCorridorBuild(const AzgaarWorld* world) {
 }
 
 void azgaarRoadCorridorClear(void) {
+    g_segs.clear();
     g_grid  = RoadCorridorGrid{};
     g_built = false;
 }

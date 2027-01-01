@@ -453,6 +453,10 @@ static void loadingAzgaarStartLoad(void* _) {
     utils::signalEmit("azgaarMapLoaded", nullptr);
     azgaarHeightmapSourceInit(&azgaarHeightmapSrc, &azgaarWorld, azgaarWorld.mapName);
 
+    // Build the road corridor before settlement generation so residential
+    // buildings can be kept clear of the rendered roads.
+    azgaarRoadCorridorBuild(&azgaarWorld);
+
     // Build the settlement building clusters and upload them to the
     // azgaar_props pass' global instance buffer (workstream D).  Runs BEFORE
     // any heightmap tile is generated, so the D8 plateau grid is live for
@@ -474,10 +478,6 @@ static void loadingAzgaarStartLoad(void* _) {
     // stage below), so gameplay starts with a warm tile cache.
     heightmapTerrainInit(&loadHeightmap, &azgaarHeightmapSrc.vtable,
                          HEIGHTMAP_TILE_SIZE_M, HEIGHTMAP_WINDOW_SIZE);
-
-    // Build the walkable road corridor before road decals are placed (so they
-    // sample the corridor surface height).
-    azgaarRoadCorridorBuild(&azgaarWorld);
 
     // Snap the player onto Azgaar terrain BEFORE computing the tile grid centre,
     // so the grid is centred on the player's actual position.

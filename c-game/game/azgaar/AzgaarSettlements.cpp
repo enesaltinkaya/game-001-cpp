@@ -1,5 +1,6 @@
 #include "azgaar/AzgaarSettlements.h"
 #include "azgaar/AzgaarProps.h"
+#include "azgaar/AzgaarRoadCorridor.h"
 #include "azgaar/AzgaarWorld.h"
 #include "renderer/vulkan/pass/azgaar_props/VulkanAzgaarPropsPass.h"
 #include <math.h>
@@ -145,6 +146,12 @@ static void settPush(engine::PropInstance* temp, u32 cap, u32* w,
                       float x, float y, float z, float yaw, float scale,
                       u32 species, float colorJit, const AzgaarSettlement* s) {
     if (*w >= cap) return;
+    // Keep houses and huts off the road corridor. The corridor includes the
+    // road edge blend, providing clearance for the building footprint as well.
+    if (species == AZGAAR_PROP_HOUSE || species == AZGAAR_PROP_HUT) {
+        float roadY;
+        if (azgaarRoadCorridorSample(x, z, y, &roadY)) return;
+    }
     // Building Y is sampled after the river carve, so a settlement plateau
     // does not guarantee that the candidate is on dry ground.  Keep ordinary
     // structures out of the sea and carved river channel; docks are the

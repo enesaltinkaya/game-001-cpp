@@ -13,8 +13,9 @@
 // never crack.
 
 // Build the corridor from the world's routes (roads only in Phase 1). Safe to
-// call again; clears any previous corridor first. Must be called before the
-// first terrain tile build and before road decals are placed.
+// call again; clears any previous corridor first. Must be called before
+// settlement building generation, the first terrain tile build and before road
+// decals are placed.
 namespace game {
 void azgaarRoadCorridorBuild(const AzgaarWorld* world);
 
