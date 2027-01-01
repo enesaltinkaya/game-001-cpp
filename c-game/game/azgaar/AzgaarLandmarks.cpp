@@ -289,9 +289,9 @@ static float landBridgeSurfaceY(const AzgaarWorld* world,
     return fmaxf(y, azgaarSeaLevelMeters(world));
 }
 
-// Fit the deck underside between the two approach surfaces.  The underside at
-// local z = +/-0.5 is y = 0; pitch fits the centreline and roll/twist fit
-// the cross-slope of the banks without moving that centreline.
+// Fit the deck top between the two approach surfaces.  The top at local
+// z = +/-0.5 is y = 0; the underside extends into the bank. Pitch fits the
+// centreline and roll/twist fit the cross-slope without moving that centreline.
 static void landPushBridge(engine::PropInstance* temp, u32 cap, u32* w,
                            const AzgaarWorld* world,
                            float x, float z, float dirX, float dirZ, float span, float widthScale,

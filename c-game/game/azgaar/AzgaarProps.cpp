@@ -995,12 +995,12 @@ namespace game {
         return inst.widthScale > 0.0f ? inst.widthScale : 1.0f;
     }
 
-    // The underside at both deck endpoints is local y=0.  The flat end
-    // tangent keeps the approach planks from cutting into the banks.
+    // The deck top is at local y=0 at both endpoints.  The underside extends
+    // into the bank, keeping the approach flush instead of forming a step.
     static float bridgeDeckY(float z) {
         float q = 2.0f * z;
         float q2 = q * q;
-        return kBridgeThickness + 0.10f * (1.0f - q2) * (1.0f - q2);
+        return 0.10f * (1.0f - q2) * (1.0f - q2);
     }
 
     static void mbSetBridgeColorSince(MeshBuilder* mb,
