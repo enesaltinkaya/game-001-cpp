@@ -77,5 +77,5 @@ export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
 export ENGINE_SKIP_MAIN_MENU=1
 # export ENGINE_TAA_GHOST_DOLLY=1
 # export ENGINE_TAA_GHOST_MOUSE_LOOK=1
-export FAST_FLY=1 FAST_FLY_SPEED=1000 FAST_FLY_CELL=72111
+export FAST_FLY=1 FAST_FLY_SPEED=500 FAST_FLY_CELL=72111
 "$ROOT/build/c-game/c-game"
