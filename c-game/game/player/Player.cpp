@@ -1,12 +1,14 @@
 #include "Player.h"
 #include "Player.h"
 #include <algorithm>
+#include <deque>
 #include "events/Events.h"
 #include "azgaar/AzgaarWater.h"
 #include "azgaar/AzgaarWeather.h"
 #include "ecs/system/heightmap/HeightmapTerrain.h"
 #include "ecs/system/physics/PhysicsSystem.h"
 #include "renderer/Renderer.h"
+#include "renderer/decal/Decal.h"
 #include "renderer/gui/rmlui/GuiManagerRmlUi.h"
 #include "renderer/vulkan/pass/debug_physics/VulkanDebugPhysicsPass.h"
 #include "renderer/vulkan/pass/grass/VulkanGrassPass.h"
@@ -565,7 +567,67 @@ namespace game {
         playerSceneInitialize(scene);
     }
 
+    static constexpr size_t kMaxSnowFootprints = 128u;
+    static constexpr double kSnowFootprintLifetimeSeconds = 3.0;
+
+    struct SnowFootprint {
+        u32 handle;
+        double expiresAt;
+    };
+    static std::deque<SnowFootprint> snowFootprints;
+
+    static double playerSnowFootprintTime(void) {
+        return utils::timer.timeSinceStart / BILLION;
+    }
+
+    static void playerClearSnowFootprints(void) {
+        for (const SnowFootprint& footprint : snowFootprints) {
+            engine::decalRemove(footprint.handle);
+        }
+        snowFootprints.clear();
+    }
+
+    static void playerUpdateSnowFootprints(void) {
+        double now = playerSnowFootprintTime();
+        while (!snowFootprints.empty() && snowFootprints.front().expiresAt <= now) {
+            engine::decalRemove(snowFootprints.front().handle);
+            snowFootprints.pop_front();
+        }
+    }
+
+    static void playerAddSnowFootprint(const vec3& hit, float yaw) {
+        engine::DecalInstance d = {};
+        d.position[0] = hit[0];
+        d.position[1] = hit[1] + 10.0f;
+        d.position[2] = hit[2];
+        d.halfExtents[0] = 0.10f;
+        d.halfExtents[1] = 20.0f;
+        d.halfExtents[2] = 0.17f;
+        glm_quatv(d.rotation, yaw, Y_UP);
+        vec4 color = {0.25f, 0.32f, 0.45f, 0.90f};
+        glm_vec4_copy(color, d.color);
+        d.textureId = DECAL_PROCEDURAL_CIRCLE_TEXTURE;
+        d.flags = engine::DECAL_FLAG_GROUND_ONLY | engine::DECAL_FLAG_SNOW_ONLY |
+                  engine::DECAL_FLAG_FOOTPRINT;
+        d.opacity = 1.0f;
+        d.normalThreshold = 0.28f;
+        d.edgeFeather = 0.0f;
+        d.uvScale[0] = 1.0f;
+        d.uvScale[1] = 1.0f;
+
+        double now = playerSnowFootprintTime();
+        double expiresAt = now + kSnowFootprintLifetimeSeconds;
+        d.time = static_cast<float>(expiresAt);
+        if (snowFootprints.size() >= kMaxSnowFootprints) {
+            engine::decalRemove(snowFootprints.front().handle);
+            snowFootprints.pop_front();
+        }
+        u32 handle = engine::decalAdd(&d);
+        if (handle != DECAL_INVALID_HANDLE) snowFootprints.push_back({handle, expiresAt});
+    }
+
     void playerSceneCancel(void) {
+        playerClearSnowFootprints();
         playerActivationRequested = false;
 
         if (playerLoadingScene) {
@@ -754,7 +816,7 @@ namespace game {
     static const float footRayLength = 0.15f;  // short downward ray from foot
     static const float stepVolume    = 0.05f;
 
-    static bool footOnGround(engine::Entity* footBone) {
+    static bool footOnGround(engine::Entity* footBone, vec3* outHit) {
         if (!footBone) return false;
         engine::WorldTransform* w =
             getComponent(footBone->scene, engine::WorldTransform, footBone->id);
@@ -763,25 +825,40 @@ namespace game {
         vec3 origin = {w->pos[0], w->pos[1], w->pos[2]};
         vec3 down   = {0.0f, -1.0f, 0.0f};
         vec3 hit;
-        return joltCastRay(origin, down, footRayLength, hit);
+        if (!joltCastRay(origin, down, footRayLength, hit)) return false;
+        if (outHit) glm_vec3_copy(hit, *outHit);
+        return true;
     }
 
     static void playerFootsteps(engine::Entity* playerEntity, bool isMoving) {
-        if (!stepSound || !isMoving) return;
-
         static bool leftWasUp  = true;
         static bool rightWasUp = true;
 
+        if (!isMoving) {
+            leftWasUp = rightWasUp = true;
+            return;
+        }
+
+        Player* player = getComponent(playerEntity->scene, Player, playerEntity->id);
+        float facingYaw = player ? player->facingYaw : 0.0f;
         engine::Entity* leftFoot =
             engine::animationGetBoneEntity(playerEntity, "mixamorig:LeftFoot");
         engine::Entity* rightFoot =
             engine::animationGetBoneEntity(playerEntity, "mixamorig:RightFoot");
 
-        bool leftDown  = footOnGround(leftFoot);
-        bool rightDown = footOnGround(rightFoot);
+        vec3 leftHit = {};
+        vec3 rightHit = {};
+        bool leftDown  = footOnGround(leftFoot, &leftHit);
+        bool rightDown = footOnGround(rightFoot, &rightHit);
 
-        if (leftWasUp && leftDown) engine::soundPlay(stepSound, stepVolume, 0);
-        if (rightWasUp && rightDown) engine::soundPlay(stepSound, stepVolume, 0);
+        if (leftWasUp && leftDown) {
+            if (stepSound) engine::soundPlay(stepSound, stepVolume, 0);
+            playerAddSnowFootprint(leftHit, facingYaw);
+        }
+        if (rightWasUp && rightDown) {
+            if (stepSound) engine::soundPlay(stepSound, stepVolume, 0);
+            playerAddSnowFootprint(rightHit, facingYaw);
+        }
 
         leftWasUp  = !leftDown;
         rightWasUp = !rightDown;
@@ -1830,6 +1907,7 @@ namespace game {
     }
 
     void PlayerSystem::update() {
+        playerUpdateSnowFootprints();
         if (!playerReady) return;
 
         // Track the active camera for the water grid recentering and the GPU

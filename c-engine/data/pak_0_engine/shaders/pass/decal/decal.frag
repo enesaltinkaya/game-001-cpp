@@ -6,6 +6,7 @@
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
+#include "../../includes/terrain_surface.shader"
 #include "../../includes/pom.shader"
 #include "../../includes/shadow.shader"
 #include "../../includes/forwardplus.shader"
@@ -13,6 +14,8 @@
 #define DECAL_FLAG_GROUND_ONLY 1u
 #define DECAL_FLAG_EMISSIVE    2u
 #define DECAL_FLAG_ROAD        16u
+#define DECAL_FLAG_SNOW_ONLY   32u
+#define DECAL_FLAG_FOOTPRINT   64u
 
 #define ROAD_POM_HEIGHT_SCALE (0.15 * (2048.0 / 7000.0))
 #define ROAD_POM_FADE_START   10.0
@@ -56,6 +59,14 @@ vec4 proceduralCircle(vec2 uv) {
     float inner = smoothstep(0.55, 0.62, r);
     float a = ring * mix(0.22, 1.0, inner);
     return vec4(1.0, 1.0, 1.0, a);
+}
+
+vec4 proceduralFootprint(vec2 uv) {
+    vec2 p = uv * 2.0 - 1.0;
+    vec2 q = (p - vec2(0.0, 0.05)) / vec2(0.68, 0.90);
+    float d = (length(q) - 1.0) * 0.68;
+    float alpha = 1.0 - smoothstep(-0.04, 0.04, d);
+    return vec4(1.0, 1.0, 1.0, alpha);
 }
 
 vec4 proceduralRoad(vec2 uv, vec2 uvScale) {
@@ -176,6 +187,7 @@ void main() {
     bool procedural = textureIdRaw == 0xffffffffu;
     bool roadDecal = (flags & DECAL_FLAG_ROAD) != 0u;
     bool proceduralRoadDecal = procedural && roadDecal && d.params1.y > 1.5;
+    bool footprintDecal = (flags & DECAL_FLAG_FOOTPRINT) != 0u;
     bool texturedRoad = roadDecal && !procedural && normalTextureIdRaw != 0u &&
                         normalTextureIdRaw != 0xffffffffu;
 
@@ -185,10 +197,13 @@ void main() {
     vec2 uv = (vec2(coord) + 0.5) / vec2(pc.width, pc.height);
     vec2 unjitteredUv = uv + vec2(sceneBuffer.cameras[0].jitterX, sceneBuffer.cameras[0].jitterY);
     vec2 ndc = vec2(unjitteredUv.x * 2.0 - 1.0, 1.0 - unjitteredUv.y * 2.0);
-    vec4 worldH = sceneBuffer.cameras[0].invViewProjectionNoJitter * vec4(ndc, depth, 1.0);
-    vec3 worldPos = worldH.xyz / worldH.w;
+    vec4 viewH = sceneBuffer.cameras[0].invProjection * vec4(ndc, depth, 1.0);
+    vec3 viewPos = viewH.xyz / viewH.w;
+    vec3 sceneRel = (sceneBuffer.cameras[0].invViewRender * vec4(viewPos, 1.0)).xyz;
+    vec3 worldPos = anchorToWorld(sceneRel);
 
-    vec3 local = (d.invModel * vec4(worldPos, 1.0)).xyz;
+    vec3 centerRel = worldToAnchor(d.model[3].xyz);
+    vec3 local = (d.invModel * vec4(sceneRel - centerRel, 0.0)).xyz;
     vec3 a = abs(local);
     if (any(greaterThan(a, vec3(1.0)))) discard;
 
@@ -216,7 +231,8 @@ void main() {
         worldN = normalize(OctDecode(enc));
     }
 
-    vec3 cameraLocal = (d.invModel * vec4(sceneBuffer.cameras[0].position.xyz, 1.0)).xyz;
+    vec3 cameraRel = cameraAnchorPosition();
+    vec3 cameraLocal = (d.invModel * vec4(cameraRel - centerRel, 0.0)).xyz;
     vec3 rayDirLocal = normalize(local - cameraLocal);
     vec3 absLocal = abs(inCubeLocal);
     vec3 faceNormalLocal;
@@ -237,8 +253,15 @@ void main() {
         if (ground < 0.5) discard;
     }
 
+    float snowCoverage = 1.0;
+    if ((flags & DECAL_FLAG_SNOW_ONLY) != 0u) {
+        TerrainSurface ground = terrainSurface(worldPos, worldN, true, 0.0);
+        snowCoverage = smoothstep(0.15, 0.65, ground.snowT);
+        if (snowCoverage <= 0.001) discard;
+    }
+
     vec2 duv = local.xz * 0.5 + 0.5;
-    vec3 V = normalize(sceneBuffer.cameras[0].position.xyz - worldPos);
+    vec3 V = normalize(cameraRel - sceneRel);
     vec4 texel = vec4(0.0);
     float edge = 1.0;
     vec3 roadN = worldN;
@@ -251,7 +274,7 @@ void main() {
         vec2 roadUV = duv * d.params1.xy + d.params1.zw;
         vec2 ddx = dFdx(roadUV);
         vec2 ddy = dFdy(roadUV);
-        float distanceToCamera = length(sceneBuffer.cameras[0].position.xyz - worldPos);
+        float distanceToCamera = length(cameraRel - sceneRel);
         float fade = (1.0 - smoothstep(ROAD_POM_FADE_START, ROAD_POM_FADE_END, distanceToCamera)) *
                      (sceneBuffer.terrain.roadPomEnabled > 0.5 ? 1.0 : 0.0);
         vec3 hit = parallaxOcclusionMap(normalTextureIdRaw, SAMPLER_LINEAR,
@@ -267,11 +290,18 @@ void main() {
         roadAo *= 1.0 - 0.35 * clamp(0.5 - hit.z, 0.0, 0.5) * 2.0 * fade;
         edge = 1.0 - smoothstep(0.62, 1.0, roadRadial);
     } else if (procedural) {
-        texel = proceduralRoadDecal ? proceduralRoad(duv, d.params1.xy) : proceduralCircle(duv);
-        if (!proceduralRoadDecal) {
-            float distToEdge = min(min(1.0 - a.x, 1.0 - a.y), 1.0 - a.z);
-            float feather = max(d.params0.z, 0.0001);
-            edge = smoothstep(0.0, feather, distToEdge);
+        if (footprintDecal) {
+            float remaining = d.params0.w - float(sceneBuffer.time) * 0.001;
+            texel = proceduralFootprint(duv);
+            texel.a *= smoothstep(0.0, 1.0, remaining);
+            edge = 1.0;
+        } else {
+            texel = proceduralRoadDecal ? proceduralRoad(duv, d.params1.xy) : proceduralCircle(duv);
+            if (!proceduralRoadDecal) {
+                float distToEdge = min(min(1.0 - a.x, 1.0 - a.y), 1.0 - a.z);
+                float feather = max(d.params0.z, 0.0001);
+                edge = smoothstep(0.0, feather, distToEdge);
+            }
         }
     } else {
         texel = texture(sampler2D(textures[nonuniformEXT(textureIdRaw)], samplers[SAMPLER_LINEAR]), duv * d.params1.xy);
@@ -280,7 +310,7 @@ void main() {
         edge = smoothstep(0.0, feather, distToEdge);
     }
 
-    float alpha = clamp(texel.a * d.params0.x * d.color.a * edge, 0.0, 1.0);
+    float alpha = clamp(texel.a * d.params0.x * d.color.a * edge * snowCoverage, 0.0, 1.0);
     if (texturedRoad) alpha = clamp(d.params0.x * d.color.a * edge, 0.0, 1.0);
     if (alpha <= 0.0001) discard;
 

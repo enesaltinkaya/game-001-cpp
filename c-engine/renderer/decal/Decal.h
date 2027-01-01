@@ -20,6 +20,8 @@ enum DecalFlags {
     // instances use clip[4] for artificial split-piece boundaries and
     // capsule[2] for rounded caps at route ends and joins.
     DECAL_FLAG_ROAD        = 1u << 4,
+    DECAL_FLAG_SNOW_ONLY   = 1u << 5,
+    DECAL_FLAG_FOOTPRINT   = 1u << 6,
 };
 
 struct DecalInstance {
@@ -34,7 +36,7 @@ struct DecalInstance {
     float normalThreshold;
     float edgeFeather;
     float uvScale[2];
-    float time;
+    float time;  // Footprint expiry in scene seconds; unused by other decal types.
     // Road split-piece clip in the normalized decal-local XZ frame:
     //   z >= clip[0] * x + clip[1]   (start boundary)
     //   z <= clip[2] * x + clip[3]   (end boundary)

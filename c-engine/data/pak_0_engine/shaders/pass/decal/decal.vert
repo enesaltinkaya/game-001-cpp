@@ -48,6 +48,8 @@ void main() {
     outDecalIndex = gl_InstanceIndex;
     outCubeLocal = cubeVertex(gl_VertexIndex);
     DecalBufferRef decalBuffer = DecalBufferRef(pc.decalsAddress);
-    vec4 world = decalBuffer.decals[gl_InstanceIndex].model * vec4(outCubeLocal, 1.0);
-    gl_Position = sceneBuffer.cameras[0].viewProjectionNoJitter * world;
+    mat4 model = decalBuffer.decals[gl_InstanceIndex].model;
+    vec3 relCenter = worldToAnchor(model[3].xyz);
+    vec3 relPos = relCenter + mat3(model) * outCubeLocal;
+    gl_Position = sceneBuffer.cameras[0].viewProjectionNoJitterRender * vec4(relPos, 1.0);
 }
