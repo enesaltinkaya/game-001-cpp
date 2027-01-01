@@ -71,6 +71,7 @@ layout(location = 11) flat out vec2  outImpostorTile;
 layout(location = 12) flat out vec2  outImpostorBlend;
 layout(location = 13) flat out vec3  outImpostorTileDir;
 layout(location = 14) flat out float outDistanceOpacity;
+layout(location = 15) flat out float outWearSeed; // bridge wood: per-instance UV/aging offset
 
 void main() {
     // Dithered distance LOD cross-fade: propsLodRange returns the noise
@@ -168,6 +169,9 @@ void main() {
     outVertColor = inVertColor;
     outLodRange = lodRange;
     outDistanceOpacity = distanceOpacity;
+    // Bridge instances share one mesh; use the wind phase as a deterministic
+    // per-instance seed so their weathered wood grain and bleaching differ.
+    outWearSeed = inPhase / (2.0 * 3.14159265);
     outImpostorYaw = 0.0;
     // Impostor card interface (shared fragment shader): the mesh path never
     // takes the card branch, so these are inert.

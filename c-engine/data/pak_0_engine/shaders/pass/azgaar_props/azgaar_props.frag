@@ -29,6 +29,7 @@ layout(location = 11) flat in vec2  inImpostorTile;    // nearest baked tile (co
 layout(location = 12) flat in vec2  inImpostorBlend;   // continuous (col, row) grid units
 layout(location = 13) flat in vec3  inImpostorTileDir; // nearest tile view dir (toward camera)
 layout(location = 14) flat in float inDistanceOpacity; // cull-distance opacity ramp
+layout(location = 15) flat in float inWearSeed; // bridge wood: per-instance UV/aging offset
 
 layout(location = 0) out vec4 outColor;
 layout(location = 1) out vec2 outNormal;   // oct-encoded world normal (R16G16)
@@ -127,6 +128,11 @@ void main() {
         vec2 jitterPx = -vec2(sceneBuffer.cameras[0].jitterX, sceneBuffer.cameras[0].jitterY)
                         * sceneBuffer.cameras[0].viewport;
         cutUV += dFdx(inUV) * jitterPx.x + dFdy(inUV) * jitterPx.y;
+    }
+    // Each bridge gets a different slice of the tileable weathered-timber map.
+    vec2 sampleUV = cutUV;
+    if (inSpecies == 26u) {
+        sampleUV += vec2(inWearSeed * 0.73, fract(inWearSeed * 1.37) * 0.83);
     }
 
     // Procedural flower alpha test (species 12): keep only a small central
@@ -318,7 +324,7 @@ void main() {
             /* Sample with the jitter-compensated UV so the colour and the
              * alpha discard below agree on the world point. */
             vec4 tex = texture(sampler2D(textures[nonuniformEXT(inTexId)],
-                                        samplers[SAMPLER_LINEAR]), cutUV);
+                                        samplers[SAMPLER_LINEAR]), sampleUV);
             // Tint only the tintable (white) parts; non-tintable parts (trunk)
             // keep their own base-color texture (brown bark) unchanged.
             vec3 tint = mix(vec3(1.0), inColor, tintable);
@@ -357,13 +363,13 @@ void main() {
         // its own grain axis without authored tangents.
         if (inSpecies == 26u && pc.detailNormalTex != 0xFFFFFFFFu) {
             vec4 nr = texture(sampler2D(textures[nonuniformEXT(pc.detailNormalTex)],
-                                        samplers[SAMPLER_LINEAR]), cutUV);
+                                        samplers[SAMPLER_LINEAR]), sampleUV);
             float upFacing = smoothstep(0.55, 0.95, N.y);
             vec3 mapN = normalize(nr.xyz * 2.0 - 1.0);
             vec3 dp1 = dFdx(inWorldPos);
             vec3 dp2 = dFdy(inWorldPos);
-            vec2 duv1 = dFdx(cutUV);
-            vec2 duv2 = dFdy(cutUV);
+            vec2 duv1 = dFdx(sampleUV);
+            vec2 duv2 = dFdy(sampleUV);
             vec3 dp2perp = cross(dp2, N);
             vec3 dp1perp = cross(N, dp1);
             vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
@@ -372,10 +378,13 @@ void main() {
             N = normalize(mat3(T * invMax, B * invMax, N) * mapN);
             woodRoughness = clamp(nr.a, 0.5, 0.99);
             // Sun-bleached horizontal deck / rail tops silver slightly while
-            // shaded vertical members keep the warm oiled timber hue.
+            // shaded vertical members keep the warm oiled timber hue; the
+            // amount varies per bridge so repeated spans do not look cloned.
             float luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
-            vec3 weathered = mix(albedo, vec3(luma * 1.04, luma * 1.08, luma * 1.12), 0.28);
-            albedo = mix(albedo, weathered, upFacing * 0.22);
+            vec3 weathered = mix(albedo, vec3(luma * 0.98, luma * 1.02, luma * 1.10),
+                                 0.24 + 0.40 * inWearSeed);
+            albedo = mix(albedo, weathered, upFacing * (0.45 + 0.35 * inWearSeed));
+            albedo *= 0.86 + 0.24 * fract(inWearSeed * 3.17);
         }
     }
     // Thin double-sided vegetation (grass cards, reed blades, palm fronds,

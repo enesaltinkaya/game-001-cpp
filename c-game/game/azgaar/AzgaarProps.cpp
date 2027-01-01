@@ -1046,6 +1046,18 @@ namespace game {
         return static_cast<float>(h & 0xFFFFFFu) / 16777215.0f;
     }
 
+    static void mbBridgeSilver(engine::PropsVertex* p, float amount) {
+        const float luma = 0.299f * p->color[0] + 0.587f * p->color[1] +
+                           0.114f * p->color[2];
+        p->color[0] += (luma * 0.98f - p->color[0]) * amount;
+        p->color[1] += (luma * 1.02f - p->color[1]) * amount;
+        p->color[2] += (luma * 1.10f - p->color[2]) * amount;
+    }
+
+    static float bridgeRand(u32 salt) {
+        return bridgeUVOffset(0.0f, 0.0f, 0.0f, salt);
+    }
+
     // Map each box face in local space, with U following the longest member
     // axis.  Longitudinal members keep their U coordinate continuous across
     // segments; independent planks and posts get a deterministic offset so
@@ -1162,6 +1174,7 @@ namespace game {
     }
 
     // Shear the post ends to follow the arch while keeping its sides vertical.
+    // `leanX` and `leanZ` let individual posts settle crookedly over time.
     static void mbBridgePost(MeshBuilder* mb,
                              float x,
                              float z,
@@ -1170,6 +1183,8 @@ namespace game {
                              float hx,
                              float hz,
                              float slope,
+                             float leanX,
+                             float leanZ,
                              const float color[3],
                              u32 texId) {
         u32 start = mb->vertCount;
@@ -1184,14 +1199,24 @@ namespace game {
                     0.0f,
                     color,
                     texId);
+        float span = fmaxf(topY - baseY, 1e-4f);
         for (u32 i = start; i < mb->vertCount; i++) {
             engine::PropsVertex* p = &mb->verts[i];
-            p->position[1] += slope * (p->position[2] - z);
+            float t = fmaxf(0.0f, fminf(1.0f, (p->position[1] - baseY) / span));
+            p->position[0] += leanX * t;
+            p->position[1] += slope * (p->position[2] - z) + leanZ * t;
             float ny = p->normal[1];
             if (ny != 0.0f) {
                 float invLength = 1.0f / sqrtf(1.0f + slope * slope);
                 p->normal[1] = ny * invLength;
                 p->normal[2] = -ny * slope * invLength;
+            }
+            // Dark, weather-checked end grain on the cut top of the post.
+            if (p->normal[1] > 0.5f) {
+                p->color[0] *= 0.70f;
+                p->color[1] *= 0.68f;
+                p->color[2] *= 0.66f;
+                mbBridgeSilver(p, 0.18f);
             }
         }
     }
@@ -1263,6 +1288,19 @@ namespace game {
         mbCylinder(mb, x, z, baseY, topY, radius, sides);
         mbBridgePileUV(mb, start, x, z, baseY, radius);
         mbSetBridgeColorSince(mb, start, color, texId);
+        // Waterline rot and algae creep up the lower half of each support;
+        // the exposed upper timber silvers from sun and rain.
+        float span = fmaxf(topY - baseY, 1e-4f);
+        for (u32 i = start; i < mb->vertCount; i++) {
+            engine::PropsVertex* p = &mb->verts[i];
+            float h = fmaxf(0.0f, fminf(1.0f, (p->position[1] - baseY) / span));
+            float wet = 1.0f - fminf(1.0f, h / 0.55f);
+            wet = wet * wet;
+            p->color[0] *= 1.0f - 0.62f * wet;
+            p->color[1] *= 1.0f - 0.46f * wet;
+            p->color[2] *= 1.0f - 0.60f * wet;
+            mbBridgeSilver(p, 0.30f * (1.0f - wet));
+        }
     }
 
     // Swept rectangular rail following the arched centreline.  Adjacent station
@@ -1280,7 +1318,6 @@ namespace game {
                              const float color[3],
                              u32 texId) {
         mbEnsureCapacity(mb, BRIDGE_SEG * 16 + 8, BRIDGE_SEG * 24 + 4);
-        u32 start = mb->vertCount;
         const float offsetV = bridgeUVOffset(x, 0.0f, 0.0f, 17u);
 
         float zs[BRIDGE_SEG + 1];
@@ -1291,7 +1328,8 @@ namespace game {
             ys[k] = deckY(zs[k]) + h;
         }
 
-        auto emitFace = [&](const float p[4][3], const float n[3], float ao) {
+        auto emitFace = [&](const float p[4][3], const float n[3], float ao, float shade) {
+            u32 vStart = mb->vertCount;
             u32 v[4];
             for (u32 i = 0; i < 4; i++) {
                 const float uvU = fabsf(n[2]) > 0.5f
@@ -1302,8 +1340,10 @@ namespace game {
                                   offsetV;
                 v[i] = mbAddVert(mb, p[i][0], p[i][1], p[i][2], n[0], n[1], n[2], uvU, uvV);
             }
-            const float shaded[3] = {color[0] * ao, color[1] * ao, color[2] * ao};
-            mbSetBridgeColorSince(mb, start, shaded, texId);
+            const float shaded[3] = {color[0] * ao * shade,
+                                     color[1] * ao * shade,
+                                     color[2] * ao * shade};
+            mbSetBridgeColorSince(mb, vStart, shaded, texId);
             mbTri(mb, v[0], v[1], v[2]);
             mbTri(mb, v[0], v[2], v[3]);
         };
@@ -1327,10 +1367,13 @@ namespace game {
                 {x0, ytb, zb}, {x1, ytb, zb}, {x1, yta, za}, {x0, yta, za}};
             const float bot[4][3] = {
                 {x0, yba, za}, {x1, yba, za}, {x1, ybb, zb}, {x0, ybb, zb}};
-            emitFace(posX, nPosX, 0.80f);
-            emitFace(negX, nNegX, 0.80f);
-            emitFace(top, nTop, 1.0f);
-            emitFace(bot, nBot, 0.62f);
+            const float segShade = 0.82f + 0.34f * bridgeRand(900u + k * 13u +
+                                                               (h > 0.04f ? 1u : 0u) +
+                                                               (x > 0.0f ? 2u : 0u));
+            emitFace(posX, nPosX, 0.80f, segShade);
+            emitFace(negX, nNegX, 0.80f, segShade);
+            emitFace(top, nTop, 1.0f, segShade);
+            emitFace(bot, nBot, 0.62f, segShade);
         }
         const float nNegZ[3] = {0.0f, 0.0f, -1.0f};
         const float nPosZ[3] = {0.0f, 0.0f, 1.0f};
@@ -1344,8 +1387,8 @@ namespace game {
             {x1, ys[BRIDGE_SEG] - hy, zs[BRIDGE_SEG]},
             {x1, ys[BRIDGE_SEG] + hy, zs[BRIDGE_SEG]},
             {x0, ys[BRIDGE_SEG] + hy, zs[BRIDGE_SEG]}};
-        emitFace(capStart, nNegZ, 0.80f);
-        emitFace(capEnd, nPosZ, 0.80f);
+        emitFace(capStart, nNegZ, 0.80f, 0.90f);
+        emitFace(capEnd, nPosZ, 0.80f, 0.90f);
     }
 
     static void buildBridge(MeshBuilder* mb, u32 woodTex, u32 plankCount, bool includeBraces) {
@@ -1366,37 +1409,100 @@ namespace game {
             yv[k] = deckY(zv[k]);
         }
 
-        const float deckTimber[3]  = {0.27f, 0.145f, 0.062f};
-        const float darkTimber[3]  = {0.145f, 0.075f, 0.030f};
-        const float railTimber[3]  = {0.22f, 0.112f, 0.045f};
-        const float pileTimber[3]  = {0.17f, 0.088f, 0.038f};
+        const float deckTimber[3]  = {0.24f, 0.145f, 0.082f};
+        const float darkTimber[3]  = {0.115f, 0.068f, 0.034f};
+        const float railTimber[3]  = {0.19f, 0.112f, 0.062f};
+        const float pileTimber[3]  = {0.14f, 0.084f, 0.045f};
+        const float ironColor[3]   = {0.055f, 0.040f, 0.028f};
         const u32 pileStations[3]  = {3, 6, 9};
 
-        // Individual planks with narrow gaps and deterministic tone variation.
+        // Irregular seam spacing so the planks are not cookie-cutter copies.
+        std::vector<float> edges(plankCount + 1);
+        for (u32 p = 0; p <= plankCount; p++) {
+            float base = static_cast<float>(p) / static_cast<float>(plankCount) - 0.5f;
+            float jitter = (p == 0 || p == plankCount)
+                               ? 0.0f
+                               : (bridgeRand(400u + p * 7u) - 0.5f) * plankEndGap * 1.6f;
+            edges[p] = base + jitter;
+        }
+
+        // Individual planks with uneven gaps, chipped ends, slight warp,
+        // bleached walking lane and damp grime along the edge beams.
         for (u32 p = 0; p < plankCount; p++) {
-            float t0 = static_cast<float>(p) / static_cast<float>(plankCount);
-            float t1 = static_cast<float>(p + 1) / static_cast<float>(plankCount);
-            float z0 = t0 + plankEndGap - 0.5f;
-            float z1 = t1 - plankEndGap - 0.5f;
-            float shade = 0.72f + 0.50f * bridgeUVOffset(0.0f, 0.0f, 1.0f, p + 71u);
-            // Occasional sun-silvered plank: desaturate toward warm grey.
-            float silver = ((p * 23u) % 9u == 0) ? 0.24f : 0.0f;
+            float z0 = edges[p] + plankEndGap;
+            float z1 = edges[p + 1] - plankEndGap;
+            float randA = bridgeRand(71u + p * 17u);
+            float randB = bridgeRand(211u + p * 31u);
+            float randC = bridgeRand(503u + p * 23u);
+            float shade = 0.62f + 0.60f * randA;
+            // Roughly half the boards are sun-silvered; a few are water-stained.
+            float silver = randB > 0.45f ? 0.18f + 0.48f * (randB - 0.45f) / 0.55f : 0.0f;
+            float wet = randC > 0.86f ? 0.40f : 0.0f;
             float grey = (deckTimber[0] + deckTimber[1] + deckTimber[2]) / 3.0f;
-            const float color[3] = {
-                shade * (deckTimber[0] * (1.0f - silver) + grey * 1.05f * silver),
-                shade * (deckTimber[1] * (1.0f - silver) + grey * 1.02f * silver),
-                shade * (deckTimber[2] * (1.0f - silver) + grey * 0.98f * silver),
+            float base[3] = {
+                deckTimber[0] * (1.0f - silver) + grey * 1.05f * silver,
+                deckTimber[1] * (1.0f - silver) + grey * 1.02f * silver,
+                deckTimber[2] * (1.0f - silver) + grey * 0.98f * silver,
             };
+            const float color[3] = {
+                shade * (1.0f - 0.42f * wet) * base[0],
+                shade * (1.0f - 0.42f * wet) * base[1],
+                shade * (1.0f - 0.42f * wet) * base[2],
+            };
+            // Slightly different board heights and twist along the span.
+            float lift = (randC - 0.5f) * 0.0016f;
+            float tilt = (bridgeRand(701u + p * 11u) - 0.5f) * 0.0040f;
+            float y0 = deckY(z0) - TH * 0.5f + lift - tilt;
+            float y1 = deckY(z1) - TH * 0.5f + lift + tilt;
+            // Ragged plank ends instead of a ruler-straight deck edge.
+            float trimL = 0.002f + 0.014f * bridgeRand(811u + p * 13u);
+            float trimR = 0.002f + 0.014f * bridgeRand(907u + p * 19u);
+            if ((p * 7u) % 5u == 0u) trimL += 0.015f;
+            float hx = HW - 0.5f * (trimL + trimR);
+            float cx = 0.5f * (trimL - trimR);
+
+            const u32 vStart = mb->vertCount;
             mbBridgeSegment(mb,
-                            0.0f,
+                            cx,
                             z0,
-                            deckY(z0) - TH * 0.5f,
+                            y0,
                             z1,
-                            deckY(z1) - TH * 0.5f,
-                            HW,
+                            y1,
+                            hx,
                             TH * 0.5f,
                             color,
                             woodTex);
+            for (u32 i = vStart; i < mb->vertCount; i++) {
+                engine::PropsVertex* pv = &mb->verts[i];
+                float edge = fminf(1.0f, fabsf(pv->position[0]) / HW);
+                float up = pv->normal[1] > 0.5f ? 1.0f : 0.0f;
+                float foot = (1.0f - edge * edge) * up;
+                float damp = edge * edge * edge;
+                float mul = 1.0f + 0.14f * foot - 0.32f * damp;
+                pv->color[0] *= mul - 0.09f * damp;
+                pv->color[1] *= mul - 0.02f * damp;
+                pv->color[2] *= mul - 0.06f * damp;
+                mbBridgeSilver(pv, 0.28f * foot);
+            }
+            // Dark iron nail heads pinning each board near the edge beams.
+            if (includeBraces) {
+                float nailX[2] = {cx - hx + 0.013f, cx + hx - 0.013f};
+                float nailZ = 0.5f * (z0 + z1);
+                float nailY = 0.5f * (y0 + y1) + TH * 0.5f + 0.0004f;
+                for (u32 s = 0; s < 2u; s++) {
+                    if (bridgeRand(1201u + p * 5u + s * 3u) < 0.12f) continue;
+                    mbBridgeBox(mb,
+                                nailX[s],
+                                nailY,
+                                nailZ,
+                                0.0011f,
+                                0.0005f,
+                                0.0011f,
+                                0.0f,
+                                ironColor,
+                                NO_PROPS_TEX);
+                }
+            }
         }
 
         // Longitudinal edge beams and crossbeams give the deck a real
@@ -1454,6 +1560,16 @@ namespace game {
             if (endPost) postZ += k == 0 ? endPostZOffset : -endPostZOffset;
             for (u32 side = 0; side < 2; side++) {
                 float x = side ? HW - postInset : -HW + postInset;
+                float postShade = 0.78f + 0.36f * bridgeRand(1500u + s * 11u + side * 7u);
+                float silver = 0.20f + 0.35f * bridgeRand(1700u + s * 13u + side * 5u);
+                float grey = (railTimber[0] + railTimber[1] + railTimber[2]) / 3.0f;
+                const float postColor[3] = {
+                    postShade * (railTimber[0] * (1.0f - silver) + grey * 1.05f * silver),
+                    postShade * (railTimber[1] * (1.0f - silver) + grey * 1.02f * silver),
+                    postShade * (railTimber[2] * (1.0f - silver) + grey * 0.98f * silver),
+                };
+                float leanX = (bridgeRand(1900u + s * 17u + side * 3u) - 0.5f) * 0.0024f;
+                float leanZ = (bridgeRand(2100u + s * 19u + side * 5u) - 0.5f) * 0.0018f;
                 mbBridgePost(mb,
                              x,
                              postZ,
@@ -1462,7 +1578,9 @@ namespace game {
                              postHalfWidth,
                              postHalfDepth,
                              jointSlope,
-                             railTimber,
+                             leanX,
+                             leanZ,
+                             postColor,
                              woodTex);
             }
         }
@@ -1761,13 +1879,16 @@ namespace game {
             float u, v, len, width;
         };
         static const Check kChecks[] = {
-            {0.12f, 0.47f, 0.24f, 0.0045f},
-            {0.53f, 0.11f, 0.30f, 0.0038f},
-            {0.78f, 0.62f, 0.22f, 0.0048f},
-            {0.35f, 0.91f, 0.26f, 0.0040f},
-            {0.92f, 0.30f, 0.20f, 0.0036f},
-            {0.30f, 0.15f, 0.18f, 0.0032f},
-            {0.61f, 0.51f, 0.28f, 0.0042f},
+            {0.12f, 0.47f, 0.24f, 0.0060f},
+            {0.53f, 0.11f, 0.30f, 0.0052f},
+            {0.78f, 0.62f, 0.22f, 0.0064f},
+            {0.35f, 0.91f, 0.26f, 0.0054f},
+            {0.92f, 0.30f, 0.20f, 0.0048f},
+            {0.30f, 0.15f, 0.18f, 0.0044f},
+            {0.61f, 0.51f, 0.28f, 0.0056f},
+            {0.05f, 0.74f, 0.32f, 0.0068f},
+            {0.44f, 0.36f, 0.34f, 0.0062f},
+            {0.70f, 0.04f, 0.28f, 0.0050f},
         };
 
         for (u32 y = 0; y < size; y++) {
@@ -1846,9 +1967,13 @@ namespace game {
                     float width = c.width * (0.35f + 0.65f * taper);
                     crack = fmaxf(crack, taper * smoothStep(width, 0.0f, dv));
                 }
-                float weather = smoothStep(0.52f, 0.86f, fbm(u, v, 2, 6, 0x808u, 3));
+                float weather = smoothStep(0.42f, 0.80f, fbm(u, v, 2, 6, 0x808u, 3));
+                // Dark mildew and water-stain blotches settle into the rough
+                // weathered grain, giving patchy grey-green rot.
+                float mildew = smoothStep(0.58f, 0.84f, fbm(u, v, 3, 4, 0x909u, 3)) *
+                               (0.35f + 0.65f * weather);
 
-                float tone = 0.90f - 0.18f * latewood
+                float tone = 0.86f - 0.20f * latewood
                                    - 0.20f * (mottle - 0.5f)
                                    - 0.12f * (fibre - 0.5f)
                                    - 0.08f * (midGrain - 0.5f)
@@ -1861,9 +1986,11 @@ namespace game {
                                    - 0.24f * knotRing
                                    + 0.02f * weather;
                 tone = fmaxf(0.08f, fminf(1.0f, tone));
-                float r = 0.99f - 0.10f * latewood - 0.04f * weather;
-                float g = 0.95f - 0.15f * latewood - 0.01f * weather;
-                float b = 0.89f - 0.20f * latewood + 0.04f * weather;
+                // Sun bleaching pulls the exposed wood toward cool silver-grey
+                // while the unweathered latewood keeps its warm brown.
+                float r = 0.99f - 0.10f * latewood - 0.16f * weather;
+                float g = 0.95f - 0.15f * latewood - 0.09f * weather;
+                float b = 0.89f - 0.20f * latewood + 0.06f * weather;
                 r *= tone;
                 g *= tone;
                 b *= tone;
@@ -1872,9 +1999,13 @@ namespace game {
                 g += (0.15f - g) * knotBlend;
                 b += (0.09f - b) * knotBlend;
                 float crackBlend = fmaxf(0.0f, fminf(0.94f, crack * 0.94f));
-                r += (0.07f - r) * crackBlend;
-                g += (0.05f - g) * crackBlend;
-                b += (0.035f - b) * crackBlend;
+                r += (0.05f - r) * crackBlend;
+                g += (0.04f - g) * crackBlend;
+                b += (0.028f - b) * crackBlend;
+                float mildewBlend = fmaxf(0.0f, fminf(0.65f, mildew * 0.65f));
+                r += (0.14f - r) * mildewBlend;
+                g += (0.16f - g) * mildewBlend;
+                b += (0.11f - b) * mildewBlend;
 
                 size_t i = (static_cast<size_t>(y) * size + x) * 4u;
                 wood[i]     = static_cast<u8>(clamp01(r) * 255.0f);
@@ -1885,11 +2016,12 @@ namespace game {
                 size_t p = static_cast<size_t>(y) * size + x;
                 height[p] = 0.06f * latewood - 0.01f * (1.0f - latewood) +
                             0.035f * (fibre - 0.5f) + 0.012f * (fine - 0.5f) -
-                            0.05f * pore - 0.03f * streak - 0.70f * crack +
-                            0.18f * knotCore - 0.04f * knotRing;
-                roughness[p] = fmaxf(0.58f, fminf(0.98f,
+                            0.05f * pore - 0.03f * streak - 0.80f * crack +
+                            0.18f * knotCore - 0.04f * knotRing - 0.05f * mildew;
+                roughness[p] = fmaxf(0.62f, fminf(0.99f,
                     0.90f - 0.13f * latewood - 0.10f * knotCore +
-                    0.08f * crack + 0.04f * (fibre - 0.5f) + 0.05f * weather));
+                    0.08f * crack + 0.04f * (fibre - 0.5f) +
+                    0.05f * weather + 0.06f * mildew));
             }
         }
 

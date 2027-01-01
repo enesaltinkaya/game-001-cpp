@@ -94,6 +94,14 @@ static void landPush(engine::PropInstance* temp, u32 cap, u32* w,
     p->color[1] = cg;
     p->color[2] = cb;
     p->phase    = 0.0f;
+    if (species == AZGAAR_PROP_BRIDGE) {
+        // Bridges are rigid (no wind sway); phase carries a deterministic
+        // per-bridge wood-grain / bleaching seed from its world position.
+        u32 h = static_cast<u32>(static_cast<i32>(floorf(x))) * 2654435761u ^
+                static_cast<u32>(static_cast<i32>(floorf(z))) * 2246822519u;
+        p->phase = 2.0f * static_cast<float>(M_PI) *
+                   (static_cast<float>(h & 0xFFFFFFu) / 16777215.0f);
+    }
     p->species  = species;
     p->pitch    = pitch;
     p->roll     = roll;

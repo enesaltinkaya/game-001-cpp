@@ -40,6 +40,7 @@ layout(location = 11) flat out vec2 outImpostorTile;    // nearest tile (col, ro
 layout(location = 12) flat out vec2 outImpostorBlend;   // continuous (col, row) grid units
 layout(location = 13) flat out vec3 outImpostorTileDir; // nearest tile view dir (toward camera)
 layout(location = 14) flat out float outDistanceOpacity;
+layout(location = 15) flat out float outWearSeed; // unused on card path; matches mesh vertex interface
 
 void main() {
     ImpostorCardGeom g = impostorCardGeometry(inPos, inYaw, inScale, inPhase);
@@ -62,4 +63,5 @@ void main() {
     outImpostorTile    = g.tile;
     outImpostorBlend   = g.blend;
     outImpostorTileDir = g.tileDir;
+    outWearSeed = inPhase / (2.0 * 3.14159265);
 }
