@@ -1265,6 +1265,89 @@ namespace game {
         mbSetBridgeColorSince(mb, start, color, texId);
     }
 
+    // Swept rectangular rail following the arched centreline.  Adjacent station
+    // quads share their edge instead of overlapping like chained tilted boxes,
+    // and `hx` is narrower than the posts so rail and post side faces are not
+    // coplanar where the rail passes through a post.
+    static void mbBridgeRail(MeshBuilder* mb,
+                             float x,
+                             float h,
+                             float hx,
+                             float hy,
+                             float zStart,
+                             float zEnd,
+                             float (*deckY)(float),
+                             const float color[3],
+                             u32 texId) {
+        mbEnsureCapacity(mb, BRIDGE_SEG * 16 + 8, BRIDGE_SEG * 24 + 4);
+        u32 start = mb->vertCount;
+        const float offsetV = bridgeUVOffset(x, 0.0f, 0.0f, 17u);
+
+        float zs[BRIDGE_SEG + 1];
+        float ys[BRIDGE_SEG + 1];
+        for (u32 k = 0; k <= BRIDGE_SEG; k++) {
+            zs[k] = zStart + (zEnd - zStart) *
+                    (static_cast<float>(k) / static_cast<float>(BRIDGE_SEG));
+            ys[k] = deckY(zs[k]) + h;
+        }
+
+        auto emitFace = [&](const float p[4][3], const float n[3], float ao) {
+            u32 v[4];
+            for (u32 i = 0; i < 4; i++) {
+                const float uvU = fabsf(n[2]) > 0.5f
+                                      ? p[i][0] * kBridgeWoodUvScaleAlong
+                                      : p[i][2] * kBridgeWoodUvScaleAlong;
+                const float uvV = (fabsf(n[1]) > 0.5f ? p[i][0] : p[i][1]) *
+                                      kBridgeWoodUvScaleAcross +
+                                  offsetV;
+                v[i] = mbAddVert(mb, p[i][0], p[i][1], p[i][2], n[0], n[1], n[2], uvU, uvV);
+            }
+            const float shaded[3] = {color[0] * ao, color[1] * ao, color[2] * ao};
+            mbSetBridgeColorSince(mb, start, shaded, texId);
+            mbTri(mb, v[0], v[1], v[2]);
+            mbTri(mb, v[0], v[2], v[3]);
+        };
+
+        const float x0 = x - hx, x1 = x + hx;
+        const float nPosX[3] = {1.0f, 0.0f, 0.0f};
+        const float nNegX[3] = {-1.0f, 0.0f, 0.0f};
+        for (u32 k = 0; k < BRIDGE_SEG; k++) {
+            const float za = zs[k], zb = zs[k + 1];
+            const float yta = ys[k] + hy, ytb = ys[k + 1] + hy;
+            const float yba = ys[k] - hy, ybb = ys[k + 1] - hy;
+            const float slope = (ys[k + 1] - ys[k]) / (zb - za);
+            const float inv = 1.0f / sqrtf(1.0f + slope * slope);
+            const float nTop[3] = {0.0f, inv, -slope * inv};
+            const float nBot[3] = {0.0f, -inv, slope * inv};
+            const float posX[4][3] = {
+                {x1, yba, za}, {x1, yta, za}, {x1, ytb, zb}, {x1, ybb, zb}};
+            const float negX[4][3] = {
+                {x0, yba, za}, {x0, ybb, zb}, {x0, ytb, zb}, {x0, yta, za}};
+            const float top[4][3] = {
+                {x0, ytb, zb}, {x1, ytb, zb}, {x1, yta, za}, {x0, yta, za}};
+            const float bot[4][3] = {
+                {x0, yba, za}, {x1, yba, za}, {x1, ybb, zb}, {x0, ybb, zb}};
+            emitFace(posX, nPosX, 0.80f);
+            emitFace(negX, nNegX, 0.80f);
+            emitFace(top, nTop, 1.0f);
+            emitFace(bot, nBot, 0.62f);
+        }
+        const float nNegZ[3] = {0.0f, 0.0f, -1.0f};
+        const float nPosZ[3] = {0.0f, 0.0f, 1.0f};
+        const float capStart[4][3] = {
+            {x0, ys[0] - hy, zs[0]},
+            {x0, ys[0] + hy, zs[0]},
+            {x1, ys[0] + hy, zs[0]},
+            {x1, ys[0] - hy, zs[0]}};
+        const float capEnd[4][3] = {
+            {x0, ys[BRIDGE_SEG] - hy, zs[BRIDGE_SEG]},
+            {x1, ys[BRIDGE_SEG] - hy, zs[BRIDGE_SEG]},
+            {x1, ys[BRIDGE_SEG] + hy, zs[BRIDGE_SEG]},
+            {x0, ys[BRIDGE_SEG] + hy, zs[BRIDGE_SEG]}};
+        emitFace(capStart, nNegZ, 0.80f);
+        emitFace(capEnd, nPosZ, 0.80f);
+    }
+
     static void buildBridge(MeshBuilder* mb, u32 woodTex, u32 plankCount, bool includeBraces) {
         const float HW = kBridgeHalfWidth;
         const float TH = kBridgeThickness;
@@ -1319,7 +1402,8 @@ namespace game {
         // Longitudinal edge beams and crossbeams give the deck a real
         // structural underside instead of a paper-thin strip.
         for (u32 side = 0; side < 2; side++) {
-            float x = side ? HW - postHalfWidth : -HW + postHalfWidth;
+            float x = side ? HW - postHalfWidth - 0.0005f
+                           : -HW + postHalfWidth + 0.0005f;
             for (u32 k = 0; k < BRIDGE_SEG; k++) {
                 float z0 = zv[k] + (k == 0 ? plankEndGap : 0.0f);
                 float z1 = zv[k + 1] - (k + 1u == BRIDGE_SEG ? plankEndGap : 0.0f);
@@ -1351,7 +1435,6 @@ namespace game {
 
         // Open timber railings: posts plus two rails, never a solid sheet.
         const u32 railStations = kBridgeRailStations;
-        const u32 railStationStep = kBridgeRailStationStep;
         const float endPostBaseY = -0.24f; // continue into the bank like the piles
         const float endPostTopExtension = 0.015f; // slightly taller end caps
         for (u32 s = 0; s < railStations; s++) {
@@ -1383,37 +1466,21 @@ namespace game {
                              woodTex);
             }
         }
+        const float railHalfWidth = postHalfWidth - 0.0015f;
         for (u32 side = 0; side < 2; side++) {
             float x = side ? HW - postInset : -HW + postInset;
-            for (u32 k = 0; k < BRIDGE_SEG; k++) {
-                for (u32 rail = 0; rail < 2; rail++) {
-                    float h = rail == 0 ? RL : RL * 0.52f;
-                    float z0 = zv[k];
-                    float y0 = yv[k] + h;
-                    float z1 = zv[k + 1];
-                    float y1 = yv[k + 1] + h;
-                    float slope = (y1 - y0) / (z1 - z0);
-                    // Keep the angled end faces inside neighbouring members.
-                    if (k > 0 && k % railStationStep == 0) {
-                        z0 -= postHalfDepth;
-                        y0 -= slope * postHalfDepth;
-                    }
-                    if (k + 1u < BRIDGE_SEG &&
-                        (k + 1u) % railStationStep == 0) {
-                        z1 += postHalfDepth;
-                        y1 += slope * postHalfDepth;
-                    }
-                    mbBridgeSegment(mb,
-                                    x,
-                                    z0,
-                                    y0,
-                                    z1,
-                                    y1,
-                                    postHalfWidth,
-                                    railHalfThickness,
-                                    railTimber,
-                                    woodTex);
-                }
+            for (u32 rail = 0; rail < 2; rail++) {
+                float h = rail == 0 ? RL : RL * 0.52f;
+                mbBridgeRail(mb,
+                             x,
+                             h,
+                             railHalfWidth,
+                             railHalfThickness,
+                             zv[0] + endPostZOffset,
+                             zv[BRIDGE_SEG] - endPostZOffset,
+                             bridgeDeckY,
+                             railTimber,
+                             woodTex);
             }
         }
 
@@ -1434,8 +1501,10 @@ namespace game {
                     u32 k1 = pileStations[bay + 1];
                     float top0 = yv[k0] - TH - 0.015f;
                     float top1 = yv[k1] - TH - 0.015f;
-                    mbBridgeSegment(mb, x, zv[k0], -0.20f, zv[k1], top1, 0.0035f, 0.0035f, darkTimber, woodTex);
-                    mbBridgeSegment(mb, x, zv[k0], top0, zv[k1], -0.20f, 0.0035f, 0.0035f, darkTimber, woodTex);
+                    // Lap the braces past each other in X so their side faces
+                    // are not coplanar at the crossing.
+                    mbBridgeSegment(mb, x + 0.002f, zv[k0], -0.20f, zv[k1], top1, 0.0035f, 0.0035f, darkTimber, woodTex);
+                    mbBridgeSegment(mb, x - 0.002f, zv[k0], top0, zv[k1], -0.20f, 0.0035f, 0.0035f, darkTimber, woodTex);
                 }
             }
         }
