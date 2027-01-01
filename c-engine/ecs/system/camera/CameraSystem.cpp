@@ -329,14 +329,35 @@ void perspective(u32 cameraEntity) {
     glm_mat4_inv(camera->cameraUbo.view, camera->cameraUbo.invView);
     glm_mat4_inv(camera->cameraUbo.projection, camera->cameraUbo.invProjection);
 
+    /* Build the camera reflected across Y=0 for planar-reflection motion
+     * vectors. Keep its previous VP alongside the main camera's previous VP. */
+    vec3 reflectionPos;
+    glm_vec3_copy(currentPos, reflectionPos);
+    reflectionPos[1] = -reflectionPos[1];
+    vec3 reflectionDir;
+    glm_vec3_copy(currentDir, reflectionDir);
+    reflectionDir[1] = -reflectionDir[1];
+    vec3 reflectionUp;
+    glm_vec3_copy(Y_UP, reflectionUp);
+    reflectionUp[1] = -reflectionUp[1];
+    mat4 reflectionView;
+    glm_look(reflectionPos, reflectionDir, reflectionUp, reflectionView);
+    mat4 reflectionVpNoJitter;
+    glm_mat4_mul(projectionNoJitter, reflectionView, reflectionVpNoJitter);
+
     if (camera->frameIndex > 1) {
         glm_mat4_copy(camera->prevViewProjection, camera->cameraUbo.prevViewProjection);
         glm_mat4_copy(camera->prevViewProjectionNoJitter,
                       camera->cameraUbo.prevViewProjectionNoJitter);
+        glm_mat4_copy(camera->reflectionViewProjectionNoJitter,
+                      camera->prevReflectionViewProjectionNoJitter);
     } else {
         glm_mat4_copy(camera->cameraUbo.viewProjection, camera->cameraUbo.prevViewProjection);
         glm_mat4_copy(vpNoJitter, camera->cameraUbo.prevViewProjectionNoJitter);
+        glm_mat4_copy(reflectionVpNoJitter,
+                      camera->prevReflectionViewProjectionNoJitter);
     }
+    glm_mat4_copy(reflectionVpNoJitter, camera->reflectionViewProjectionNoJitter);
 
     // Frustum planes from the stable VP.
     // Custom extraction for Vulkan ZO depth (glm_frustum_planes uses OpenGL NO formulas).

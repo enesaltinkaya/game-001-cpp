@@ -47,6 +47,9 @@ typedef struct Camera {
     struct CameraUbo cameraUbo;
     mat4 prevViewProjection;
     mat4 prevViewProjectionNoJitter;
+    /* Mirrored across the Y=0 reflection plane, for reflection_velocity.comp. */
+    mat4 reflectionViewProjectionNoJitter;
+    mat4 prevReflectionViewProjectionNoJitter;
     float aspectRatio;
     float yfov;
     float zfar;

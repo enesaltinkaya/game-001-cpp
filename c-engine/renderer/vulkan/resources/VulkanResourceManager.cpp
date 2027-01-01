@@ -177,6 +177,8 @@ static float currentMipBias;
 
 struct UploadQueue {
     CameraUbo camera;
+    mat4 reflectionViewProjectionNoJitter;
+    mat4 prevReflectionViewProjectionNoJitter;
     DirectionalLightUbo directionalLight;
     ShadowUbo shadow;
     ivec4 lightCounts;
@@ -437,7 +439,14 @@ void vulkanResourceUpdate(void) {
     UploadQueue* queue = &uploadQueue[flightIndex];
     if (queue->hasCamera) {
         memcpy(&scene->cameras[0], &queue->camera, sizeof(CameraUbo));
-        // scene->cameras[0] = uq->camera;
+        /* cameras[1] is the Y=0 reflection camera used by
+         * reflection_velocity.comp. Its other fields are copied from the main
+         * camera; only the two VPs are consumed by that pass. */
+        scene->cameras[1] = scene->cameras[0];
+        glm_mat4_copy(queue->reflectionViewProjectionNoJitter,
+                      scene->cameras[1].viewProjectionNoJitter);
+        glm_mat4_copy(queue->prevReflectionViewProjectionNoJitter,
+                      scene->cameras[1].prevViewProjectionNoJitter);
         queue->hasCamera = 0;
     }
     if (queue->hasDirectionalLight) {
@@ -476,6 +485,10 @@ void vulkanResourceUploadCamera(Camera* camera) {
     if (!camera) return;
     for (int i = 0; i < FRAMES_IN_FLIGHT; i++) {
         uploadQueue[i].camera    = camera->cameraUbo;
+        glm_mat4_copy(camera->reflectionViewProjectionNoJitter,
+                      uploadQueue[i].reflectionViewProjectionNoJitter);
+        glm_mat4_copy(camera->prevReflectionViewProjectionNoJitter,
+                      uploadQueue[i].prevReflectionViewProjectionNoJitter);
         uploadQueue[i].hasCamera = 1;
     }
 }
