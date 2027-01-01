@@ -1,6 +1,5 @@
 #include "azgaar/AzgaarLandmarks.h"
 #include "azgaar/AzgaarProps.h"
-#include "azgaar/AzgaarRoadCorridor.h"
 #include "azgaar/AzgaarRivers.h"
 #include "azgaar/AzgaarWorld.h"
 #include "renderer/decal/Decal.h"
@@ -291,9 +290,10 @@ static void landFindBridgeCrossings(const AzgaarWorld* world,
 static float landBridgeSurfaceY(const AzgaarWorld* world,
                                 float (*groundAt)(void*, float, float), void* ud,
                                 float wx, float wz) {
+    // Use the rendered heightmap directly: the road corridor height comes from
+    // coarse uncarved cell heights and is not flattened into the terrain, so
+    // fitting a deck to it lifts the bridge off a carved river bank.
     float y = landGroundY(groundAt, ud, wx, wz);
-    float roadY;
-    if (azgaarRoadCorridorSample(wx, wz, y, &roadY)) y = roadY;
     return fmaxf(y, azgaarSeaLevelMeters(world));
 }
 
