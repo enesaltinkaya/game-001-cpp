@@ -16,6 +16,17 @@ void azgaarWaterInit(const AzgaarWorld* world);
 void azgaarWaterUpdate(float camX, float camZ);
 void azgaarWaterDestroy(void);
 
+// Water column at a world XZ position. groundY comes from the same physics
+// heightfield used by the character controller, so depth checks match collision.
+struct AzgaarWaterSample {
+    float surfaceY;
+    float groundY;
+    float depth;
+};
+
+// Sea/lake water is present where the terrain is below the rendered sea level.
+bool azgaarWaterSampleAt(float wx, float wz, AzgaarWaterSample* out);
+
 // Grid parameters (must match shader defines).
 // GRID_SIZE is the full edge length of the camera-following grid; the grid
 // radius (GRID_SIZE/2) should reach the camera far plane so the water

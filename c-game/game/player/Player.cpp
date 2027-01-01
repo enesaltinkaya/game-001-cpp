@@ -29,6 +29,8 @@
 #define MOVE_SPEED_WALK 2.0f          // shift-walk / backward (m/s)
 #define MOVE_SPEED_TURN 20.0f         // rotation slerp factor
 #define MOVE_SPEED_JUMP 4.0f          // vertical jump impulse (m/s)
+#define MOVE_SPEED_SWIM 2.5f          // horizontal swimming speed (m/s)
+#define MOVE_SPEED_SWIM_VERTICAL 2.0f // Space/Ctrl swimming speed (m/s)
 #define MOVE_SPEED_SPRINT_MULT 40.0f  // alt-sprint multiplier
 #define MOVE_SPEED_BICYCLE_MULT 3.0f  // bicycle-kick speed multiplier
 
@@ -341,11 +343,17 @@ namespace game {
     static float cameraSensitivity = 0.15f;
     static float pitchMin          = 00.0f * GLM_PIf / 180.0f;
     static float pitchMax          = 60.0f * GLM_PIf / 180.0f;
+    static const float swimPitchMin = -25.0f * GLM_PIf / 180.0f;
 
     // ── Player capsule dimensions (meters) ──────────────────────────────────────
     static const float playerCapsuleHalfHeight = 0.45f;  // half of cylindrical part
     static const float playerCapsuleRadius     = 0.25f;  // capsule radius
     static const float jumpSpeed               = MOVE_SPEED_JUMP;
+    static const float swimHeadAboveWater      = 0.35f;
+    static const float swimGroundClearance     = 0.05f;
+    static const float swimBuoyancyRate        = 4.0f;
+    static const float swimSurfaceEnterMargin  = 0.15f;
+    static const float swimMinDepthFraction    = 0.75f;
 
     // ── Accumulated input (preUpdate → update) ──────────────────────────────────
     // One-shot events are OR-accumulated across frames so they are never missed
@@ -391,6 +399,7 @@ namespace game {
                 player->facingYaw   = player->moveYaw;
                 player->isMoving    = false;
                 player->isJumping   = false;
+                player->isSwimming  = false;
                 if (engineAutoRun()) {
                     player->autoRun = true;
                     utils::info(
@@ -441,6 +450,10 @@ namespace game {
                     utils::info("player: loaded saved camera state (%s)",
                                 (gCameraMode == CAM_MODE_ISO) ? "isometric" : "orbit");
                 }
+
+                player->swimDirectionYaw   = player->moveYaw;
+                player->swimDirectionPitch = 0.0f;
+                player->hasSwimDirection   = false;
 
                 playerEntityId = entityId;
                 double startPosD[3] = {static_cast<double>(transform->pos[0]),
@@ -1305,6 +1318,61 @@ namespace game {
                                  phase);
     }
 
+    static float playerSwimVerticalSpeed(const AzgaarWaterSample* water,
+                                         double footY,
+                                         float steeringVerticalSpeed) {
+        const float capsuleHeight = 2.0f * (playerCapsuleHalfHeight + playerCapsuleRadius);
+        const float floatFootY = water->surfaceY - (capsuleHeight - swimHeadAboveWater);
+
+        // Space ascends and Ctrl descends. With neither held, never command
+        // upward motion: below the floating pose, hold the current depth.
+        if (playerInput.jump != playerInput.ctrl) {
+            return playerInput.jump ? MOVE_SPEED_SWIM_VERTICAL : -MOVE_SPEED_SWIM_VERTICAL;
+        }
+        // Right-drag steering supplies the vertical component of the 3D swim
+        // direction. Manual Space/Ctrl input above takes priority.
+        if (fabsf(steeringVerticalSpeed) > 0.0001f) return steeringVerticalSpeed;
+        const float error = floatFootY - static_cast<float>(footY);
+        if (error >= 0.0f) return 0.0f;
+        // Above the floating pose, settle back down gently instead of rising.
+        return glm_clamp(error * swimBuoyancyRate,
+                         -MOVE_SPEED_SWIM_VERTICAL,
+                         0.0f);
+    }
+
+    static void playerCharacterUpdate(Player* player,
+                                      vec3 desiredVel,
+                                      float dt,
+                                      bool swimming,
+                                      const AzgaarWaterSample* water) {
+        if (!swimming) {
+            joltCharacterUpdate(player->character, desiredVel, dt);
+            return;
+        }
+
+        double startPos[3];
+        joltCharacterGetPositionD64(player->character, startPos);
+        const float verticalSpeed = playerSwimVerticalSpeed(water, startPos[1], desiredVel[1]);
+
+        // The Jolt wrapper adds gravity to airborne vertical velocity. Keep the
+        // swim vertical channel kinematic while leaving horizontal collision
+        // response to CharacterVirtual.
+        float swimVel[3] = {desiredVel[0], 0.0f, desiredVel[2]};
+        joltCharacterUpdate(player->character, swimVel, dt);
+
+        double endPos[3];
+        joltCharacterGetPositionD64(player->character, endPos);
+        double correctedPos[3] = {
+            endPos[0],
+            startPos[1] + static_cast<double>(verticalSpeed * dt),
+            endPos[2],
+        };
+        const float minFootY = water->groundY + swimGroundClearance;
+        if (correctedPos[1] < minFootY) correctedPos[1] = minFootY;
+        joltCharacterSetPositionD64(player->character, correctedPos);
+
+    }
+
     // Movement-only variant for ISO camera mode (no camera positioning)
     static void playerMovementTopDownOnly(void) {
         Player* player               = getComponent(playerScene, Player, playerEntityId);
@@ -1330,7 +1398,8 @@ namespace game {
             if (dx != 0.0f || dy != 0.0f) {
                 player->cameraYaw -= dx * cameraSensitivity * utils::timer.dt;
                 player->cameraPitch += dy * cameraSensitivity * utils::timer.dt;
-                player->cameraPitch = glm_clamp(player->cameraPitch, pitchMin, pitchMax);
+                const float minPitch = player->isSwimming ? swimPitchMin : pitchMin;
+                player->cameraPitch = glm_clamp(player->cameraPitch, minPitch, pitchMax);
             }
         }
 
@@ -1377,31 +1446,79 @@ namespace game {
         bool moving = (moveX != 0.0f || moveZ != 0.0f);
         thirdPersonCameraSetMoving(moving);
 
-        // Movement forward/right on XZ plane (derived from moveYaw)
-        float moveYaw   = player->moveYaw;
+        // Sample the water column before choosing locomotion. Deep water
+        // switches from walking/jumping to swimming; shallow water remains
+        // ordinary wading on the terrain collision surface.
+        const float playerX = player->posAbsValid
+                                  ? static_cast<float>(player->posAbs[0])
+                                  : transform->pos[0];
+        const float playerY = player->posAbsValid
+                                  ? static_cast<float>(player->posAbs[1])
+                                  : transform->pos[1];
+        const float playerZ = player->posAbsValid
+                                  ? static_cast<float>(player->posAbs[2])
+                                  : transform->pos[2];
+        AzgaarWaterSample water = {};
+        const bool hasWater = azgaarWaterSampleAt(playerX, playerZ, &water);
+        const float capsuleHeight = 2.0f * (playerCapsuleHalfHeight + playerCapsuleRadius);
+        const bool wasSwimming = player->isSwimming;
+        player->isSwimming = hasWater &&
+                             water.depth >= capsuleHeight * swimMinDepthFraction &&
+                             playerY <= water.surfaceY + swimSurfaceEnterMargin;
+
+        // Right-drag pitches the swim direction in both camera modes. The
+        // isometric camera keeps its fixed elevation; its pitch is only a
+        // swim-steering angle.
+        if (gCameraMode == CAM_MODE_ISO && playerInput.rightMouse && player->isSwimming) {
+            player->cameraPitch += engine::input.deltaY * cameraSensitivity * utils::timer.dt;
+            player->cameraPitch = glm_clamp(player->cameraPitch, swimPitchMin, pitchMax);
+        }
+        if (!player->isSwimming) {
+            player->hasSwimDirection = false;
+        } else if (playerInput.rightMouse) {
+            // Latch the direction for every right-drag frame. After release,
+            // this same yaw and pitch remain active until another drag.
+            player->swimDirectionYaw = gCameraMode == CAM_MODE_ORBIT
+                                           ? player->cameraYaw
+                                           : player->moveYaw;
+            player->swimDirectionPitch = player->cameraPitch;
+            player->hasSwimDirection   = true;
+        }
+
+        const bool useSwimDirection = player->isSwimming && player->hasSwimDirection;
+        const float moveYaw = useSwimDirection ? player->swimDirectionYaw : player->moveYaw;
+        const float movePitch = useSwimDirection ? player->swimDirectionPitch : 0.0f;
         vec3 camForward = {sinf(moveYaw), 0.0f, cosf(moveYaw)};
         vec3 camRight   = {cosf(moveYaw), 0.0f, -sinf(moveYaw)};
+        if (useSwimDirection) {
+            const float cp = cosf(movePitch);
+            camForward[0] *= cp;
+            camForward[2] *= cp;
+            camForward[1] = -sinf(movePitch);
+        }
 
-        // Build desired horizontal velocity
+        // Build desired velocity
         vec3 desiredVel = {0, 0, 0};
-        float speed     = player->moveSpeed;
+        float speed     = player->isSwimming ? MOVE_SPEED_SWIM : player->moveSpeed;
         if (moving) {
             glm_vec3_muladds(camForward, moveZ, desiredVel);
             glm_vec3_muladds(camRight, moveX, desiredVel);
             glm_vec3_normalize(desiredVel);
 
-            if (playerInput.shift) speed = MOVE_SPEED_WALK;
-            if (playerInput.alt) speed *= MOVE_SPEED_SPRINT_MULT;
+            if (!player->isSwimming) {
+                if (playerInput.shift) speed = MOVE_SPEED_WALK;
+                if (playerInput.alt) speed *= MOVE_SPEED_SPRINT_MULT;
 
-            if (player->isCasting && castingAnim && strcmp(castingAnim, ANIM_BICYCLE_KICK) == 0)
-                speed *= MOVE_SPEED_BICYCLE_MULT;
+                if (player->isCasting && castingAnim && strcmp(castingAnim, ANIM_BICYCLE_KICK) == 0)
+                    speed *= MOVE_SPEED_BICYCLE_MULT;
+            }
 
             glm_vec3_scale(desiredVel, speed, desiredVel);
         }
 
         // Jump eligibility uses the state from before the physics update.
         int groundState = joltCharacterGetGroundState(player->character);
-        bool canJump    = (groundState == JOLT_GROUND_STATE_ON_GROUND);
+        bool canJump    = !player->isSwimming && groundState == JOLT_GROUND_STATE_ON_GROUND;
         if (canJump && playerInput.jump) {
             desiredVel[1] = jumpSpeed;
             if (jumpSound) engine::soundPlay(jumpSound, 1.0f, 0);
@@ -1430,13 +1547,18 @@ namespace game {
                 return;
             }
         }
-        joltCharacterUpdate(player->character, desiredVel, utils::timer.dt);
+        playerCharacterUpdate(player,
+                              desiredVel,
+                              utils::timer.dt,
+                              player->isSwimming,
+                              &water);
 
         // Use the post-update state for animation so contact changes are not
         // delayed by a frame. Steep contacts are not necessarily airborne.
         groundState  = joltCharacterGetGroundState(player->character);
-        bool onGround = (groundState == JOLT_GROUND_STATE_ON_GROUND);
-        bool airborne = (groundState == JOLT_GROUND_STATE_NOT_SUPPORTED ||
+        bool onGround = !player->isSwimming && groundState == JOLT_GROUND_STATE_ON_GROUND;
+        bool airborne = !player->isSwimming &&
+                        (groundState == JOLT_GROUND_STATE_NOT_SUPPORTED ||
                          groundState == JOLT_GROUND_STATE_IN_AIR);
 
         // Read back position from Jolt without narrowing the absolute position.
@@ -1495,6 +1617,17 @@ namespace game {
 
         if (!player->isCasting && engineTpose()) {
             engine::animationPlayBlended(playerEntity, ANIM_TPOSE, ANIM_SPEED_TPOSE, true, 0.0f);
+        } else if (player->isSwimming && !player->isCasting) {
+            // No swim clip yet: keep a calm idle pose instead of playing the
+            // land jump/run animations while the character is floating.
+            if (!wasSwimming || player->isJumping) {
+                player->isJumping = false;
+                engine::animationPlayBlended(playerEntity,
+                                             ANIM_IDLE,
+                                             ANIM_SPEED_IDLE,
+                                             true,
+                                             0.25f);
+            }
         } else if (!player->isCasting) {
             // Jump takes priority over ground animations
             if (airborne && !player->isJumping) {
@@ -1587,7 +1720,8 @@ namespace game {
         }
 
         // ── Footstep sounds ───────────────────────────────────────────────
-        playerFootsteps(playerEntity, moving && !player->isCasting && !player->isJumping);
+        playerFootsteps(playerEntity,
+                        moving && !player->isCasting && !player->isJumping && !player->isSwimming);
     }
 
     static bool playerMouseLookTestEnabled(void) {

@@ -1,6 +1,7 @@
 #include "azgaar/AzgaarWater.h"
 #include "azgaar/AzgaarWorld.h"
 #include "azgaar/AzgaarWeather.h"
+#include "ecs/system/heightmap/HeightmapTerrain.h"
 #include "renderer/vulkan/pass/azgaar_water/VulkanAzgaarWaterPass.h"
 #include "renderer/vulkan/resources/VulkanResourceManager.h"
 #include "renderer/vulkan/scene/VulkanScene.h"
@@ -10,6 +11,7 @@
 
 namespace game {
 static bool waterInitialized = false;
+static const AzgaarWorld* waterWorld = nullptr;
 static float lastCamX = 0.0f;
 static float lastCamZ = 0.0f;
 static float cellSize = 0.0f;
@@ -88,6 +90,7 @@ static void buildGridMesh(engine::SceneVertex* vertices, u32* indices,
 void azgaarWaterInit(const AzgaarWorld* world) {
     if (!world) return;
 
+    waterWorld = world;
     float seaLevel = azgaarSeaLevelMeters(world) + AZGAAR_WATER_SURFACE_OFFSET;
 
     // Ripple direction from the map's authored wind (settings winds[0],
@@ -150,6 +153,22 @@ void azgaarWaterInit(const AzgaarWorld* world) {
     lastCamX = lastCamZ = 0.0f;
 }
 
+bool azgaarWaterSampleAt(float wx, float wz, AzgaarWaterSample* out) {
+    if (!waterInitialized || !waterWorld || !out) return false;
+
+    engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
+    if (!ht) return false;
+
+    const float groundY = engine::heightmapTerrainSamplePhysics(ht, wx, wz);
+    const float surfaceY = azgaarSeaLevelMeters(waterWorld) + AZGAAR_WATER_SURFACE_OFFSET;
+    if (groundY >= surfaceY) return false;
+
+    out->surfaceY = surfaceY;
+    out->groundY  = groundY;
+    out->depth    = surfaceY - groundY;
+    return true;
+}
+
 void azgaarWaterUpdate(float camX, float camZ) {
     if (!waterInitialized) return;
 
@@ -175,6 +194,7 @@ void azgaarWaterUpdate(float camX, float camZ) {
 }
 
 void azgaarWaterDestroy(void) {
+    waterWorld = nullptr;
     if (!waterInitialized) return;
     engine::vulkanAzgaarWaterClear();
     waterInitialized = false;

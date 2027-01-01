@@ -19,8 +19,12 @@ struct Player {
     float cameraPitch;      // vertical orbit angle (radians)
     float moveYaw;          // movement basis yaw (decoupled from camera during left-click drag)
     float facingYaw;        // actual player facing yaw
+    float swimDirectionYaw; // latched direction used after right-drag is released
+    float swimDirectionPitch;
+    bool  hasSwimDirection;
     bool  isMoving;
     bool  isJumping;
+    bool  isSwimming;
     bool  isCasting;        // currently playing an ability animation
     bool  autoRun;
     versor baseRot;         // initial upright rotation (from glTF armature)
