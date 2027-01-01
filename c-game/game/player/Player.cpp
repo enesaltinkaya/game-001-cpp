@@ -1399,10 +1399,10 @@ namespace game {
             glm_vec3_scale(desiredVel, speed, desiredVel);
         }
 
-        // Jump
+        // Jump eligibility uses the state from before the physics update.
         int groundState = joltCharacterGetGroundState(player->character);
-        bool onGround   = (groundState == JOLT_GROUND_STATE_ON_GROUND);
-        if (onGround && playerInput.jump) {
+        bool canJump    = (groundState == JOLT_GROUND_STATE_ON_GROUND);
+        if (canJump && playerInput.jump) {
             desiredVel[1] = jumpSpeed;
             if (jumpSound) engine::soundPlay(jumpSound, 1.0f, 0);
         }
@@ -1431,6 +1431,13 @@ namespace game {
             }
         }
         joltCharacterUpdate(player->character, desiredVel, utils::timer.dt);
+
+        // Use the post-update state for animation so contact changes are not
+        // delayed by a frame. Steep contacts are not necessarily airborne.
+        groundState  = joltCharacterGetGroundState(player->character);
+        bool onGround = (groundState == JOLT_GROUND_STATE_ON_GROUND);
+        bool airborne = (groundState == JOLT_GROUND_STATE_NOT_SUPPORTED ||
+                         groundState == JOLT_GROUND_STATE_IN_AIR);
 
         // Read back position from Jolt without narrowing the absolute position.
         double charPos[3];
@@ -1490,7 +1497,7 @@ namespace game {
             engine::animationPlayBlended(playerEntity, ANIM_TPOSE, ANIM_SPEED_TPOSE, true, 0.0f);
         } else if (!player->isCasting) {
             // Jump takes priority over ground animations
-            if (!onGround && !player->isJumping) {
+            if (airborne && !player->isJumping) {
                 engine::animationPlayBlended(playerEntity,
                                              ANIM_JUMP,
                                              ANIM_SPEED_JUMP,
