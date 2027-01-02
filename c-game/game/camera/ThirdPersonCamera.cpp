@@ -15,7 +15,9 @@
 namespace game {
 static float tpCameraDistance    = 10.0f;  // default orbit distance (m)
 static float tpCameraSensitivity = 0.15f;
-static float tpPitchMin          = -25.0f * GLM_PIf / 180.0f;
+// The lower bound only avoids the look-at singularity. Collision raycasts
+// below provide the practical grazing-angle limit against world geometry.
+static float tpPitchMin          = -89.0f * GLM_PIf / 180.0f;
 static float tpPitchMax          = 60.0f * GLM_PIf / 180.0f;
 static float tpLookAtHeight      = 1.1f;  // camera look-at ~chest height
 /* DoF focus height above the feet: the player transform sits at the feet, so

@@ -58,6 +58,7 @@ void azgaarRoadDecalsSetVisible(bool isVisible) {
 }
 
 static constexpr float kRoadDetailTile = 2048.0f / 7000.0f;
+static constexpr float kRouteMinNormalY = 0.70710678f;  // cos(45°), matching the character controller.
 
 static void worldXZ(const AzgaarWorld* world, const AzgaarRoutePoint* pt, float* wx, float* wz) {
     azgaarMapToWorld(world, pt->x, pt->y, wx, wz);
@@ -174,7 +175,7 @@ static float addRouteSegment(const AzgaarWorld* world,
         }
         d.flags = engine::DECAL_FLAG_GROUND_ONLY | engine::DECAL_FLAG_ROAD;
         d.opacity = 1.0f;
-        d.normalThreshold = 0.28f;
+        d.normalThreshold = kRouteMinNormalY;
         d.edgeFeather = route->group == AZGAAR_ROUTE_ROAD ? 0.30f : 0.38f;
 
         u32 handle = engine::decalAdd(&d);

@@ -344,7 +344,10 @@ namespace game {
     }
 
     static float cameraSensitivity = 0.15f;
-    static float pitchMin          = 00.0f * GLM_PIf / 180.0f;
+    // Orbit pitch is limited by collision, not by a fixed grazing angle.
+    // Keep a small margin from the look-at singularity at -90 degrees.
+    static float orbitPitchMin     = -89.0f * GLM_PIf / 180.0f;
+    static float isoPitchMin       = 00.0f * GLM_PIf / 180.0f;
     static float pitchMax          = 60.0f * GLM_PIf / 180.0f;
     static const float swimPitchMin = -25.0f * GLM_PIf / 180.0f;
 
@@ -1476,7 +1479,9 @@ namespace game {
             if (dx != 0.0f || dy != 0.0f) {
                 player->cameraYaw -= dx * cameraSensitivity * utils::timer.dt;
                 player->cameraPitch += dy * cameraSensitivity * utils::timer.dt;
-                const float minPitch = player->isSwimming ? swimPitchMin : pitchMin;
+                const float minPitch = (gCameraMode == CAM_MODE_ORBIT)
+                                           ? orbitPitchMin
+                                           : (player->isSwimming ? swimPitchMin : isoPitchMin);
                 player->cameraPitch = glm_clamp(player->cameraPitch, minPitch, pitchMax);
             }
         }
@@ -1818,14 +1823,14 @@ namespace game {
         static bool directionInit = false;
         if (!directionInit) {
             directionInit = true;
-            const float pitchMid = (pitchMin + pitchMax) * 0.5f;
+            const float pitchMid = (orbitPitchMin + pitchMax) * 0.5f;
             // Start toward the available range; pushing into an already-clamped
             // limit would otherwise look like a several-second startup delay.
             direction = player->cameraPitch >= pitchMid ? -1.0f : 1.0f;
         }
 
         const float limitEpsilon = 0.0001f;
-        if ((direction < 0.0f && player->cameraPitch <= pitchMin + limitEpsilon) ||
+        if ((direction < 0.0f && player->cameraPitch <= orbitPitchMin + limitEpsilon) ||
             (direction > 0.0f && player->cameraPitch >= pitchMax - limitEpsilon)) {
             // Reverse on the frame the limit is reached instead of waiting for
             // another phase while the input pushes into the clamp.
@@ -1900,7 +1905,7 @@ namespace game {
         engine::Camera* cam = getComponent(engine::ecs.defaultScene, engine::Camera, camEntity->id);
         if (cam) {
             player->cameraYaw   = cam->yaw;
-            player->cameraPitch = glm_clamp(cam->pitch, pitchMin, pitchMax);
+            player->cameraPitch = glm_clamp(cam->pitch, orbitPitchMin, pitchMax);
             player->moveYaw     = cam->yaw;
             player->facingYaw   = player->moveYaw;
             thirdPersonCameraSetAngles(player->cameraYaw, player->cameraPitch);
