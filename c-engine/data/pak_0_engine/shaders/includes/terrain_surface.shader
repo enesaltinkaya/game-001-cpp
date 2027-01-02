@@ -204,27 +204,30 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing, 
     // world -Z (azgaarMapToWorld), hence the mirrored formulation.
     uint biomeColorIndex = sceneBuffer.terrain.biomeColorIndex;
     uint climateIndex    = sceneBuffer.terrain.climateIndex;
+    uint worldMaskIndex  = sceneBuffer.water.seaMaskIndex;
     vec2 mapExtent  = sceneBuffer.terrain.worldMax.xz - sceneBuffer.terrain.worldMin.xz;
     bool climateOn  = sceneBuffer.terrain.climateParams.w > 0.5 && biomeColorIndex != 0u &&
                      climateIndex != 0u && mapExtent.x > 1.0 && mapExtent.y > 1.0;
     vec4 climate    = vec4(0.0);
     vec4 climateNearest = vec4(0.0);
     vec2 mapUV      = vec2(0.0);
+    if (mapExtent.x > 1.0 && mapExtent.y > 1.0) {
+        mapUV = clamp(vec2((sceneBuffer.terrain.worldMax.x - worldPos.x) / mapExtent.x,
+                           (sceneBuffer.terrain.worldMax.z - worldPos.z) / mapExtent.y),
+                      0.0,
+                      1.0);
+    }
     float landMask  = smoothstep(0.0, 0.2, worldPos.y);  // sea level = 0 m
     float snowT     = 0.0;
     float beachT    = 0.0;
     float desertT   = 0.0;
+    float glacierT  = 0.0;
     float biomeId   = 0.0;
     uint sandAlbedo = sceneBuffer.terrain.sandAlbedoIndex;
     uint snowAlbedo = sceneBuffer.terrain.snowAlbedoIndex;
     vec3 sandColor  = TERRAIN_FALLBACK_SAND_COLOR;
 
     if (climateOn) {
-        mapUV = clamp(vec2((sceneBuffer.terrain.worldMax.x - worldPos.x) / mapExtent.x,
-                           (sceneBuffer.terrain.worldMax.z - worldPos.z) / mapExtent.y),
-                      0.0,
-                      1.0);
-
         // 1) Biome tint over the grass base — soft multiply keeps the grass
         // texture detail while the world reads as FMG's authored biome map.
         // Alpha carries the blurred Hot/Cold-desert mask (packed by
@@ -257,6 +260,15 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing, 
         float precipFrac = clamp(climate.g * 2.55, 0.0, 1.0);
         desertT = smoothstep(0.2, 0.8, desertMask) *
                   (1.0 - smoothstep(0.0, 0.02, precipFrac));
+    }
+
+    // The shared world mask carries authored glacier coverage in G. Sample it
+    // independently of the climate kill switch so ice remains terrain-bound.
+    if (worldMaskIndex != 0u && mapExtent.x > 1.0 && mapExtent.y > 1.0) {
+        float glacierMask = texture(
+            sampler2D(textures[nonuniformEXT(worldMaskIndex)], samplers[SAMPLER_LINEAR]),
+            mapUV).g;
+        glacierT = smoothstep(0.15, 0.85, glacierMask) * landMask;
     }
 
     // ── Turf colour variation (dry-grass patches) ───────────────
@@ -482,6 +494,20 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing, 
         }
     }
 
+    // Authored glaciers use the same terrain surface, with a static blue-white
+    // ice material and world-anchored variation rather than a separate mesh.
+    if (glacierT > 0.001) {
+        float iceNoise = 0.5 + 0.5 * terrainMicroNoise(worldPos.xz * 0.035);
+        float iceCrack = smoothstep(0.72, 0.95,
+                                    abs(terrainMicroNoise(worldPos.xz * 0.09)));
+        vec3 iceColor = mix(vec3(0.06, 0.20, 0.34),
+                            vec3(0.28, 0.55, 0.72), iceNoise);
+        iceColor *= 1.0 - 0.22 * iceCrack;
+        baseColor = mix(baseColor, iceColor, glacierT);
+        N = terrainSafeNormalize(mix(N, geometryNormal, glacierT), geometryNormal);
+        snowT = max(snowT, glacierT);
+    }
+
     // The heightmap is also the seabed.  Do not leave the land material
     // chain active below the waterline: dry grass, rock and snow have bright
     // albedos that show through the translucent water from a distance.
@@ -533,6 +559,7 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing, 
     grassMask *= mix(1.0, TERRAIN_GRASS_SNOW_FLOOR,
                      smoothstep(TERRAIN_GRASS_SNOW_CUT_LO, TERRAIN_GRASS_SNOW_CUT_HI, snowT));
     grassMask *= landMask;
+    grassMask *= 1.0 - glacierT;
     grassMask *= mix(1.0, 0.25, riverWet);
 
     ts.albedo     = baseColor;

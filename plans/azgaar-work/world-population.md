@@ -1,6 +1,6 @@
 # Azgaar world-population plan
 
-_Status: Phases 0–4 COMPLETE; Phase 5 journey/zone/debug-placeholder, moving-camera label validation, four-sea-route water/air increment, whole-scene sea-route render-budget measurement, and debug-only dungeon/encounter/portal placeholders implemented; Phase 6 frozen-river and iceberg-polygon increments implemented. Actual gameplay behavior for those markers, final character assets, full event simulation, 32 glacier polygons, 46 metadata-only frozen river records, and remaining Phase 6 work follow up._
+_Status: Phases 0–4 COMPLETE; Phase 5 journey/zone/debug-placeholder, moving-camera label validation, four-sea-route water/air increment, whole-scene sea-route render-budget measurement, and debug-only dungeon/encounter/portal placeholders implemented; Phase 6 frozen-river, iceberg-polygon, and glacier-mask increments implemented. Actual gameplay behavior for those markers, final character assets, full event simulation, 46 metadata-only frozen river records, and remaining Phase 6 work follow up._
 
 ## 1. Objective
 
@@ -79,7 +79,7 @@ for every Azgaar file.
 | NPC journeys | 1 with 10 segments | land-agent runtime follows polylines and `Stay` pauses; water/air movement deferred |
 | war/vassalage records | 14 | deterministic event conflict markers within the agent cap; full event simulation deferred |
 | zone records | 12 | 9 deterministic land patrols placed; 3 water-crossing patrols explicitly deferred |
-| ice polygons | 6,002 | 5,970 icebergs triangulated into the existing ice draw; 32 glaciers deferred to terrain-aware rendering |
+| ice polygons | 6,002 | 5,970 icebergs triangulated into the existing ice draw; 32 glaciers rasterized into the terrain world mask without a mesh |
 
 ## 3. Design decisions
 
@@ -859,9 +859,11 @@ measurements must be recorded below.
   4.293 ms (variance, not a claimed improvement). The instrumented top-down frozen
   view recorded 212 draw calls / 734 instances / 5,627,983 triangles at about
   3.49 ms GPU frame time. There is no added geometry or triangle delta by construction.
-- Remaining Phase 6 work is the 46 metadata-only frozen records, 32 glacier
-  polygons, optional expansion beyond four sea-route agents, additional
-  biome/culture variants, and the final trail/route clearance re-check.
+- Remaining Phase 6 work after the frozen-river increment was the 46
+  metadata-only frozen records, 32 glacier polygons (subsequently implemented
+  by the terrain-mask increment), optional expansion beyond four sea-route
+  agents, additional biome/culture variants, and the final trail/route
+  clearance re-check.
 
 #### Phase 6 iceberg-polygon increment scope and budgets (recorded before implementation)
 
@@ -888,8 +890,9 @@ switch without disabling ordinary rivers.
   sentinel. A standalone ear-clipping triangulator removes consecutive/closing
   duplicates and rejects malformed, zero-area, and self-intersecting outlines
   atomically. The reference run implemented all 5,970 icebergs with zero
-  deferrals; 32 glaciers remain explicitly deferred and unknown types are
-  unsupported. The mesh contains 35,729 vertices / 71,367 indices (23,789
+  deferrals; at that increment, 32 glaciers remained deferred to the following
+  terrain-mask work, and unknown types are unsupported. The mesh contains
+  35,729 vertices / 71,367 indices (23,789
   triangles), bringing the shared total to 562,937 vertices / 1,651,311 indices.
 - Icebergs use a resident whole-map static mesh in the existing river/ice draw;
   no per-tile streaming was added because the complete increment is only 2.18 MiB
@@ -914,6 +917,56 @@ switch without disabling ordinary rivers.
   `/tmp2/azgaar-ice-clean.jpg`. The temporary flying-camera pose was restored
   from the pre-capture database backup, including flying status 0 and the original
   player transform at `(-3642.31, 364.64, -17204.89)`.
+
+#### Phase 6 glacier-mask increment scope and budgets (recorded before implementation)
+
+The next environmental target is all 32 reference-map `glacier` polygons. They
+are rasterized into the G channel of the existing RGBA8 world-mask texture at
+the climate-grid resolution and sampled by the terrain shader, which applies
+the ice material directly to the rendered terrain. This avoids a large
+terrain-conforming mesh and cannot clip through the heightfield. The R channel
+retains the existing sea/foam mask. Invalid, degenerate, or self-intersecting
+glacier outlines are rejected atomically with explicit deferral warnings.
+
+The hard caps are 32 authored mask records and zero additional vertices,
+indices, instances, agents, textures, or draw calls. Budgets are at most 50 ms
+added world-mask build time, 0.5 s added load/screenshot time, 16 MiB peak-RSS
+delta, and 10% added whole-scene triangles in a glacier-view sample (zero by
+construction because the terrain geometry is unchanged). `ENGINE_AZGAAR_ICE_DISABLED=1`
+clears the glacier mask as well as the existing ice mesh for A/B checks;
+`ENGINE_AZGAAR_GLACIER_MASK_DISABLED=1` disables only the mask for a clean
+render comparison with icebergs still enabled.
+
+#### Phase 6 glacier-mask implementation and acceptance results
+
+- `AzgaarIce` validates and cleans each authored outline with the existing
+  triangulator, then scanline-rasterizes it into the G channel of the existing
+  RGBA8 world-mask texture. The reference run reports 32 implemented and zero
+  deferred; invalid synthetic outlines are rejected atomically with warnings.
+  The R channel remains the sea/foam mask. The terrain shader applies a
+  blue-white, world-anchored ice material and suppresses grass on covered ground.
+  No new mesh, instance set, agent, texture, or draw call was added.
+- `./scripts/build.sh` and `build/c-game/azgaar-map-tests` pass, including the
+  32-reference-glacier mask check and synthetic valid/invalid coverage cases.
+  Hidden normal and targeted zero-speed `FAST_FLY_CELL=11170` runs complete
+  without new errors. Clean captures are `/tmp2/azgaar-glacier-clean-on.jpg`
+  and `/tmp2/azgaar-glacier-clean-off.jpg`; the HUD captures are
+  `/tmp2/azgaar-glacier-final-on.jpg` and `/tmp2/azgaar-glacier-final-off.jpg`.
+  The saved transform rows were unchanged by the verification runs.
+- Mask construction measured 17.9–18.0 ms, below the 50 ms ceiling. Warm
+  matched wrapper runs measured 8.729 s on versus 8.735 s off (-0.006 s), below
+  the 0.5 s ceiling; a cold on run including the rebuild (9.688 s) was excluded
+  from the gameplay measurement. Peak RSS varied between pairs (warm on
+  1,268,392 KiB versus off 1,310,204 KiB; earlier pair 1,311,884 versus
+  1,314,148 KiB), so no positive RSS delta or improvement is claimed.
+- Mask-only settled `PERF` samples were identical: 35 draw calls, 20 instances,
+  and 10,475,082 triangles on and off. GPU frame-time samples were about 3.2 ms
+  in both runs (variance, not a claimed improvement), with zero added triangles
+  by construction. The all-ice A/B additionally removes the 23,789 iceberg
+  triangles, which is why the mask-only switch is used for this comparison.
+- Remaining Phase 6 work is the 46 metadata-only frozen river records, optional
+  expansion beyond four sea-route agents, additional biome/culture variants,
+  and the final trail/route clearance re-check.
 
 **Acceptance**
 

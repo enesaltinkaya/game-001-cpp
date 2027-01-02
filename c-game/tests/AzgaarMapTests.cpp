@@ -522,6 +522,26 @@ bool testIceTriangulation() {
     ok &= check(!game::azgaarIceTriangulatePolygon(malformed, &points, &indices) &&
                     points.empty() && indices.empty(),
                 "odd-coordinate ice polygons fail atomically");
+
+    game::AzgaarWorld maskWorld = {};
+    maskWorld.widthPx = 100.0f;
+    maskWorld.heightPx = 100.0f;
+    maskWorld.ice.resize(2u);
+    maskWorld.ice[0].id = 1u;
+    maskWorld.ice[0].kind = game::AZGAAR_ICE_GLACIER;
+    maskWorld.ice[0].pointsPx = {20, 20, 80, 20, 80, 80, 20, 80};
+    maskWorld.ice[1].id = 2u;
+    maskWorld.ice[1].kind = game::AZGAAR_ICE_GLACIER;
+    maskWorld.ice[1].pointsPx = {0, 0, 2, 2, 0, 2, 2, 0};
+    std::vector<u8> mask(10u * 10u * 4u, 0u);
+    for (size_t i = 0u; i < 100u; ++i) mask[i * 4u] = 37u;
+    const game::AzgaarIceMaskStats maskStats =
+        game::azgaarIceRasterizeGlacierMask(&maskWorld, &mask, 10u, 10u);
+    ok &= check(maskStats.implemented == 1u && maskStats.deferred == 1u &&
+                    mask[(5u * 10u + 5u) * 4u + 1u] == 255u &&
+                    mask[(5u * 10u + 5u) * 4u] == 37u &&
+                    mask[1u] == 0u,
+                "glacier mask rasterizes valid coverage atomically and preserves sea data");
     return ok;
 }
 
@@ -622,6 +642,14 @@ bool checkReferenceWorld(const game::AzgaarWorld& world, u32 expectedCount, bool
                     "market centerBurgId uses the authored burg ID, not the legacy array index");
         ok &= check(world.zones.size() == 12u, "active zones collection");
         ok &= check(world.ice.size() == 6002u, "active ice collection");
+        std::vector<u8> glacierMask(
+            static_cast<size_t>(world.climateGridWidth) * world.climateGridHeight * 4u, 0u);
+        const game::AzgaarIceMaskStats glacierMaskStats =
+            game::azgaarIceRasterizeGlacierMask(&world, &glacierMask,
+                                                world.climateGridWidth,
+                                                world.climateGridHeight);
+        ok &= check(glacierMaskStats.implemented == 32u && glacierMaskStats.deferred == 0u,
+                    "all active glacier polygons rasterize into the terrain mask");
         u32 icebergs = 0u, glaciers = 0u, unknownIce = 0u, deferredIcebergs = 0u;
         u32 iceVertices = 0u, iceTriangles = 0u;
         for (const game::AzgaarIce& ice : world.ice) {

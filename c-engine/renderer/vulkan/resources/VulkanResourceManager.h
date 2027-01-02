@@ -188,7 +188,7 @@ struct VulkanWaterData {
     float sunSpecularPower;
     float sunSpecularIntensity;
     float enabled;
-    u32 seaMaskIndex;  // RGBA8 world sea mask (255 = sea, 0 = lake); 0 = none
+    u32 seaMaskIndex;  // Shared world mask: R = sea/foam, G = glacier; 0 = none
     u32 pad[3];
 };
 

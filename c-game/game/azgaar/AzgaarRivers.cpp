@@ -108,7 +108,7 @@ static u32 g_riverVertCount = 0;
 static u32 g_riverIdxCount = 0;
 static u32 g_icebergWithGeom = 0;
 static u32 g_icebergDeferred = 0;
-static u32 g_glacierDeferred = 0;
+static u32 g_glacierMaskRecords = 0;
 static u32 g_iceUnsupported = 0;
 static u32 g_iceVertCount = 0;
 static u32 g_iceIdxCount = 0;
@@ -273,7 +273,7 @@ void azgaarRiversClear(void) {
     g_riverWithGeom = g_frozenWithGeom = 0;
     g_riverVertCount = g_riverIdxCount = 0;
     g_icebergWithGeom = g_icebergDeferred = 0;
-    g_glacierDeferred = g_iceUnsupported = 0;
+    g_glacierMaskRecords = g_iceUnsupported = 0;
     g_iceVertCount = g_iceIdxCount = 0;
     g_riverWorld = nullptr;
     g_buildWorld = nullptr;
@@ -1081,7 +1081,7 @@ void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius)
 
 static void appendIcebergMesh(const AzgaarWorld* world) {
     g_icebergWithGeom = g_icebergDeferred = 0;
-    g_glacierDeferred = g_iceUnsupported = 0;
+    g_glacierMaskRecords = g_iceUnsupported = 0;
     g_iceVertCount = g_iceIdxCount = 0;
 
     const char* env = getenv("ENGINE_AZGAAR_ICE_DISABLED");
@@ -1093,7 +1093,7 @@ static void appendIcebergMesh(const AzgaarWorld* world) {
     const float surfaceY = azgaarSeaLevelMeters(world);
     for (const AzgaarIce& ice : world->ice) {
         if (ice.kind == AZGAAR_ICE_GLACIER) {
-            g_glacierDeferred++;
+            g_glacierMaskRecords++;
             continue;
         }
         if (ice.kind != AZGAAR_ICE_ICEBERG) {
@@ -1408,9 +1408,9 @@ void azgaarRiversPublish(void) {
           g_riverWorld->riverCount, g_riverWithGeom, g_frozenWithGeom,
           g_riverVertCount, g_riverIdxCount, static_cast<u32>(g_hashCount), g_decalCount);
     utils::info("Azgaar ice: %u icebergs implemented, %u deferred, %u verts, %u indices; "
-          "%u glaciers deferred, %u unsupported; total mesh %u verts/%u indices, built in %.1f ms",
+          "%u glacier terrain-mask records, %u unsupported; total mesh %u verts/%u indices, built in %.1f ms",
           g_icebergWithGeom, g_icebergDeferred, g_iceVertCount, g_iceIdxCount,
-          g_glacierDeferred, g_iceUnsupported, static_cast<u32>(g_vertCount),
+          g_glacierMaskRecords, g_iceUnsupported, static_cast<u32>(g_vertCount),
           static_cast<u32>(g_idxCount), utils::millies() - g_buildStartMs);
 }
 

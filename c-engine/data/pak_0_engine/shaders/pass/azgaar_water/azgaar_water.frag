@@ -154,8 +154,8 @@ void main() {
     // edge dissolves transparently into the terrain.
     float shoreAlpha = smoothstep(0.0, SHORE_ALPHA_FADE, waterDepth);
 
-    // Sea mask (world-space map UV): 1 = ocean / coastal shallows, 0 = inland
-    // lake.  Lakes get no shore or crest foam; sea coastlines keep it.
+    // Sea mask (world-space map UV, R channel): 1 = ocean / coastal shallows,
+    // 0 = inland lake.  Lakes get no shore or crest foam; sea coastlines keep it.
     // Index 0 disables the mask, so non-Azgaar water keeps foam everywhere.
     float seaFoamMask = 1.0;
     uint seaMaskIndex = sceneBuffer.water.seaMaskIndex;

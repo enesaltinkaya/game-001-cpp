@@ -650,11 +650,11 @@ std::vector<u8> azgaarWorldPackClimateTexture(const AzgaarWorld* world, u32* out
 // grid is absent.
 std::vector<u8> azgaarWorldPackBiomeColorTexture(const AzgaarWorld* world, u32* outWidth, u32* outHeight);
 
-// Pack a world-space sea mask at the climate-grid resolution (RGBA8, all
-// channels equal): 255 = sea / coastal shallows (foam allowed), 0 = inland
-// water (lakes, no foam).  Derived from the distance to FMG ocean cells
-// (section 9 feature id 1) with a ~0.5..1.0 km transition, so lakes carved
-// by terrain noise inland from the coast are also classified correctly.
+// Pack a world-space mask at the climate-grid resolution (RGBA8): R = sea /
+// coastal shallows (foam allowed), G = authored glacier coverage, and B/A
+// retain the sea value.  Sea is 255 and inland water (lakes, no foam) is 0,
+// derived from the distance to FMG ocean cells (section 9 feature id 1) with
+// a ~0.5..1.0 km transition.  Glaciers are rasterized from section 39.
 // Returns an empty vector when the world has no cells / climate grids.
 std::vector<u8> azgaarWorldPackSeaMaskTexture(const AzgaarWorld* world, u32* outWidth, u32* outHeight);
 

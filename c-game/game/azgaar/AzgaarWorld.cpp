@@ -1,4 +1,5 @@
 #include "azgaar/AzgaarWorld.h"
+#include "azgaar/AzgaarIce.h"
 #include "azgaar/AzgaarSettlements.h"
 #include "azgaar/AzgaarMapDocument.h"
 #include "azgaar/AzgaarPack.h"
@@ -2951,8 +2952,15 @@ std::vector<u8> azgaarWorldPackSeaMaskTexture(const AzgaarWorld* world, u32* out
             }
             u8 v = static_cast<u8>(m * 255.0f + 0.5f);
             size_t i = (static_cast<size_t>(gy) * w + gx) * 4u;
-            px[i + 0u] = px[i + 1u] = px[i + 2u] = px[i + 3u] = v;
+            px[i + 0u] = px[i + 2u] = px[i + 3u] = v;
+            px[i + 1u] = 0u;
         }
+    }
+    const char* iceDisabled = getenv("ENGINE_AZGAAR_ICE_DISABLED");
+    const char* maskDisabled = getenv("ENGINE_AZGAAR_GLACIER_MASK_DISABLED");
+    if ((!iceDisabled || !atoi(iceDisabled)) &&
+        (!maskDisabled || !atoi(maskDisabled))) {
+        azgaarIceRasterizeGlacierMask(world, &px, w, h);
     }
     if (outWidth) *outWidth = w;
     if (outHeight) *outHeight = h;
