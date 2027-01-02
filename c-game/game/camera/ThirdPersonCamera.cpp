@@ -21,6 +21,7 @@ static float tpCameraSensitivity = 0.15f;
 static float tpPitchMin          = -89.0f * GLM_PIf / 180.0f;
 static float tpPitchMax          = 60.0f * GLM_PIf / 180.0f;
 static float tpLookAtHeight      = 1.1f;  // camera look-at ~chest height
+static const float tpCameraRadius = 0.5f;
 /* DoF focus height above the feet: the player transform sits at the feet, so
  * the focus point is offset up to the head to keep the character sharp. */
 static const float tpDofFocusHeight = 1.5f;
@@ -137,6 +138,28 @@ void thirdPersonCameraSetMouseDy(float dy) {
 static float tpGhostPan = 0.0f;
 static bool tpGhostPanInit = false;
 
+static bool tpCameraGroundHeightAt(const vec3 pos, const vec3 playerPos, float* outGroundY) {
+    engine::HeightmapTerrain* terrain = engine::heightmapTerrainGetActive();
+    if (terrain && terrain->initialized) {
+        *outGroundY =
+            engine::heightmapTerrainSamplePhysics(terrain, pos[0], pos[2]);
+        return true;
+    }
+
+    // Mesh worlds: start above both the player and camera so the probe is
+    // above the surface even after a yaw step puts the camera underneath it.
+    const float originY =
+        fmaxf(pos[1], playerPos[1]) + tpCam.distance + 2.0f;
+    vec3 origin = {pos[0], originY, pos[2]};
+    vec3 down = {0.0f, -1.0f, 0.0f};
+    const float maxDistance =
+        originY - fminf(pos[1], playerPos[1]) + tpCam.distance + 2.0f;
+    vec3 hit;
+    if (!joltCastRay(origin, down, maxDistance, hit)) return false;
+    *outGroundY = hit[1];
+    return true;
+}
+
 static bool tpCameraHitIsGround(const vec3 hit, const vec3 rayDir) {
     if (rayDir[1] >= -0.001f) return false;
 
@@ -219,8 +242,9 @@ void thirdPersonCameraUpdate(void) {
     if (tpCam.groundLocked) {
         // Preserve the contact offset while the player moves or the user
         // rotates horizontally. Yaw rotation uses the same convention as dir.
-        float yawDelta = tpCam.yaw - tpCam.groundYaw;
-        if (fabsf(yawDelta) > 0.00001f) {
+        const float yawDelta = tpCam.yaw - tpCam.groundYaw;
+        const bool horizontalMove = fabsf(yawDelta) > 0.00001f;
+        if (horizontalMove) {
             float c = cosf(yawDelta);
             float s = sinf(yawDelta);
             float x = tpCam.groundOffset[0];
@@ -230,13 +254,30 @@ void thirdPersonCameraUpdate(void) {
         }
         tpCam.groundYaw = tpCam.yaw;
         glm_vec3_add(playerPos, tpCam.groundOffset, desiredCamPos);
+
+        if (horizontalMove || tpCam.moving) {
+            float groundY;
+            if (tpCameraGroundHeightAt(desiredCamPos, playerPos, &groundY)) {
+                // Yaw changes XZ but not Y. Follow the sampled surface while
+                // sliding, and never let the camera sphere cross below it.
+                const float targetY = groundY + tpCameraRadius;
+                if (desiredCamPos[1] < targetY) {
+                    desiredCamPos[1] = targetY;
+                } else {
+                    const float t =
+                        glm_clamp(12.0f * utils::timer.dt, 0.0f, 1.0f);
+                    desiredCamPos[1] = glm_lerp(desiredCamPos[1], targetY, t);
+                }
+                tpCam.groundOffset[1] = desiredCamPos[1] - playerPos[1];
+            }
+        }
         tpCam.skyPitchOffset =
             glm_clamp(tpCam.groundPitch - tpCam.pitch, 0.0f, GLM_PIf);
     } else {
         // ── Collision raycast (sphere approximation) ───────────────────────
         bool groundCollision = false;
         {
-            static const float cameraRadius = 0.5f;
+            const float cameraRadius = tpCameraRadius;
 
             vec3 mainDir;
             glm_vec3_sub(desiredCamPos, playerPos, mainDir);
