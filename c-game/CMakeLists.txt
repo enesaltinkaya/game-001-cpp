@@ -12,6 +12,7 @@ add_executable(azgaar-map-tests
     game/azgaar/AzgaarWorld.cpp
     game/azgaar/AzgaarJourney.cpp
     game/azgaar/AzgaarIce.cpp
+    game/azgaar/AzgaarRoadCorridor.cpp
     game/azgaar/Delaunator.cpp)
 target_include_directories(azgaar-map-tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/game

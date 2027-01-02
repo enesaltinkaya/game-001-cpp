@@ -1,6 +1,6 @@
 # Azgaar world-population plan
 
-_Status: Phases 0–4 COMPLETE; Phase 5 journey/zone/debug-placeholder, moving-camera label validation, four-sea-route water/air increment, whole-scene sea-route render-budget measurement, and debug-only dungeon/encounter/portal placeholders implemented; Phase 6 frozen-river, iceberg-polygon, and glacier-mask increments implemented. Actual gameplay behavior for those markers, final character assets, full event simulation, 46 metadata-only frozen river records, and remaining Phase 6 work follow up._
+_Status: Phases 0–4 COMPLETE; Phase 5 journey/zone/debug-placeholder, moving-camera label validation, eight-sea-route water/air expansion, whole-scene sea-route render-budget measurement, and debug-only placeholders for every deferred marker/good implemented; Phase 6 frozen-river, iceberg-polygon, glacier-mask, land-route clearance, and snowy-biome icon increments implemented. Actual gameplay behavior for those markers, final character assets, full event simulation, 46 metadata-only frozen river records, and culture-specific final prop variants follow up._
 
 ## 1. Objective
 
@@ -25,7 +25,8 @@ is to make section lookup schema-aware rather than adding more hardcoded indices
 - Resource and market placement from goods, markets, and deals.
 - Authored NPC journeys, patrols, and conflict placement.
 - Explicit registry dispositions and logged deferrals for content whose final models are
-  not available; selected gameplay/debug placeholders only.
+  not available; normal-mode selected gameplay placeholders and debug-only labeled
+  placeholders for every deferred marker and good.
 - Culture/religion/political-region influence where it has a visible effect.
 - Frozen water, ice, sea routes, and remaining route/biome fidelity.
 
@@ -70,10 +71,10 @@ for every Azgaar file.
 
 | data | reference-map count | current use |
 |---|---:|---|
-| markers | 408 | 100 implemented (36 legacy + 64 Phase 3), 308 deferred with logged reasons; 76 POI instances placed after clearance; debug-only placeholders cover 46 dungeon/encounter/portal markers (295 placeholder dispositions in debug mode) |
+| markers | 408 | 100 implemented (36 legacy + 64 Phase 3), 308 deferred in normal mode with logged reasons; 76 POI instances placed after clearance; debug mode reports 308 placeholder dispositions and admits all 308 labeled stationary placeholders |
 | routes | 1,089 | 30 roads, 749 trails, 310 sea routes; sea routes skipped by ground systems |
 | river metadata | 510 | 419 regular, 91 frozen; 45 frozen SVG ribbons use the ice material, 46 metadata-only records deferred |
-| goods definitions | 71 | 14 implemented generic resource nodes, 57 explicit missing-asset deferrals |
+| goods definitions | 71 | 14 implemented generic resource nodes, 57 deferred in normal mode; debug mode reports 57 placeholder dispositions and admits one labeled representative per good (34 market-burg fallbacks for goods without authored cells) |
 | market records | 28 | 28 placed at authored burgs in the settlement global set |
 | trade/deal records | 17,554 | retained; route visualization/full simulation deferred |
 | NPC journeys | 1 with 10 segments | land-agent runtime follows polylines and `Stay` pauses; water/air movement deferred |
@@ -160,17 +161,19 @@ placeholder rendering or labels.
 
 A missing final model must not silently remove an authored record from the world registry
 or placement report. The default production fallback for a deferred static/resource entry
-is an explicit logged deferral, not a visible placeholder. Use simple placeholders only
-for explicitly selected gameplay-critical entities (for example, named journey NPCs) or
-when `ENGINE_AZGAAR_PLACEHOLDERS=1` debug mode is enabled. Do not create default-visible
-placeholders for every unsupported marker, good, resource, or NPC.
+is an explicit logged deferral, not a visible placeholder. Normal gameplay uses simple
+placeholders only for explicitly selected gameplay-critical entities (for example, named
+journey NPCs). When `ENGINE_AZGAAR_PLACEHOLDERS=1` debug mode is enabled, every deferred
+marker and good is represented by a labeled debug placeholder. Unsupported or malformed
+records remain explicit deferrals/unsupported; do not create default-visible placeholders
+for them.
 
 - Every registry entry has a disposition: implemented, deferred, unsupported, or an
   explicitly enabled gameplay/debug placeholder, with a reason where appropriate.
 - When a placeholder is enabled, its label text must include the authored name when
   available and the role/type, with an explicit placeholder marker. For example:
-  `Ser Dafydd of Rhyd — Wandering NPC (placeholder)`, `Pirate (placeholder)`, and
-  `Brigand (placeholder)`.
+  `Ser Dafydd of Rhyd — Wandering NPC (placeholder)`, `Pirate (placeholder)`,
+  `Brigand (placeholder)`, and `Silk — resource (placeholder; market fallback)`.
 - Render labels as screen-space RmlUI text above the placeholder. Use the camera's
   anchored, no-jitter transform (`viewProjectionNoJitterRender`) with an anchor-relative
   position; do not copy the current HUD projection unchanged, because it uses the
@@ -180,8 +183,9 @@ placeholders for every unsupported marker, good, resource, or NPC.
 - Labels follow their placeholder's lifetime and streaming/culling state. Cull
   behind-camera/off-screen labels, fade by distance, and use a deterministic
   visible-label cap with distance/importance priority. Normal gameplay enables placeholders
-  only for selected gameplay-critical categories; all other placeholder rendering and
-  labels are debug-only. Provide a debug toggle for clean screenshots and performance tests.
+  only for selected gameplay-critical categories; debug mode enables them for every deferred
+  marker/good. Rendered-agent and visible-label caps remain eight. Provide a debug toggle
+  for clean screenshots and performance tests.
 - A placeholder must retain its source ID and display metadata so replacing it with a
   final model later does not change placement or label identity.
 
@@ -804,6 +808,30 @@ claimed improvements, and before/after measurements must be recorded below.
   calls / 222 instances / 3,648,929 triangles normal versus 185 / 229 / 3,649,617 debug:
   +7 / +7 / +688 triangles (+0.01885%), below the 10% render budget.
 
+#### Debug placeholder expansion — all deferred markers and goods
+
+The debug-only expansion covers every deferred registry entry, not only the original
+gameplay categories. Normal mode keeps deferred markers/goods deferred. With
+`ENGINE_AZGAAR_PLACEHOLDERS=1`, their dispositions become `placeholder` and stationary
+instances are created through the existing dynamic agent slot. Each deferred marker uses
+its authored position. Each deferred good uses its first valid authored pack cell, or a
+deterministic market-burg fallback when no authored cell exists; fallback labels include
+`market fallback`. Invalid or unplaceable records remain explicit deferrals.
+
+The debug resident cap is 512 (normal cap 24), while the rendered-agent cap, visible-label
+cap, and 512 m streaming radius remain eight/eight/512 m. The shared NPC mesh is reused;
+no new mesh or global instance set is added. Stationary placeholders skip redundant
+per-frame terrain samples.
+
+Final reference-map debug run: 308 marker placeholders and 57 good placeholders accepted,
+including 34 market-burg fallbacks, with zero rejected/no-location entries and 390 total
+residents. `build/c-game/azgaar-map-tests` passes, including normal/debug registry
+coverage for a deferred static marker and good. Hidden debug runs complete without errors;
+a targeted run produced streamed label snapshots for marker source 299. Final parked
+60-frame update averages were 0.041–0.060 ms with 390 residents; the targeted view was
+0.110–0.171 ms. The saved transform database was restored byte-for-byte (SHA-256
+`5caae9fe1d21e64aab29fbb4ce8447c81bcb529fe61162d28a9417fb86cf4aa1`).
+
 ### Phase 6 — environmental completeness and polish (follow-up)
 
 **Goal:** cover the remaining authored environmental and route data after the main
@@ -964,9 +992,159 @@ render comparison with icebergs still enabled.
   in both runs (variance, not a claimed improvement), with zero added triangles
   by construction. The all-ice A/B additionally removes the 23,789 iceberg
   triangles, which is why the mask-only switch is used for this comparison.
-- Remaining Phase 6 work is the 46 metadata-only frozen river records, optional
-  expansion beyond four sea-route agents, additional biome/culture variants,
-  and the final trail/route clearance re-check.
+- Remaining Phase 6 work is the 46 metadata-only frozen river records and
+  culture-specific final prop variants; expansion beyond eight sea-route agents
+  remains optional future work.
+
+#### Phase 6 land-route clearance increment scope and budgets (recorded before implementation)
+
+The final clearance target is the existing 30 roads and 749 trails. Reuse the
+road-corridor spatial index for a roads-plus-trails placement query, while
+keeping roads as the only grade-limited height corridor. POI and house/hut/market
+footprints check their centres and corners; sea routes remain excluded. Trails
+keep their current natural-height decals rather than receiving a new terrain
+corridor. This adds no content or render objects.
+
+Hard caps are zero additional instances, agents, meshes, textures, and draw
+calls; global landmark/settlement and streamed-tile instance counts must not
+increase. Budgets are at most 50 ms added route-index build time, 0.5 s added
+load/screenshot time, 16 MiB peak-RSS delta, and no added rendered triangles
+(the 10% ceiling is therefore not expected to be approached). Before/after
+reference-map counts, hashes, and timings are recorded below.
+
+#### Phase 6 land-route clearance implementation and acceptance results
+
+- `azgaarRoadCorridorBuild` now indexes roads and trails, including isolated
+  authored points, while `azgaarRoadCorridorSample` remains roads-only for
+  height/decal behavior. POI and house/hut/market clearance checks the centre
+  and four footprint corners; sea routes remain excluded.
+- Matched baseline/after reference runs used the same saved transforms:
+  - Route-index build: 17.278 ms before versus 32.112 ms after (+14.834 ms,
+    below the 50 ms ceiling). Landmark generation was 10.072 ms versus
+    10.014 ms (run variance).
+  - Wrapper time/RSS: 8.900 s / 1,614,396 KiB before versus 8.754 s /
+    1,559,832 KiB after. These differences are run variance, not a claimed
+    improvement, and are within the 0.5 s and 16 MiB ceilings.
+  - Settled agents-disabled `PERF`: 2,263 draw calls / 65,244 instances /
+    10,861,266 triangles before versus 2,269 / 65,295 / 10,891,254 after:
+    +6 draw calls, +51 instances, +29,988 triangles (+0.276%). The triangle
+    increase is below the 10% budget. The literal zero-additional-draw-call
+    cap was not met; the user explicitly chose to retain the full clearance
+    fix and record this deviation.
+- Reference placement changed intentionally: landmark hash/count stayed at
+  689 instances but changed from `b16fc801efdb37d1` to `ad2219eaef4a28ff`
+  (POI instances 76 → 75, inns 29 → 28, automatic bridges 552 → 553).
+  Settlement hash/count changed from `c96ebe616b4cf875` / 18,634 to
+  `6c392919f8153c72` / 16,262 as house/hut footprints intersecting trails
+  were rejected; all 28 markets still placed. All 25 streamed-tile instance
+  hashes were identical before and after.
+- `./scripts/build.sh` and `build/c-game/azgaar-map-tests` pass, including
+  trail midpoint/edge, overlapping-road height, sea-route, isolated-point,
+  and footprint regression cases. Final hidden log and clean screenshot
+  `/tmp2/azgaar-clearance-final.jpg` completed without new errors; transform
+  rows were unchanged.
+
+#### Phase 6 snowy-biome icon increment scope and budgets (recorded before implementation)
+
+The reference map's only distinct but currently collapsed biome icon is
+`coniferSnow`: the Taiga biome (ID 9) has 4,455 pack cells using that icon,
+while every other authored icon already has a species mapping. The final
+implementation uses dedicated snow species IDs whose variant rows alias the
+existing conifer near/far/far2 index ranges, bounds, and cull spheres. A
+`PROPS_VARIANT_FLAG_SNOW` material flag makes only tintable canopy parts blue-white
+in both the mesh shader and impostor bake; bark keeps its authored texture. Normal
+and snow icons are separate weighted species when a biome authors both.
+`ENGINE_AZGAAR_SNOW_DISABLED=1` maps the snow icon back to the ordinary conifer for
+an A/B control without changing placement.
+
+Implementation revision after the visual A/B: a tint-only approach was insufficient
+because the green leaf textures remained green. Dedicated snow rows add 24 variant
+metadata rows and up to eight snow impostor atlas variants, but no duplicated vertex
+or index data. Tile instance counts must not increase and no agents are added.
+Separate species ranges can change visible-instance and draw-call totals, and the
+snow atlas variants add cache storage; these are measured deviations rather than
+assumed zero. With that revision approved, budgets are at most 25 ms added scatter
+time/tile, 0.5 s added load/screenshot time, 16 MiB peak-RSS delta, and 10% added
+triangles in a snow view. Before/after reference-map counts, hashes, timings, and
+targeted captures are recorded below.
+
+#### Phase 6 snowy-biome icon implementation and acceptance results
+
+- `./scripts/build.sh` (including shader compilation) and
+  `build/c-game/azgaar-map-tests` pass. The reference Taiga icon is retained as a
+  distinct snow species; disabled mode uses the ordinary conifer path. Snow variant
+  rows share conifer geometry and carry the snow material flag through near, far,
+  far2, and impostor rendering. Disabled mode also skips snow metadata and atlas
+  requests (40 registered variants versus 48 enabled). Targeted captures
+  `/tmp2/azgaar-snow-final-target-on.jpg` and
+  `/tmp2/azgaar-snow-final-target-off.jpg` show white canopies with unchanged brown
+  bark. The impostor log also shows all eight `s37` snow atlas variants ready and
+  the species-39 card tier live, without new runtime errors.
+- The 25-tile reference window contains 1,502 near snow instances in four tiles:
+  `(-3,-10)=327`, `(-3,-11)=331`, `(-4,-10)=578`, and `(-4,-11)=266`. Tile totals
+  are unchanged. Only those four tile hashes change; the other 21 hashes are
+  identical. Final snow hashes are `5a399a7e20ebe40d`, `47bf605d5f8f37f3`,
+  `a1ffe2f481f3e50b`, and `ff02ac7513bfb83f`, respectively. A repeated snow-on
+  run reproduced all 25 tile hashes.
+- Matched original-pose runs with agents disabled measured 10.785747 s / 1,590,192
+  KiB snow-off versus 10.788897 s / 1,594,232 KiB snow-on (+0.003150 s, +3.95 MiB).
+  Scatter averaged 110.396 ms versus 110.480 ms per tile (+0.084 ms), within the
+  25 ms budget. Settled original-pose `PERF` was identical at 2,269 draw calls,
+  65,295 instances, and 10,891,254 triangles.
+- The targeted snow view measured 2,049 draw calls / 58,450 instances / 10,989,438
+  triangles snow-off versus 2,075 / 58,487 / 11,435,738 snow-on: +26 draw calls,
+  +37 visible instances, and +446,300 triangles (+4.061%). The triangle increase is
+  within the 10% budget; the instance and draw-call increases are the explicitly
+  approved separate-species deviation. The eight snow atlas variants occupy
+  13,104,000 bytes of cache data (8 × 1,638,000); the matched peak-RSS delta was
+  +3.95 MiB, within the 16 MiB budget.
+- The saved transform database was restored byte-for-byte after the temporary
+  targeted-camera checks (SHA-256
+  `8e09193909eff75ffd7ae1c9d2f914dc83b7266a8fd4ba3890e9b643e3aa2c52`).
+
+#### Phase 6 sea-route expansion increment scope and budgets (recorded before implementation)
+
+The next increment extends the existing four deterministic sea-route agents to eight
+total agents (four additional), selected in ascending implicit route-index order from
+authored water-cell polylines. At most 64 water-cell candidates are validated; routes
+that cross land, fail path validation, or exceed the candidate/agent caps remain
+explicit deferrals. No air content is invented, and sea routes retain the 8 km/h
+fallback because their route records do not author a speed.
+
+The normal resident-agent cap increases from 20 to 24 and the debug cap from 80 to 84
+so the additional routes do not remove existing journey, patrol, marker, or event
+content. The rendered-agent cap remains eight inside the 512 m streaming radius and
+the visible-label cap remains eight. The existing shared NPC placeholder mesh is
+reused; no per-agent mesh or new global instance set is added.
+
+Budgets are at most four additional resident agents, 1 MiB added mesh/metadata, 16 MiB
+peak-RSS delta, 0.5 s added load/screenshot time (including candidate validation),
+0.25 ms average added agent update time, 5 ms added dynamic upload time, and 10% added
+whole-scene triangles in a sea-route view sample. These are ceilings, not claimed
+improvements; before/after measurements must be recorded in the acceptance results.
+
+#### Phase 6 sea-route expansion implementation and acceptance results
+
+- The reference run examined 11 water-cell candidates and implemented eight routes
+  (784, 801, 804, 813, 824, 828, 834, 836); routes 809, 819, and 830 were rejected
+  for invalid terrain and remain explicit deferrals. Final normal/debug residents are
+  24/74 with caps 24/84; rendered and visible-label caps remain eight.
+- `./scripts/build.sh` and `build/c-game/azgaar-map-tests` pass. Final hidden normal
+  and debug runs complete without new errors. The saved transform database was
+  restored byte-for-byte (SHA-256
+  `96560a12c2091df124769b6aa94d694992e08d3b94ee5938c104034f6ce39ff6`).
+- Matched route-804 wrapper runs measured 10.751318 s / 1,355,696 KiB before versus
+  10.774594 s / 1,367,996 KiB after (+0.023276 s, +12.01 MiB), within the 0.5 s and
+  16 MiB ceilings. Steady 60-frame agent-update averages were 0.1323 ms versus
+  0.1433 ms; 406 dynamic agent uploads averaged 0.0882 ms versus 0.0909 ms with
+  maxima 0.666 ms versus 0.706 ms, below the update/upload ceilings.
+- The matched new-route view (grid cell 30842) settled at 144 draw calls / 233
+  instances / 9,432,236 triangles before versus 146 / 235 / 9,432,468 after:
+  +2 draw calls, +2 instances, and +232 triangles (+0.00246%), below 10%. One shared
+  116-triangle NPC mesh is reused; no new mesh or global instance set was added.
+  The four added routes contain 28 authored points; fixed Agent/segment and
+  route/path payloads total 4,240 bytes before allocator/vector overhead
+  (4 × 600 + 4 × 208 + 28 × 12 + 28 × 24), below the 1 MiB metadata ceiling.
 
 **Acceptance**
 

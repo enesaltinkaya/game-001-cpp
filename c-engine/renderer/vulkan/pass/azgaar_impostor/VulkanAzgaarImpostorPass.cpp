@@ -37,7 +37,8 @@ typedef struct ImpostorBakePush {
     float center[4];        // xyz = variant AABB centre (local space)
     float viewFwdRadius[4]; // xyz = view forward (camera -> pivot), w = radius
     float roughness;
-    float pad[3];
+    u32 flags;              // PROPS_VARIANT_FLAG_* for bake-time materials
+    float pad[2];
 } ImpostorBakePush;
 static_assert(sizeof(ImpostorBakePush) == 112, "ImpostorBakePush must match the shader layout");
 
@@ -925,6 +926,7 @@ static bool impostorBeginGpuBake(ImpostorJob* job) {
             pc.viewFwdRadius[2] = fwd[2];
             pc.viewFwdRadius[3] = radius;
             pc.roughness        = mesh.roughness;
+            pc.flags            = mesh.flags;
             vulkanPush(cmd, &bakePipe, sizeof(pc), &pc);
 
             // Render into the content region inset by the tile padding.

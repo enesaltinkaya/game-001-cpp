@@ -80,7 +80,12 @@ enum AzgaarPropSpecies {
     // Gameplay agents (Phase 5): one shared procedural traveller mesh, instanced
     // by AzgaarAgents through the dynamic global slot.
     AZGAAR_PROP_NPC           = 36,
-    AZGAAR_PROP_COUNT         = 37,
+    // Snow conifers alias the ordinary conifer mesh rows but carry a distinct
+    // material flag so canopies can render as snow without duplicating geometry.
+    AZGAAR_PROP_CONIFER_SNOW     = 37,
+    AZGAAR_PROP_CONIFER_SNOW_FAR = 38,
+    AZGAAR_PROP_CONIFER_SNOW_FAR2 = 39,
+    AZGAAR_PROP_COUNT         = 40,
 };
 
 // Local half-width of the procedural bridge deck, in deck-length units.

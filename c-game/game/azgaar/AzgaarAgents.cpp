@@ -38,6 +38,7 @@ struct Agent {
     u32 priority = 0;
     char label[256] = {};
     bool terrainRejected = false;
+    bool stationary = false;
 };
 
 const AzgaarWorld* g_world = nullptr;
@@ -68,6 +69,14 @@ bool sampleTerrain(double x, double z, float* outY) {
     if (!std::isfinite(y)) return false;
     if (outY) *outY = y;
     return true;
+}
+
+AzgaarJourneyTransportDomain placeholderDomainAt(double x, double z) {
+    float ground = 0.0f;
+    if (!sampleTerrain(x, z, &ground)) return AZGAAR_JOURNEY_TRANSPORT_UNKNOWN;
+    return ground < azgaarSeaLevelMeters(g_world)
+        ? AZGAAR_JOURNEY_TRANSPORT_WATER
+        : AZGAAR_JOURNEY_TRANSPORT_LAND;
 }
 
 AzgaarJourneyTransportDomain firstJourneyDomain(const AzgaarJourney* journey) {
@@ -176,7 +185,8 @@ bool addAgent(const AzgaarJourney* journey,
               u32 priority,
               const char* label,
               bool validatePath,
-              AzgaarJourneyTransportDomain forcedDomain = AZGAAR_JOURNEY_TRANSPORT_UNKNOWN) {
+              AzgaarJourneyTransportDomain forcedDomain = AZGAAR_JOURNEY_TRANSPORT_UNKNOWN,
+              bool stationary = false) {
     if (!g_world || !journey) return false;
     const u32 residentCap = agentResidentCap();
     if (g_agents.size() >= residentCap) {
@@ -194,6 +204,7 @@ bool addAgent(const AzgaarJourney* journey,
     agent.sourceId = sourceId;
     agent.priority = priority;
     agent.forcedDomain = forcedDomain;
+    agent.stationary = stationary;
     std::snprintf(agent.label, sizeof(agent.label), "%s", label);
     if (copyJourney) {
         agent.ownsJourney = true;
@@ -303,8 +314,8 @@ void addZonePatrols() {
 }
 
 void addSeaRoutes() {
-    constexpr u32 candidateCap = 32u;
-    constexpr u32 agentCap = 4u;
+    constexpr u32 candidateCap = 64u;
+    constexpr u32 agentCap = 8u;
     constexpr float fallbackSpeedKmh = 8.0f;
     const u32 routeCount = static_cast<u32>(g_world->routes.size());
     u32 authored = 0u;
@@ -324,6 +335,7 @@ void addSeaRoutes() {
             continue;
         }
         if (!g_world->packDataValid) continue;
+        if (accepted >= agentCap || candidates >= candidateCap) continue;
 
         bool waterCells = true;
         for (const AzgaarRoutePoint& point : route.points) {
@@ -338,7 +350,7 @@ void addSeaRoutes() {
                 break;
             }
         }
-        if (!waterCells || candidates >= candidateCap || accepted >= agentCap) continue;
+        if (!waterCells) continue;
         candidates++;
 
         char routeName[64];
@@ -437,8 +449,8 @@ void addEventMarkers() {
     }
 }
 
-const char* markerRole(AzgaarMarkerKind kind) {
-    switch (kind) {
+const char* markerRole(const AzgaarMarker& marker) {
+    switch (marker.kind) {
         case AZGAAR_MARKER_PIRATE: return "Pirate";
         case AZGAAR_MARKER_BRIGAND: return "Brigand";
         case AZGAAR_MARKER_HILL_MONSTER: return "Hill monster";
@@ -447,70 +459,144 @@ const char* markerRole(AzgaarMarkerKind kind) {
         case AZGAAR_MARKER_DUNGEON: return "Dungeon";
         case AZGAAR_MARKER_ENCOUNTER: return "Random encounter";
         case AZGAAR_MARKER_PORTAL: return "Portal";
-        default: return "Gameplay NPC";
+        default: break;
     }
+    return marker.type.empty() ? "Marker" : marker.type.c_str();
 }
 
-bool isCoreGameplayMarker(AzgaarMarkerKind kind) {
-    return kind == AZGAAR_MARKER_PIRATE || kind == AZGAAR_MARKER_BRIGAND ||
-           kind == AZGAAR_MARKER_HILL_MONSTER || kind == AZGAAR_MARKER_LAKE_MONSTER ||
-           kind == AZGAAR_MARKER_SEA_MONSTER;
-}
-
-bool isExtendedGameplayMarker(AzgaarMarkerKind kind) {
-    return kind == AZGAAR_MARKER_DUNGEON || kind == AZGAAR_MARKER_ENCOUNTER ||
-           kind == AZGAAR_MARKER_PORTAL;
-}
-
-AzgaarJourneyTransportDomain markerDomain(const AzgaarMarker& marker) {
-    if (marker.kind == AZGAAR_MARKER_SEA_MONSTER ||
-        marker.kind == AZGAAR_MARKER_LAKE_MONSTER) {
-        return AZGAAR_JOURNEY_TRANSPORT_WATER;
+bool addStationaryPlaceholder(float mapX,
+                              float mapY,
+                              u32 cell,
+                              u32 sourceId,
+                              u32 priority,
+                              const char* label) {
+    if (!g_world) return false;
+    float wx = 0.0f;
+    float wz = 0.0f;
+    azgaarMapToWorld(g_world, mapX, mapY, &wx, &wz);
+    const AzgaarJourneyTransportDomain domain = placeholderDomainAt(wx, wz);
+    if (domain == AZGAAR_JOURNEY_TRANSPORT_UNKNOWN) {
+        utils::warn("Azgaar agents: placeholder source %u deferred (invalid terrain)", sourceId);
+        return false;
     }
-    if (marker.kind == AZGAAR_MARKER_PIRATE && marker.cell < g_world->packCellCount &&
-        g_world->packCells[marker.cell].height < AZGAAR_SEA_LEVEL_HEIGHT) {
-        return AZGAAR_JOURNEY_TRANSPORT_WATER;
-    }
-    return AZGAAR_JOURNEY_TRANSPORT_LAND;
+
+    AzgaarJourney stationary = {};
+    stationary.id = sourceId;
+    stationary.segments.resize(1u);
+    AzgaarJourneySegment& segment = stationary.segments[0];
+    segment.id = sourceId;
+    std::snprintf(segment.transport, sizeof(segment.transport), "Stay");
+    segment.duration = 1.0f;
+    segment.points.push_back({mapX, mapY, cell});
+    return addAgent(&stationary, true, sourceId, priority, label, false, domain, true);
 }
 
-void addMarkerPlaceholdersFor(bool corePass) {
-    constexpr u32 coreAllocation = 6u;
-    constexpr u32 extendedAllocation = 46u;
-    const u32 allocation = corePass ? coreAllocation : extendedAllocation;
+void addMarkerPlaceholders() {
+    if (!g_debugPlaceholders) return;
     u32 accepted = 0u;
+    u32 rejected = 0u;
     for (const AzgaarMarker& marker : g_world->markers) {
-        if (accepted >= allocation || g_agents.size() >= agentResidentCap()) break;
-        if (corePass ? !isCoreGameplayMarker(marker.kind)
-                     : !isExtendedGameplayMarker(marker.kind)) continue;
-        AzgaarJourney stationary = {};
-        stationary.id = marker.id;
-        stationary.segments.resize(1u);
-        AzgaarJourneySegment& segment = stationary.segments[0];
-        segment.id = marker.id;
-        std::snprintf(segment.transport, sizeof(segment.transport), "Stay");
-        segment.duration = 1.0f;
-        segment.points.push_back({marker.x, marker.y, marker.cell});
-
-        const char* role = markerRole(marker.kind);
+        if (marker.disposition != AZGAAR_MARKER_DISPOSITION_PLACEHOLDER) continue;
+        const char* role = markerRole(marker);
         char label[256];
         if (!marker.name.empty()) {
             std::snprintf(label, sizeof(label), "%s — %s (placeholder)", marker.name.c_str(), role);
         } else {
             std::snprintf(label, sizeof(label), "%s (placeholder)", role);
         }
-        if (addAgent(&stationary, true, marker.id, 3u, label, true, markerDomain(marker))) {
+        if (addStationaryPlaceholder(marker.x, marker.y, marker.cell, marker.id, 3u, label)) {
             accepted++;
+        } else {
+            rejected++;
         }
     }
+    utils::info("Azgaar agents: deferred marker placeholders accepted=%u rejected=%u",
+                accepted,
+                rejected);
 }
 
-void addMarkerPlaceholders() {
+bool goodMarketFallback(const AzgaarGood& good, float* mapX, float* mapY, u32* cell) {
+    if (!g_world || g_world->markets.empty() || g_world->metersPerPixel <= 0.0) return false;
+    const size_t marketIndex = good.id > 0u
+        ? (good.id - 1u) % g_world->markets.size()
+        : 0u;
+    const AzgaarMarket& market = g_world->markets[marketIndex];
+    for (const AzgaarSettlement& settlement : g_world->settlements) {
+        if (settlement.sourceId != market.centerBurgId) continue;
+        if (placeholderDomainAt(settlement.wx, settlement.wz) == AZGAAR_JOURNEY_TRANSPORT_UNKNOWN)
+            return false;
+        *mapX = static_cast<float>(static_cast<double>(g_world->widthPx) * 0.5 -
+                                   static_cast<double>(settlement.wx) / g_world->metersPerPixel);
+        *mapY = static_cast<float>(static_cast<double>(g_world->heightPx) * 0.5 -
+                                   static_cast<double>(settlement.wz) / g_world->metersPerPixel);
+        *cell = 0xFFFFFFFFu;
+        return true;
+    }
+    return false;
+}
+
+void addGoodPlaceholders() {
     if (!g_debugPlaceholders) return;
-    // Preserve the existing NPC debug allocation before adding the new
-    // dungeon/encounter/portal categories; both passes are bounded explicitly.
-    addMarkerPlaceholdersFor(true);
-    addMarkerPlaceholdersFor(false);
+    const u32 invalid = 0xFFFFFFFFu;
+    std::vector<u32> representative(g_world->goods.size(), invalid);
+    for (size_t i = 0u; i < g_world->packCells.size(); ++i) {
+        const AzgaarPackCell& cell = g_world->packCells[i];
+        if (cell.good == 0u) continue;
+        const AzgaarGood* good = azgaarWorldGoodById(g_world, cell.good);
+        if (!good || good->disposition != AZGAAR_GOOD_DISPOSITION_PLACEHOLDER) continue;
+        const size_t goodIndex = static_cast<size_t>(good - g_world->goods.data());
+        if (representative[goodIndex] != invalid) continue;
+        float wx = 0.0f;
+        float wz = 0.0f;
+        azgaarMapToWorld(g_world, cell.x, cell.y, &wx, &wz);
+        if (placeholderDomainAt(wx, wz) == AZGAAR_JOURNEY_TRANSPORT_UNKNOWN) continue;
+        representative[goodIndex] = static_cast<u32>(i);
+    }
+
+    u32 accepted = 0u;
+    u32 rejected = 0u;
+    u32 noLocation = 0u;
+    u32 fallback = 0u;
+    for (size_t i = 0u; i < g_world->goods.size(); ++i) {
+        const AzgaarGood& good = g_world->goods[i];
+        if (good.disposition != AZGAAR_GOOD_DISPOSITION_PLACEHOLDER) continue;
+        float mapX = 0.0f;
+        float mapY = 0.0f;
+        u32 cellId = invalid;
+        bool marketFallback = false;
+        if (representative[i] == invalid) {
+            if (!goodMarketFallback(good, &mapX, &mapY, &cellId)) {
+                noLocation++;
+                utils::warn("Azgaar agents: good %u placeholder deferred (no authored location)",
+                            good.id);
+                continue;
+            }
+            marketFallback = true;
+            fallback++;
+        } else {
+            const AzgaarPackCell& cell = g_world->packCells[representative[i]];
+            mapX = cell.x;
+            mapY = cell.y;
+            cellId = cell.id;
+        }
+        const char* name = good.name[0] ? good.name : "Good";
+        char label[256];
+        if (marketFallback) {
+            std::snprintf(label, sizeof(label), "%s — resource (placeholder; market fallback)", name);
+        } else {
+            std::snprintf(label, sizeof(label), "%s — resource (placeholder)", name);
+        }
+        if (addStationaryPlaceholder(mapX, mapY, cellId, good.id, 4u, label)) {
+            accepted++;
+        } else {
+            rejected++;
+        }
+    }
+    utils::info("Azgaar agents: deferred good placeholders accepted=%u rejected=%u no-location=%u fallback=%u",
+                accepted,
+                rejected,
+                noLocation,
+                fallback);
 }
 
 struct RenderCandidate {
@@ -580,9 +666,10 @@ void AzgaarAgentsSystem::added() {
     addAuthoredJourneys();
     addZonePatrols();
     addSeaRoutes();
-    // Debug marker placeholders take precedence over event markers so the
+    // Debug marker/good placeholders take precedence over event markers so the
     // explicit debug mode cannot be starved by the resident cap.
     addMarkerPlaceholders();
+    addGoodPlaceholders();
     addEventMarkers();
     utils::info("Azgaar agents: resident=%u max=%u rendered-cap=%u stream=%.0fm placeholders=%s",
                 static_cast<u32>(g_agents.size()),
@@ -636,26 +723,28 @@ void AzgaarAgentsSystem::update() {
     candidates.reserve(g_agents.size());
     for (u32 i = 0; i < g_agents.size(); ++i) {
         Agent& agent = g_agents[i];
-        const AzgaarJourney* journey = agentJourney(agent);
-        if (agent.state.valid && !agent.state.finished) {
-            azgaarJourneyAgentAdvance(g_world, journey, deltaSeconds, &agent.state);
-        }
-
-        const AzgaarJourneyTransportDomain domain = agentDomain(agent);
-        float y = 0.0f;
-        if (!sampleDomain(domain, agent.state.x, agent.state.z, &y)) {
-            if (!agent.terrainRejected) {
-                utils::warn("Azgaar agents: source %u left valid terrain for its transport domain; hiding agent",
-                            agent.sourceId);
+        if (!agent.stationary) {
+            const AzgaarJourney* journey = agentJourney(agent);
+            if (agent.state.valid && !agent.state.finished) {
+                azgaarJourneyAgentAdvance(g_world, journey, deltaSeconds, &agent.state);
             }
-            agent.terrainRejected = true;
-            continue;
+
+            const AzgaarJourneyTransportDomain domain = agentDomain(agent);
+            float y = 0.0f;
+            if (!sampleDomain(domain, agent.state.x, agent.state.z, &y)) {
+                if (!agent.terrainRejected) {
+                    utils::warn("Azgaar agents: source %u left valid terrain for its transport domain; hiding agent",
+                                agent.sourceId);
+                }
+                agent.terrainRejected = true;
+                continue;
+            }
+            agent.domain = domain;
+            agent.terrainRejected = false;
+            agent.position[0] = agent.state.x;
+            agent.position[1] = y;
+            agent.position[2] = agent.state.z;
         }
-        agent.domain = domain;
-        agent.terrainRejected = false;
-        agent.position[0] = agent.state.x;
-        agent.position[1] = y;
-        agent.position[2] = agent.state.z;
 
         const double dx = agent.position[0] - cameraX;
         const double dz = agent.position[2] - cameraZ;

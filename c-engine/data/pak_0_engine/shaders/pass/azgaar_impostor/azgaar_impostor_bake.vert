@@ -18,7 +18,7 @@ layout(push_constant) uniform BakePush {
     vec4  center;           // xyz = variant AABB centre (local space)
     vec4  viewFwdRadius;    // xyz = view forward (camera -> pivot), w = capture radius
     float roughness;
-    float pad0;
+    uint flags;
     float pad1;
     float pad2;
 } pc;

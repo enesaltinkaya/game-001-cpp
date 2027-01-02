@@ -91,6 +91,7 @@ static_assert(sizeof(PropInstance) == 60, "PropInstance must be 60 bytes");
 #define PROPS_VARIANT_FLAG_MINERAL_PAGES  (1u << 2)  // crystal pages atlas (non-whole layouts)
 #define PROPS_VARIANT_FLAG_MINERAL_FACETS (1u << 3)  // true crystal facets (not rounded / sawn)
 #define PROPS_VARIANT_FLAG_VERTEX_COLOR   (1u << 4)  // texture * per-vertex colour (nature)
+#define PROPS_VARIANT_FLAG_SNOW           (1u << 5)  // snow-covered conifer canopy
 
 typedef struct PropVariantRange {
     u32   species;
@@ -180,6 +181,7 @@ struct PropsVariantMesh {
     float boundsMin[3] = {};
     float boundsMax[3] = {};
     float roughness = 0.9f;  // 0..1 matte vegetation / mineral roughness
+    u32 flags = 0;           // PROPS_VARIANT_FLAG_* for bake-time materials
 };
 bool vulkanAzgaarPropsGetVariantMesh(u32 species, u32 variant, PropsVariantMesh* out);
 

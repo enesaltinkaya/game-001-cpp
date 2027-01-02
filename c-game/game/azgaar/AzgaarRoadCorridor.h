@@ -12,10 +12,11 @@
 // streaming, so streamed tiles deform shared border vertices identically and
 // never crack.
 
-// Build the corridor from the world's routes (roads only in Phase 1). Safe to
-// call again; clears any previous corridor first. Must be called before
-// settlement building generation, the first terrain tile build and before road
-// decals are placed.
+// Build the corridor and land-route clearance index from the world's routes.
+// Only roads receive grade-limited heights; trails retain their natural decal
+// heights but still participate in placement clearance. Safe to call again;
+// clears any previous index first. Must be called before settlement building
+// generation, the first terrain tile build and before road decals are placed.
 namespace game {
 void azgaarRoadCorridorBuild(const AzgaarWorld* world);
 
@@ -29,4 +30,12 @@ void azgaarRoadCorridorClear(void);
 // edge-blend band, so the corridor joins the surrounding terrain without a lip.
 // naturalY is the unmodified terrain height at the query point.
 bool azgaarRoadCorridorSample(float worldX, float worldZ, float naturalY, float* outHeight);
+
+// Returns true when a point lies in any road or trail clearance capsule. Sea
+// routes are excluded. The capsule includes the route half-width and edge margin.
+bool azgaarLandRouteNear(float worldX, float worldZ);
+
+// Conservative oriented-footprint check using the centre and four corners.
+bool azgaarLandRouteFootprintNear(float worldX, float worldZ, float yaw,
+                                  float halfX, float halfZ);
 }  // namespace game

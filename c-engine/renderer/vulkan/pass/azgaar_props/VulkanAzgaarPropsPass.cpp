@@ -193,12 +193,14 @@ static std::vector<PropVariantRange> variants;
 // ── Impostor card tiers (plans/proctree-impostors.md Phase 2) ───────────────
 // Tree rows whose per-tile instances feed a baked impostor atlas:
 //   27 CONIFER_FAR2   -> atlas baked from 1 CONIFER (near LOD)
+//   39 CONIFER_SNOW_FAR2 -> atlas baked from 37 CONIFER_SNOW
 //   28 DECIDUOUS_FAR2 -> atlas baked from 3 DECIDUOUS
 //    5 ACACIA, 6 PALM, 8 DEAD_TREE -> atlas baked from themselves
 // (keep in sync with impostorAtlasSpecies() in game/azgaar/AzgaarProps.cpp).
 static u32 impostorAtlasSpecies(u32 species) {
     switch (species) {
         case 27: return 1;  // CONIFER_FAR2   -> CONIFER
+        case 39: return 37; // CONIFER_SNOW_FAR2 -> CONIFER_SNOW
         case 28: return 3;  // DECIDUOUS_FAR2 -> DECIDUOUS
         case 5:
         case 6:
@@ -231,9 +233,9 @@ static void refreshRowAtlases(void) {
 // Direct (species, variant) -> variants[] row lookup, rebuilt whenever the
 // table is replaced.  The render loop resolves one row per range; the linear
 // scan this replaces cost ~86 comparisons per range per pass on a props scene
-// with ~1000 ranges.  37 species * 32 variants covers the game's tables
-// (AZGAAR_PROP_COUNT = 37, kTreeVariants = 32).
-static const u32 kPropLookupSpecies = 37;
+// with ~1000 ranges.  40 species * 32 variants covers the game's tables
+// (AZGAAR_PROP_COUNT = 40, kTreeVariants = 32).
+static const u32 kPropLookupSpecies = 40;
 static const u32 kPropLookupVariants = 32;
 static std::vector<i32> variantLookup;
 static void rebuildVariantLookup(void) {
@@ -247,11 +249,13 @@ static void rebuildVariantLookup(void) {
 }
 
 // Card-tier row that covers a near mesh row's variant: the far2 twin of the
-// two-LOD trees (conifer 1 -> 27, deciduous 3 -> 28).  -1 for rows no card
+// two-LOD trees (conifer 1 -> 27, snow conifer 37 -> 39, deciduous 3 -> 28).
+// -1 for rows no card
 // covers (shrubs, single-tier trees).
 static i32 cardRowForNearRow(const PropVariantRange* v) {
     u32 cardSp = 0u;
     if (v->species == 1u) cardSp = 27u;
+    else if (v->species == 37u) cardSp = 39u;
     else if (v->species == 3u) cardSp = 28u;
     else return -1;
     if (cardSp >= kPropLookupSpecies || v->variant >= kPropLookupVariants ||
@@ -1411,6 +1415,7 @@ bool vulkanAzgaarPropsGetVariantMesh(u32 species, u32 variant, PropsVariantMesh*
         out->boundsMax[c] = v->boundsMax[c];
     }
     out->roughness = (v->flags & PROPS_VARIANT_FLAG_MINERAL) ? v->mineralRough : 0.9f;
+    out->flags = v->flags;
     utils::threadUnlock(&uploadLock);
     return true;
 }

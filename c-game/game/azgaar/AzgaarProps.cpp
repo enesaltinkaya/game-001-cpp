@@ -47,6 +47,7 @@ namespace game {
     static bool propsSpeciesIsSolidCollider(u32 sp) {
         switch (sp) {
             case AZGAAR_PROP_CONIFER:
+            case AZGAAR_PROP_CONIFER_SNOW:
             case AZGAAR_PROP_DECIDUOUS:
             case AZGAAR_PROP_ACACIA:
             case AZGAAR_PROP_PALM:
@@ -64,6 +65,7 @@ namespace game {
     static u32 g_mapSeed;                          // map hash only: scatter is stable across loads
     static u32 g_ruralSeed;                        // authored FMG seed + map ID
     static bool g_economicEnabled = true;
+    static bool g_snowEnabled = true;
     static u32 g_treeSeedBase;                     // map hash only: tree variant seeds are cached
     static u32 g_treeVariantLimit = 8;             // variant pool size, capped by kTreeVariants
     static bool g_runtimeTextured[AZGAAR_PROP_COUNT];
@@ -351,6 +353,12 @@ namespace game {
             {"conifer_far", 4.0f, 9.0f, 0.55f, 0.5f, 0.0f, AZGAAR_PROP_CONIFER_FAR2, 0},
         [AZGAAR_PROP_CONIFER_FAR2] =
             {"conifer_far2", 4.0f, 9.0f, 0.55f, 0.5f, 0.0f, AZGAAR_PROP_CONIFER_FAR2, 0},
+        [AZGAAR_PROP_CONIFER_SNOW] =
+            {"conifer_snow", 4.0f, 9.0f, 0.55f, 0.5f, 0.0f, AZGAAR_PROP_CONIFER_SNOW_FAR, 0},
+        [AZGAAR_PROP_CONIFER_SNOW_FAR] =
+            {"conifer_snow_far", 4.0f, 9.0f, 0.55f, 0.5f, 0.0f, AZGAAR_PROP_CONIFER_SNOW_FAR2, 0},
+        [AZGAAR_PROP_CONIFER_SNOW_FAR2] =
+            {"conifer_snow_far2", 4.0f, 9.0f, 0.55f, 0.5f, 0.0f, AZGAAR_PROP_CONIFER_SNOW_FAR2, 0},
         [AZGAAR_PROP_DECIDUOUS] =
             {"deciduous", 5.0f, 12.0f, 0.45f, 0.4f, 0.0f, AZGAAR_PROP_DECIDUOUS_FAR, 0},
         [AZGAAR_PROP_DECIDUOUS_FAR] =
@@ -430,12 +438,16 @@ namespace game {
     // a point by live camera distance. Shrubs use roles 0/4 so their near and
     // far meshes never overlap; trees use 0/1/3.
     static u32 propsLodRole(u32 species) {
-        if (species == AZGAAR_PROP_CONIFER || species == AZGAAR_PROP_DECIDUOUS ||
-            species == AZGAAR_PROP_SHRUB)
+        if (species == AZGAAR_PROP_CONIFER || species == AZGAAR_PROP_CONIFER_SNOW ||
+            species == AZGAAR_PROP_DECIDUOUS || species == AZGAAR_PROP_SHRUB)
             return 0;
-        if (species == AZGAAR_PROP_CONIFER_FAR || species == AZGAAR_PROP_DECIDUOUS_FAR) return 1;
+        if (species == AZGAAR_PROP_CONIFER_FAR || species == AZGAAR_PROP_CONIFER_SNOW_FAR ||
+            species == AZGAAR_PROP_DECIDUOUS_FAR)
+            return 1;
         if (species == AZGAAR_PROP_SHRUB_FAR) return 4;
-        if (species == AZGAAR_PROP_CONIFER_FAR2 || species == AZGAAR_PROP_DECIDUOUS_FAR2) return 3;
+        if (species == AZGAAR_PROP_CONIFER_FAR2 || species == AZGAAR_PROP_CONIFER_SNOW_FAR2 ||
+            species == AZGAAR_PROP_DECIDUOUS_FAR2)
+            return 3;
         return 2;
     }
 
@@ -450,6 +462,8 @@ namespace game {
     static u32 propsImpostorAtlasSpecies(u32 species) {
         switch (species) {
             case AZGAAR_PROP_CONIFER_FAR2:   return AZGAAR_PROP_CONIFER;
+            case AZGAAR_PROP_CONIFER_SNOW_FAR2:
+                return g_snowEnabled ? AZGAAR_PROP_CONIFER_SNOW : NO_IMPOSTOR_SPECIES;
             case AZGAAR_PROP_DECIDUOUS_FAR2: return AZGAAR_PROP_DECIDUOUS;
             case AZGAAR_PROP_ACACIA:         return AZGAAR_PROP_ACACIA;
             case AZGAAR_PROP_PALM:           return AZGAAR_PROP_PALM;
@@ -2931,6 +2945,19 @@ namespace game {
         g_variantCount[AZGAAR_PROP_GRASS_TUFT] = grassValid;
         realCount[AZGAAR_PROP_GRASS_TUFT]     = grassValid;
 
+        // Snow species reuse the ordinary conifer mesh rows. Their variant
+        // counts participate in scatter/LOD grouping, while realCount stays
+        // zero so no duplicate vertices or indices enter the merged buffers.
+        const u32 coniferSpecies[3] = {
+            AZGAAR_PROP_CONIFER, AZGAAR_PROP_CONIFER_FAR, AZGAAR_PROP_CONIFER_FAR2};
+        const u32 snowSpecies[3] = {
+            AZGAAR_PROP_CONIFER_SNOW, AZGAAR_PROP_CONIFER_SNOW_FAR,
+            AZGAAR_PROP_CONIFER_SNOW_FAR2};
+        if (g_snowEnabled) {
+            for (u32 lod = 0; lod < 3; lod++)
+                g_variantCount[snowSpecies[lod]] = g_variantCount[coniferSpecies[lod]];
+        }
+
         u32 totalVerts = 0, totalIdx = 0;
         for (u32 s = 0; s < AZGAAR_PROP_COUNT; s++) {
             const u32 real = realCount[s];
@@ -3039,6 +3066,35 @@ namespace game {
                 vr->flags |= mineralFlags;
                 propsStoreVariantSphere(row, bmin, bmax);
                 row++;
+            }
+        }
+
+        // Append snow metadata rows that alias the corresponding conifer
+        // index ranges, bounds and cull spheres. Only the material flag and
+        // species identity differ; geometry storage is shared.
+        if (g_snowEnabled) {
+            for (u32 lod = 0; lod < 3; lod++) {
+                const u32 sourceSpecies = coniferSpecies[lod];
+                const u32 targetSpecies = snowSpecies[lod];
+                u32 sourceRow = 0;
+                for (u32 s = 0; s < sourceSpecies; s++) sourceRow += realCount[s];
+                for (u32 v = 0; v < realCount[sourceSpecies]; v++) {
+                    const engine::PropVariantRange* source = &outVariants[sourceRow + v];
+                    engine::PropVariantRange* target = &outVariants[row++];
+                    *target = *source;
+                    target->species = targetSpecies;
+                    target->variant = v;
+                    target->flags |= PROPS_VARIANT_FLAG_SNOW;
+                    target->lodRole = propsLodRole(targetSpecies);
+                    target->cullDistance = propsCullDist(targetSpecies);
+                    target->swayFactor = kSpecies[targetSpecies].sway;
+                    target->playerPush = kSpecies[targetSpecies].playerPush;
+                    const u32 targetRow = row - 1u;
+                    g_variantColliderRadius[targetRow] = g_variantColliderRadius[sourceRow + v];
+                    for (u32 c = 0; c < 3; c++)
+                        g_variantSphereC[targetRow * 3u + c] = g_variantSphereC[(sourceRow + v) * 3u + c];
+                    g_variantSphereR[targetRow] = g_variantSphereR[sourceRow + v];
+                }
             }
         }
 
@@ -3647,6 +3703,8 @@ namespace game {
         [AZGAAR_PROP_GRASS_TUFT]    = 0.40f,
         [AZGAAR_PROP_CONIFER]       = 0.008f,
         [AZGAAR_PROP_CONIFER_FAR]   = 0.008f,
+        [AZGAAR_PROP_CONIFER_SNOW]  = 0.008f,
+        [AZGAAR_PROP_CONIFER_SNOW_FAR] = 0.008f,
         [AZGAAR_PROP_DECIDUOUS]     = 0.008f,
         [AZGAAR_PROP_DECIDUOUS_FAR] = 0.008f,
         [AZGAAR_PROP_ACACIA]        = 0.008f,
@@ -3763,7 +3821,8 @@ namespace game {
     // by the biome scatter).
     static const float kMinDist[AZGAAR_PROP_COUNT] = {
         [AZGAAR_PROP_GRASS_TUFT] = 0.5f,     [AZGAAR_PROP_CONIFER] = 5.0f,
-        [AZGAAR_PROP_CONIFER_FAR] = 5.0f,    [AZGAAR_PROP_DECIDUOUS] = 5.0f,
+        [AZGAAR_PROP_CONIFER_FAR] = 5.0f,    [AZGAAR_PROP_CONIFER_SNOW] = 5.0f,
+        [AZGAAR_PROP_CONIFER_SNOW_FAR] = 5.0f, [AZGAAR_PROP_DECIDUOUS] = 5.0f,
         [AZGAAR_PROP_DECIDUOUS_FAR] = 5.0f,  [AZGAAR_PROP_ACACIA] = 5.0f,
         [AZGAAR_PROP_PALM] = 5.0f,           [AZGAAR_PROP_CACTUS] = 2.0f,
         [AZGAAR_PROP_DEAD_TREE] = 4.0f,      [AZGAAR_PROP_REED] = 1.5f,
@@ -3794,7 +3853,8 @@ namespace game {
     // Non-tree species keep the fixed kMinDist floor only (zero canopy factor).
     static const float kCanopyFactor[AZGAAR_PROP_COUNT] = {
         [AZGAAR_PROP_GRASS_TUFT] = 0.0f,     [AZGAAR_PROP_CONIFER] = 0.38f,
-        [AZGAAR_PROP_CONIFER_FAR] = 0.38f,   [AZGAAR_PROP_DECIDUOUS] = 0.38f,
+        [AZGAAR_PROP_CONIFER_FAR] = 0.38f,   [AZGAAR_PROP_CONIFER_SNOW] = 0.38f,
+        [AZGAAR_PROP_CONIFER_SNOW_FAR] = 0.38f, [AZGAAR_PROP_DECIDUOUS] = 0.38f,
         [AZGAAR_PROP_DECIDUOUS_FAR] = 0.38f, [AZGAAR_PROP_ACACIA] = 0.40f,
         [AZGAAR_PROP_PALM] = 0.40f,          [AZGAAR_PROP_CACTUS] = 0.14f,
         [AZGAAR_PROP_DEAD_TREE] = 0.12f,     [AZGAAR_PROP_REED] = 0.0f,
@@ -3822,7 +3882,8 @@ namespace game {
     // radius (not the canopy, so bushes still fill the gaps between trees).
     static const float kSolidFactor[AZGAAR_PROP_COUNT] = {
         [AZGAAR_PROP_GRASS_TUFT] = 0.0f,     [AZGAAR_PROP_CONIFER] = 0.16f,
-        [AZGAAR_PROP_CONIFER_FAR] = 0.16f,   [AZGAAR_PROP_DECIDUOUS] = 0.16f,
+        [AZGAAR_PROP_CONIFER_FAR] = 0.16f,   [AZGAAR_PROP_CONIFER_SNOW] = 0.16f,
+        [AZGAAR_PROP_CONIFER_SNOW_FAR] = 0.16f, [AZGAAR_PROP_DECIDUOUS] = 0.16f,
         [AZGAAR_PROP_DECIDUOUS_FAR] = 0.16f, [AZGAAR_PROP_ACACIA] = 0.16f,
         [AZGAAR_PROP_PALM] = 0.16f,          [AZGAAR_PROP_CACTUS] = 0.35f,
         [AZGAAR_PROP_DEAD_TREE] = 0.16f,     [AZGAAR_PROP_REED] = 0.0f,
@@ -3970,8 +4031,9 @@ namespace game {
     static u32 iconToSpecies(const char* name) {
         if (!name || !name[0]) return (u32)-1;
         if (strcmp(name, "grass") == 0) return AZGAAR_PROP_GRASS_TUFT;
-        if (strcmp(name, "conifer") == 0 || strcmp(name, "coniferSnow") == 0)
-            return AZGAAR_PROP_CONIFER;
+        if (strcmp(name, "conifer") == 0) return AZGAAR_PROP_CONIFER;
+        if (strcmp(name, "coniferSnow") == 0)
+            return g_snowEnabled ? AZGAAR_PROP_CONIFER_SNOW : AZGAAR_PROP_CONIFER;
         if (strcmp(name, "deciduous") == 0) return AZGAAR_PROP_DECIDUOUS;
         if (strcmp(name, "acacia") == 0) return AZGAAR_PROP_ACACIA;
         if (strcmp(name, "palm") == 0) return AZGAAR_PROP_PALM;
@@ -4045,8 +4107,9 @@ namespace game {
             u32 treeW = 0;
             for (u32 s = 0; s < out[b].count; s++) {
                 u32 sp = out[b].species[s];
-                if (sp == AZGAAR_PROP_CONIFER || sp == AZGAAR_PROP_DECIDUOUS ||
-                    sp == AZGAAR_PROP_ACACIA || sp == AZGAAR_PROP_PALM) {
+                if (sp == AZGAAR_PROP_CONIFER || sp == AZGAAR_PROP_CONIFER_SNOW ||
+                    sp == AZGAAR_PROP_DECIDUOUS || sp == AZGAAR_PROP_ACACIA ||
+                    sp == AZGAAR_PROP_PALM) {
                     treeW += out[b].weight[s];
                 }
             }
@@ -4697,6 +4760,9 @@ namespace game {
         [AZGAAR_PROP_CONIFER]        = 800.0f,
         [AZGAAR_PROP_CONIFER_FAR]    = 800.0f,
         [AZGAAR_PROP_CONIFER_FAR2]   = 800.0f,
+        [AZGAAR_PROP_CONIFER_SNOW]   = 800.0f,
+        [AZGAAR_PROP_CONIFER_SNOW_FAR] = 800.0f,
+        [AZGAAR_PROP_CONIFER_SNOW_FAR2] = 800.0f,
         [AZGAAR_PROP_DECIDUOUS]      = 800.0f,
         [AZGAAR_PROP_DECIDUOUS_FAR]  = 800.0f,
         [AZGAAR_PROP_DECIDUOUS_FAR2] = 800.0f,
@@ -6358,12 +6424,13 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             g_economicSites.push_back(site);
         }
 
-        u32 implemented = 0u, deferred = 0u, unsupported = 0u;
+        u32 implemented = 0u, deferred = 0u, unsupported = 0u, placeholder = 0u;
         for (u32 i = 0u; i < world->goods.size(); ++i) {
             const AzgaarGood& good = world->goods[i];
             if (good.disposition == AZGAAR_GOOD_DISPOSITION_IMPLEMENTED) implemented++;
             else if (good.disposition == AZGAAR_GOOD_DISPOSITION_DEFERRED) deferred++;
             else if (good.disposition == AZGAAR_GOOD_DISPOSITION_UNSUPPORTED) unsupported++;
+            else if (good.disposition == AZGAAR_GOOD_DISPOSITION_PLACEHOLDER) placeholder++;
             const u32 species = good.asset == AZGAAR_GOOD_ASSET_MINERAL
                 ? AZGAAR_PROP_MINERAL : AZGAAR_PROP_ROCK;
             const bool assetReady = good.disposition == AZGAAR_GOOD_DISPOSITION_IMPLEMENTED &&
@@ -6381,9 +6448,9 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                         unknownGoodCells);
         }
         utils::info(
-            "azgaarEconomy: goods implemented=%u deferred=%u unsupported=%u resource_sites=%u "
+            "azgaarEconomy: goods implemented=%u deferred=%u unsupported=%u placeholder=%u resource_sites=%u "
             "site_cap_rejected=%u unknown_good_cells=%u",
-            implemented, deferred, unsupported, static_cast<u32>(g_economicSites.size()),
+            implemented, deferred, unsupported, placeholder, static_cast<u32>(g_economicSites.size()),
             siteCapRejected, unknownGoodCells);
     }
 
@@ -6530,6 +6597,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         std::vector<engine::PropInstance> temp(AZGAAR_PROPS_TILE_CAP);
         u32 tempCount                     = 0;
         u32 perSpecies[AZGAAR_PROP_COUNT] = {};
+        u32 snowInstances                 = 0;
         const float* heightsData          = heights.data();
 
         // ── Riparian detail ───────────────────────────────────────────────
@@ -6956,6 +7024,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                     // if that ever changes.  Grass / reed / shrub keep the
                     // flat kSpeciesDensity values above.
                     if (sp == AZGAAR_PROP_CONIFER || sp == AZGAAR_PROP_CONIFER_FAR ||
+                        sp == AZGAAR_PROP_CONIFER_SNOW || sp == AZGAAR_PROP_CONIFER_SNOW_FAR ||
                         sp == AZGAAR_PROP_DECIDUOUS || sp == AZGAAR_PROP_DECIDUOUS_FAR ||
                         sp == AZGAAR_PROP_ACACIA || sp == AZGAAR_PROP_PALM ||
                         sp == AZGAAR_PROP_DEAD_TREE)
@@ -7027,6 +7096,13 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                     if (tempCount < AZGAAR_PROPS_TILE_CAP) {
                         temp[tempCount++] = inst;
                         if (sp < AZGAAR_PROP_COUNT) perSpecies[sp]++;
+                        if (g_propsDebug && sp == AZGAAR_PROP_CONIFER_SNOW &&
+                            snowInstances < 3u) {
+                            utils::info("azgaarProps: tile(%d,%d) snow sample=%u pos=(%.1f,%.1f,%.1f) biome=%u",
+                                        job->tileX, job->tileZ, snowInstances,
+                                        inst.pos[0], inst.pos[1], inst.pos[2], biome);
+                        }
+                        if (sp == AZGAAR_PROP_CONIFER_SNOW) snowInstances++;
                         placedHashInsert(&ph, wx, wz, sp, instScale);
                         // Far LOD tiers: twin instances carrying the coarser
                         // meshes, same transform, and the GPU shows exactly one
@@ -7439,7 +7515,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                                 propsInstanceHash(tile->source->instances.data(), total)),
                             total);
                 utils::info(
-                    "azgaarProps: tile(%d,%d) built %u instances in %.1f KB (species: %u/%u/%u... rural=%u/%u/%u)",
+                    "azgaarProps: tile(%d,%d) built %u instances in %.1f KB (species: %u/%u/%u... snow=%u rural=%u/%u/%u)",
                     job->tileX,
                     job->tileZ,
                     total,
@@ -7447,6 +7523,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                     tile->perSpecies[AZGAAR_PROP_GRASS_TUFT],
                     tile->perSpecies[AZGAAR_PROP_CONIFER],
                     tile->perSpecies[AZGAAR_PROP_DECIDUOUS],
+                    snowInstances,
                     tile->perSpecies[AZGAAR_PROP_FARM],
                     tile->perSpecies[AZGAAR_PROP_CAMP],
                     tile->perSpecies[AZGAAR_PROP_WORKSHOP]);
@@ -7857,6 +7934,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         g_propsDebug    = getenv("ENGINE_AZGAAR_PROPS_DEBUG") != nullptr;
         g_propsDisabled = getenv("ENGINE_AZGAAR_PROPS_DISABLED") != nullptr;
         g_economicEnabled = getenv("ENGINE_AZGAAR_ECONOMIC_DISABLED") == nullptr;
+        g_snowEnabled = getenv("ENGINE_AZGAAR_SNOW_DISABLED") == nullptr;
 
         // Map seed for deterministic scatter (FNV-1a of the map name, same as the
         // heightmap detail seed).
@@ -7934,7 +8012,10 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                 const u32 atlasSp = propsImpostorAtlasSpecies(sp);
                 if (atlasSp == NO_IMPOSTOR_SPECIES) continue;
                 u32 groupIndex = 0, lod = 0;
-                propSpeciesLod(atlasSp, &groupIndex, &lod);
+                const u32 lodSource = atlasSp == AZGAAR_PROP_CONIFER_SNOW
+                                          ? AZGAAR_PROP_CONIFER
+                                          : atlasSp;
+                propSpeciesLod(lodSource, &groupIndex, &lod);
                 const u32 count = g_variantCount[sp];
                 for (u32 v = 0; v < count && v < kImpostorVariantSlots; v++) {
                     i32 def = -1;
@@ -7959,6 +8040,10 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                         const PropSpeciesGroup& group = kSpeciesGroups[groupIndex];
                         u32 bakeSp = propsNearOnlyCards() ? group.species[0]
                                                           : group.species[group.lodCount - 1u];
+                        if (atlasSp == AZGAAR_PROP_CONIFER_SNOW) {
+                            bakeSp = propsNearOnlyCards() ? AZGAAR_PROP_CONIFER_SNOW
+                                                          : AZGAAR_PROP_CONIFER_SNOW_FAR2;
+                        }
                         if (bakeSp >= AZGAAR_PROP_COUNT || v >= g_variantCount[bakeSp]) {
                             bakeSp = atlasSp;
                         }

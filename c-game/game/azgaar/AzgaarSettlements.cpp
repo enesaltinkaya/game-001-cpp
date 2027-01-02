@@ -258,19 +258,11 @@ static void settPush(engine::PropInstance* temp, u32 cap, u32* w,
         return;
     }
     scale *= settHeightScale(s);
-    // Keep houses, huts, and market stalls off the road corridor. The corridor
-    // includes the road edge blend, providing clearance for the footprint.
+    // Keep houses, huts, and market stalls off roads and trails. Use the
+    // roof/canopy footprint, including eaves, rather than just the centre.
+    // Trails keep natural decal heights and do not join the road-only corridor.
     if (species == AZGAAR_PROP_HOUSE || species == AZGAAR_PROP_HUT ||
         species == AZGAAR_PROP_MARKET) {
-        float roadY;
-        if (azgaarRoadCorridorSample(x, z, y, &roadY)) {
-            reject(SETT_REJECT_ROAD);
-            return;
-        }
-
-        // Use the roof/canopy footprint, including eaves, rather than just the centre.
-        // Bridges are generated after the plateau is prepared but before the
-        // building clusters are uploaded.
         float halfX, halfZ;
         if (species == AZGAAR_PROP_MARKET) {
             halfX = 0.62f * scale;
@@ -279,6 +271,13 @@ static void settPush(engine::PropInstance* temp, u32 cap, u32* w,
             halfX = (species == AZGAAR_PROP_HOUSE ? 0.55f : 0.42f) * scale;
             halfZ = (species == AZGAAR_PROP_HOUSE ? 0.48f : 0.42f) * scale;
         }
+        if (azgaarLandRouteFootprintNear(x, z, yaw, halfX, halfZ)) {
+            reject(SETT_REJECT_ROAD);
+            return;
+        }
+
+        // Bridges are generated after the plateau is prepared but before the
+        // building clusters are uploaded.
         if (azgaarLandmarksBridgeFootprintOverlap(x, z, yaw, halfX, halfZ)) {
             reject(SETT_REJECT_BRIDGE);
             return;

@@ -348,6 +348,13 @@ void main() {
             // non-tintable parts keep their baked vertex color.
             albedo = mix(inVertColor, inColor, tintable);
         }
+        if ((pc.flags & 32u) != 0u && tintable > 0.5) {
+            // Snow species share conifer geometry, but only tintable canopy
+            // parts become blue-white; bark keeps its authored appearance.
+            float lum = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+            vec3 snow = vec3(0.88, 0.93, 1.0) * (0.80 + 0.20 * lum);
+            albedo = mix(albedo, snow, 0.90);
+        }
 
         N = normalize(inNormal);
         // The props pipe renders double-sided (noCull), so back faces must
@@ -406,7 +413,7 @@ void main() {
         tintable > 0.5 &&
         (inSpecies == 1u || inSpecies == 2u || inSpecies == 3u || inSpecies == 4u ||
          inSpecies == 5u || inSpecies == 8u || inSpecies == 27u || inSpecies == 28u ||
-         inSpecies == 31u);
+         inSpecies == 31u || inSpecies == 37u || inSpecies == 38u || inSpecies == 39u);
     vec3 Nlight =
         isImpostor
             ? N
@@ -442,7 +449,8 @@ void main() {
     // Tuned against the reference screenshot; see plans/eztree-port.md §9.
     bool   isCanopy       = (inSpecies >= 1u && inSpecies <= 6u) || inSpecies == 10u ||
                             inSpecies == 29u ||  // shrub far LOD
-                            inSpecies == 27u || inSpecies == 28u;  // far2 LOD tiers
+                            inSpecies == 27u || inSpecies == 28u ||  // far2 LOD tiers
+                            (inSpecies >= 37u && inSpecies <= 39u);  // snow conifer LODs
     // Restores the sun the norm-division costs, then scaled down from 2.1 to
     // 1.4 because tintable leaf cards now relight with the unflipped sky-facing
     // normal on both faces (same as the impostor bake), which recovers the

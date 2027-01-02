@@ -239,8 +239,6 @@ static int landPoiTerrainRejection(const AzgaarWorld* world,
     const float seaLevel = azgaarSeaLevelMeters(world);
     if (y < seaLevel) y = seaLevel;
     if (azgaarRiverCarveDepth(world, x, z) > 0.04f) return LAND_POI_REJECT_RIVER;
-    float roadY;
-    if (azgaarRoadCorridorSample(x, z, y, &roadY)) return LAND_POI_REJECT_ROAD;
     *outY = y;
     return -1;
 }
@@ -257,6 +255,7 @@ static int landPoiCanPlace(const AzgaarWorld* world,
 
     int rejection = landPoiTerrainRejection(world, groundAt, ud, x, z, outY);
     if (rejection >= 0) return rejection;
+    if (azgaarLandRouteFootprintNear(x, z, yaw, halfX, halfZ)) return LAND_POI_REJECT_ROAD;
     const float centerY = *outY;
     const float c = cosf(yaw), s = sinf(yaw);
     const float lx[4] = {halfX, -halfX, halfX, -halfX};

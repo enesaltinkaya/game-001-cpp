@@ -13,6 +13,11 @@
 namespace game {
 static void azgaarHexToRgb(const char* hex, float out[3]);
 
+static bool azgaarDebugPlaceholdersEnabled() {
+    const char* enabled = getenv("ENGINE_AZGAAR_PLACEHOLDERS");
+    return enabled && atoi(enabled) != 0;
+}
+
 static const char* azgaarRecordData(const AzgaarMapRecord* record, u32* outLen) {
     if (!record || record->size == 0u) {
         *outLen = 0u;
@@ -1093,16 +1098,16 @@ static const AzgaarMarkerTypeDef kMarkerTypeDefs[] = {
     {"pirates", "pirate", AZGAAR_MARKER_PIRATE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final character model deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
     {"portals", "portal", AZGAAR_MARKER_PORTAL, AZGAAR_MARKER_DISPOSITION_DEFERRED, "gameplay behavior is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
     {"sea-monsters", "sea-monster", AZGAAR_MARKER_SEA_MONSTER, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final character model deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
-    {"canoes", "canoe", AZGAAR_MARKER_CANOE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
-    {"customs-houses", "customs-house", AZGAAR_MARKER_CUSTOMS_HOUSE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
-    {"dances", "dance", AZGAAR_MARKER_DANCE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
-    {"disturbed-burials", "disturbed-burial", AZGAAR_MARKER_DISTURBED_BURIAL, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
-    {"jousts", "joust", AZGAAR_MARKER_JOUST, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
-    {"migration", "migration", AZGAAR_MARKER_MIGRATION, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
-    {"mirage", "mirage", AZGAAR_MARKER_MIRAGE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
-    {"necropolises", "necropolis", AZGAAR_MARKER_NECROPOLIS, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
-    {"party", "party", AZGAAR_MARKER_PARTY, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
-    {"rifts", "rift", AZGAAR_MARKER_RIFT, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
+    {"canoes", "canoe", AZGAAR_MARKER_CANOE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"customs-houses", "customs-house", AZGAAR_MARKER_CUSTOMS_HOUSE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"dances", "dance", AZGAAR_MARKER_DANCE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"disturbed-burials", "disturbed-burial", AZGAAR_MARKER_DISTURBED_BURIAL, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"jousts", "joust", AZGAAR_MARKER_JOUST, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"migration", "migration", AZGAAR_MARKER_MIGRATION, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"mirage", "mirage", AZGAAR_MARKER_MIRAGE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"necropolises", "necropolis", AZGAAR_MARKER_NECROPOLIS, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"party", "party", AZGAAR_MARKER_PARTY, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"rifts", "rift", AZGAAR_MARKER_RIFT, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
 };
 
 static const AzgaarMarkerTypeDef* findMarkerTypeDef(const char* type) {
@@ -1113,17 +1118,10 @@ static const AzgaarMarkerTypeDef* findMarkerTypeDef(const char* type) {
     return nullptr;
 }
 
-static bool markerKindHasDebugPlaceholder(AzgaarMarkerKind kind) {
-    return kind == AZGAAR_MARKER_BRIGAND || kind == AZGAAR_MARKER_PIRATE ||
-           kind == AZGAAR_MARKER_HILL_MONSTER || kind == AZGAAR_MARKER_LAKE_MONSTER ||
-           kind == AZGAAR_MARKER_SEA_MONSTER || kind == AZGAAR_MARKER_DUNGEON ||
-           kind == AZGAAR_MARKER_ENCOUNTER || kind == AZGAAR_MARKER_PORTAL;
-}
-
 static AzgaarMarkerDisposition effectiveMarkerDisposition(const AzgaarMarkerTypeDef* def) {
     if (!def) return AZGAAR_MARKER_DISPOSITION_UNSUPPORTED;
-    const char* enabled = getenv("ENGINE_AZGAAR_PLACEHOLDERS");
-    if (enabled && atoi(enabled) != 0 && markerKindHasDebugPlaceholder(def->kind)) {
+    if (azgaarDebugPlaceholdersEnabled() &&
+        def->disposition == AZGAAR_MARKER_DISPOSITION_DEFERRED) {
         return AZGAAR_MARKER_DISPOSITION_PLACEHOLDER;
     }
     return def->disposition;
@@ -2197,7 +2195,9 @@ static void azgaarPackParseGoodsArray(AzgaarWorld* world, json_t* goods) {
         if (good.asset != AZGAAR_GOOD_ASSET_NONE) {
             good.disposition = AZGAAR_GOOD_DISPOSITION_IMPLEMENTED;
         } else {
-            good.disposition = AZGAAR_GOOD_DISPOSITION_DEFERRED;
+            good.disposition = azgaarDebugPlaceholdersEnabled()
+                ? AZGAAR_GOOD_DISPOSITION_PLACEHOLDER
+                : AZGAAR_GOOD_DISPOSITION_DEFERRED;
             snprintf(good.dispositionReason, sizeof(good.dispositionReason),
                      "no Phase 4 resource-node asset");
         }

@@ -4,6 +4,7 @@
 #include "azgaar/AzgaarWorld.h"
 #include "azgaar/AzgaarJourney.h"
 #include "azgaar/AzgaarIce.h"
+#include "azgaar/AzgaarRoadCorridor.h"
 
 #include <jansson.h>
 #include <cstdarg>
@@ -550,7 +551,8 @@ bool testGameplayMarkerPlaceholderRegistry() {
     setPopulationParser(true);
     setPlaceholders(false);
     std::vector<std::string> records = completeSyntheticRecords();
-    records[35] = R"([{"i":1,"type":"dungeons","name":"Test Dungeon","x":5,"y":5,"cell":0},{"i":2,"type":"encounters","name":"Test Encounter","x":15,"y":15,"cell":1},{"i":3,"type":"portals","name":"Test Portal","x":25,"y":25,"cell":2},{"i":4,"type":"brigands","name":"Test Brigand","x":35,"y":35,"cell":0}])";
+    records[1] = R"({"units":{"distance":{"scale":1,"unit":"px"},"height":{"unit":"m","exponent":1}},"lore":{"name":"Synthetic"},"graph":{"sampling":"square","jitter":0.9},"goods":[{"i":1,"name":"Stone","distribution":"rock"},{"i":2,"name":"Bronze","distribution":""}]})";
+    records[35] = R"([{"i":1,"type":"dungeons","name":"Test Dungeon","x":5,"y":5,"cell":0},{"i":2,"type":"encounters","name":"Test Encounter","x":15,"y":15,"cell":1},{"i":3,"type":"portals","name":"Test Portal","x":25,"y":25,"cell":2},{"i":4,"type":"brigands","name":"Test Brigand","x":35,"y":35,"cell":0},{"i":5,"type":"canoes","name":"Test Canoe","x":45,"y":45,"cell":0}])";
     const std::string path = writeFixture("gameplay-marker-placeholders", records);
 
     setPlaceholders(true);
@@ -558,11 +560,15 @@ bool testGameplayMarkerPlaceholderRegistry() {
     const bool debugLoaded = game::azgaarWorldLoad(&debugWorld, path.c_str());
     ok &= check(debugLoaded, "full loader accepts debug gameplay-marker placeholders");
     if (debugLoaded) {
-        ok &= check(debugWorld.markers.size() == 4u, "debug gameplay-marker fixture count");
+        ok &= check(debugWorld.markers.size() == 5u, "debug marker fixture count");
         for (const game::AzgaarMarker& marker : debugWorld.markers) {
             ok &= check(marker.disposition == game::AZGAAR_MARKER_DISPOSITION_PLACEHOLDER,
-                        "debug gameplay markers have explicit placeholder dispositions");
+                        "debug deferred markers have explicit placeholder dispositions");
         }
+        ok &= check(debugWorld.goods.size() == 2u &&
+                        debugWorld.goods[0].disposition == game::AZGAAR_GOOD_DISPOSITION_IMPLEMENTED &&
+                        debugWorld.goods[1].disposition == game::AZGAAR_GOOD_DISPOSITION_PLACEHOLDER,
+                    "debug deferred goods have explicit placeholder dispositions");
     }
     game::azgaarWorldDestroy(&debugWorld);
 
@@ -571,11 +577,15 @@ bool testGameplayMarkerPlaceholderRegistry() {
     const bool normalLoaded = game::azgaarWorldLoad(&normalWorld, path.c_str());
     ok &= check(normalLoaded, "full loader keeps normal gameplay markers deferred");
     if (normalLoaded) {
-        ok &= check(normalWorld.markers.size() == 4u, "normal gameplay-marker fixture count");
+        ok &= check(normalWorld.markers.size() == 5u, "normal marker fixture count");
         for (const game::AzgaarMarker& marker : normalWorld.markers) {
             ok &= check(marker.disposition == game::AZGAAR_MARKER_DISPOSITION_DEFERRED,
-                        "normal gameplay markers remain deferred");
+                        "normal deferred markers remain deferred");
         }
+        ok &= check(normalWorld.goods.size() == 2u &&
+                        normalWorld.goods[0].disposition == game::AZGAAR_GOOD_DISPOSITION_IMPLEMENTED &&
+                        normalWorld.goods[1].disposition == game::AZGAAR_GOOD_DISPOSITION_DEFERRED,
+                    "normal deferred goods remain deferred");
     }
     game::azgaarWorldDestroy(&normalWorld);
     std::remove(path.c_str());
@@ -1085,6 +1095,64 @@ bool testFullLoaderReferences(const std::string& mapDir) {
     return ok;
 }
 
+bool testLandRouteClearance() {
+    bool ok = true;
+    game::AzgaarWorld world = {};
+    world.widthPx = 200.0;
+    world.heightPx = 200.0;
+    world.metersPerPixel = 1.0;
+    world.heightExponent = 1.0;
+    world.cells.resize(1u);
+    world.cellCount = 1u;
+    world.cells[0].x = 100.0f;
+    world.cells[0].y = 100.0f;
+    world.cells[0].height = 30.0f;
+
+    auto makeRoute = [](game::AzgaarRouteGroup group, float ax, float az,
+                        float bx, float bz) {
+        game::AzgaarRoute route = {};
+        route.group = group;
+        route.pointCount = 2u;
+        route.points.resize(2u);
+        route.points[0] = {100.0f - ax, 100.0f - az, 0u};
+        route.points[1] = {100.0f - bx, 100.0f - bz, 0u};
+        return route;
+    };
+    world.routes.push_back(makeRoute(game::AZGAAR_ROUTE_TRAIL, -50.0f, 0.0f, 50.0f, 0.0f));
+    world.routes.push_back(makeRoute(game::AZGAAR_ROUTE_TRAIL, -50.0f, 100.0f, 50.0f, 100.0f));
+    world.routes.push_back(makeRoute(game::AZGAAR_ROUTE_ROAD, -50.0f, 100.0f, 50.0f, 100.0f));
+    world.routes.push_back(makeRoute(game::AZGAAR_ROUTE_SEAROUTE, -50.0f, -100.0f, 50.0f, -100.0f));
+    game::AzgaarRoute isolatedTrail = makeRoute(game::AZGAAR_ROUTE_TRAIL, 0.0f, 50.0f, 0.0f, 50.0f);
+    isolatedTrail.pointCount = 1u;
+    isolatedTrail.points.resize(1u);
+    world.routes.push_back(isolatedTrail);
+    world.routeCount = static_cast<u32>(world.routes.size());
+    game::azgaarRoadCorridorBuild(&world);
+
+    ok &= check(game::azgaarLandRouteNear(0.0f, 0.0f),
+                "trail clearance covers the segment midpoint between authored points");
+    ok &= check(game::azgaarLandRouteNear(0.0f, 7.5f) &&
+                    !game::azgaarLandRouteNear(0.0f, 8.5f),
+                "trail clearance uses its half-width plus edge margin");
+    float roadY = 123.0f;
+    ok &= check(!game::azgaarRoadCorridorSample(0.0f, 0.0f, 0.0f, &roadY),
+                "trail clearance does not join the roads-only height corridor");
+    ok &= check(game::azgaarRoadCorridorSample(0.0f, 100.0f, 0.0f, &roadY) && roadY > 1.0f,
+                "road height corridor remains available and ignores overlapping trails");
+    ok &= check(!game::azgaarLandRouteNear(0.0f, -100.0f),
+                "sea routes do not create ground clearance");
+    ok &= check(game::azgaarLandRouteNear(0.0f, 50.0f),
+                "isolated authored trail points retain clearance");
+    ok &= check(!game::azgaarLandRouteNear(0.0f, 11.0f) &&
+                    game::azgaarLandRouteFootprintNear(0.0f, 11.0f, 0.0f, 2.0f, 3.0f),
+                "footprint clearance rejects a corner overlap with an outside centre");
+    ok &= check(!game::azgaarLandRouteFootprintNear(0.0f, 12.0f, 0.0f, 2.0f, 3.0f),
+                "footprint clearance accepts a disjoint footprint");
+
+    game::azgaarRoadCorridorClear();
+    return ok;
+}
+
 bool testJourneyAgents() {
     bool ok = true;
     game::AzgaarWorld world = {};
@@ -1210,6 +1278,7 @@ int main() {
     ok &= testGameplayMarkerPlaceholderRegistry();
     ok &= testFullLoaderReferences(mapDir);
     ok &= testRuralQueries();
+    ok &= testLandRouteClearance();
     ok &= testJourneyAgents();
     if (ok) std::puts("Azgaar map tests passed");
     return ok ? 0 : 1;

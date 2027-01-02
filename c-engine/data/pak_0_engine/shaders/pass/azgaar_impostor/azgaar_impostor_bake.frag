@@ -22,7 +22,7 @@ layout(push_constant) uniform BakePush {
     vec4  center;
     vec4  viewFwdRadius;
     float roughness;
-    float pad0;
+    uint flags;
     float pad1;
     float pad2;
 } pc;
@@ -60,6 +60,13 @@ void main() {
     // keep the outward flip.
     const float tintable =
         step(0.99, min(inVertColor.r, min(inVertColor.g, inVertColor.b)));
+    if ((pc.flags & 32u) != 0u && tintable > 0.5) {
+        // Keep bark unchanged, but replace green foliage with a blue-white
+        // snow albedo while retaining a little authored texture variation.
+        float lum = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+        vec3 snow = vec3(0.88, 0.93, 1.0) * (0.80 + 0.20 * lum);
+        albedo = mix(albedo, snow, 0.90);
+    }
     vec3 N = normalize(inNormal);
     if (tintable < 0.5 && !gl_FrontFacing) N = -N;
 

@@ -1,4 +1,5 @@
 #include "azgaar/AzgaarRoadCorridor.h"
+#include "cglm/git/include/cglm/cglm.h"
 #include <math.h>
 #include <float.h>
 
@@ -19,9 +20,10 @@ namespace game {
 struct RoadSeg {
     float ax, az;     // world-space endpoint A (XZ)
     float bx, bz;     // world-space endpoint B (XZ)
-    float ha;         // grade-limited height at A (meters)
-    float hb;         // grade-limited height at B (meters)
+    float ha;         // grade-limited height at A (meters; roads only)
+    float hb;         // grade-limited height at B (meters; roads only)
     float halfWidth;  // corridor half-width for this segment (meters)
+    bool  road;       // false for trails, which have no height corridor
 };
 
 struct RoadCorridorGrid {
@@ -163,30 +165,41 @@ static void buildGrid(void) {
 
 void azgaarRoadCorridorBuild(const AzgaarWorld* world) {
     azgaarRoadCorridorClear();
+    const double buildStart = utils::nanos();
     if (!world || world->routes.empty() || world->routeCount == 0u) return;
 
     const float maxGrade = tanf(glm_rad(AZGAAR_ROAD_MAX_GRADE_DEG));
+    u32 roadSegments = 0u, trailSegments = 0u;
 
     for (u32 r = 0u; r < world->routeCount; ++r) {
         const AzgaarRoute* route = &world->routes[r];
-        if (route->group != AZGAAR_ROUTE_ROAD) continue;   // Phase 1: roads only
-        if (route->pointCount < 2u) continue;
+        if (route->group == AZGAAR_ROUTE_SEAROUTE || route->pointCount == 0u) continue;
 
+        const bool road = route->group == AZGAAR_ROUTE_ROAD;
         u32 n = route->pointCount;
-        std::vector<float> H(n);
-        for (u32 i = 0u; i < n; ++i) H[i] = controlHeightMeters(world, &route->points[i]);
-        gradeLimitRoute(world, route, H.data(), maxGrade);
+        std::vector<float> H;
+        if (road) {
+            H.resize(n);
+            for (u32 i = 0u; i < n; ++i) H[i] = controlHeightMeters(world, &route->points[i]);
+            gradeLimitRoute(world, route, H.data(), maxGrade);
+        }
 
-        const float hw = AZGAAR_ROAD_CORRIDOR_HALF_WIDTH_ROAD;
-        for (u32 i = 0u; i + 1u < n; ++i) {
+        const float hw = road ? AZGAAR_ROAD_CORRIDOR_HALF_WIDTH_ROAD
+                              : AZGAAR_ROAD_CORRIDOR_HALF_WIDTH_TRAIL;
+        const u32 segmentCount = n > 1u ? n - 1u : 1u;
+        for (u32 i = 0u; i < segmentCount; ++i) {
+            const u32 next = n > 1u ? i + 1u : i;
             float ax, az, bx, bz;
             azgaarMapToWorld(world, route->points[i].x, route->points[i].y, &ax, &az);
-            azgaarMapToWorld(world, route->points[i + 1u].x, route->points[i + 1u].y, &bx, &bz);
+            azgaarMapToWorld(world, route->points[next].x, route->points[next].y, &bx, &bz);
             RoadSeg s = {
                 .ax = ax, .az = az, .bx = bx, .bz = bz,
-                .ha = H[i], .hb = H[i + 1u], .halfWidth = hw,
+                .ha = road ? H[i] : 0.0f, .hb = road ? H[next] : 0.0f,
+                .halfWidth = hw, .road = road,
             };
             g_segs.push_back(s);
+            if (road) ++roadSegments;
+            else ++trailSegments;
         }
     }
 
@@ -197,8 +210,9 @@ void azgaarRoadCorridorBuild(const AzgaarWorld* world) {
 
     buildGrid();
     g_built = true;
-    utils::info("azgaarRoadCorridor: built %u road segments, max grade %.0f deg, grid %ux%u",
-         static_cast<u32>(static_cast<i32>(g_segs.size())), AZGAAR_ROAD_MAX_GRADE_DEG, g_grid.cols, g_grid.rows);
+    utils::info("azgaarRoadCorridor: built %u land-route segments (%u roads, %u trails) in %.3f ms, max road grade %.0f deg, grid %ux%u",
+         static_cast<u32>(static_cast<i32>(g_segs.size())), roadSegments, trailSegments,
+         (utils::nanos() - buildStart) / 1e6, AZGAAR_ROAD_MAX_GRADE_DEG, g_grid.cols, g_grid.rows);
 }
 
 void azgaarRoadCorridorClear(void) {
@@ -207,8 +221,9 @@ void azgaarRoadCorridorClear(void) {
     g_built = false;
 }
 
-bool azgaarRoadCorridorSample(float worldX, float worldZ, float naturalY, float* outHeight) {
-    if (!g_built || !outHeight || static_cast<i32>(g_segs.size()) == 0u) return false;
+static bool landRouteSample(float worldX, float worldZ, float naturalY,
+                            float* outHeight, bool roadsOnly) {
+    if (!g_built || (roadsOnly && !outHeight) || g_segs.empty()) return false;
 
     i32 bx = static_cast<i32>(floorf((worldX - g_grid.originX) * g_grid.invSize));
     i32 bz = static_cast<i32>(floorf((worldZ - g_grid.originZ) * g_grid.invSize));
@@ -225,6 +240,7 @@ bool azgaarRoadCorridorSample(float worldX, float worldZ, float naturalY, float*
 
     for (u32 k = s0; k < s1; ++k) {
         const RoadSeg* s = &g_segs[g_grid.bucketSegs[k]];
+        if (roadsOnly && !s->road) continue;
         float ex   = s->bx - s->ax;
         float ez   = s->bz - s->az;
         float len2 = ex * ex + ez * ez;
@@ -249,6 +265,7 @@ bool azgaarRoadCorridorSample(float worldX, float worldZ, float naturalY, float*
         }
     }
     if (!found) return false;
+    if (!outHeight) return true;
 
     float y;
     if (bestDist <= bestHalf) {
@@ -259,5 +276,27 @@ bool azgaarRoadCorridorSample(float worldX, float worldZ, float naturalY, float*
     }
     *outHeight = y;
     return true;
+}
+
+bool azgaarRoadCorridorSample(float worldX, float worldZ, float naturalY, float* outHeight) {
+    return landRouteSample(worldX, worldZ, naturalY, outHeight, true);
+}
+
+bool azgaarLandRouteNear(float worldX, float worldZ) {
+    return landRouteSample(worldX, worldZ, 0.0f, nullptr, false);
+}
+
+bool azgaarLandRouteFootprintNear(float worldX, float worldZ, float yaw,
+                                  float halfX, float halfZ) {
+    if (azgaarLandRouteNear(worldX, worldZ)) return true;
+    const float c = cosf(yaw), s = sinf(yaw);
+    const float lx[4] = {halfX, -halfX, halfX, -halfX};
+    const float lz[4] = {halfZ, halfZ, -halfZ, -halfZ};
+    for (u32 k = 0u; k < 4u; ++k) {
+        const float px = worldX + c * lx[k] + s * lz[k];
+        const float pz = worldZ - s * lx[k] + c * lz[k];
+        if (azgaarLandRouteNear(px, pz)) return true;
+    }
+    return false;
 }
 }  // namespace game
