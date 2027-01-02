@@ -50,6 +50,8 @@ static struct {
     float groundPitch;
     float groundYaw;
     vec3 groundOffset;
+    vec3 lastSafeOffset;
+    bool hasLastSafeOffset;
 } tpCam;
 
 void thirdPersonCameraInit(void) {
@@ -64,6 +66,8 @@ void thirdPersonCameraInit(void) {
     tpCam.groundPitch    = 0.0f;
     tpCam.groundYaw      = 0.0f;
     glm_vec3_zero(tpCam.groundOffset);
+    glm_vec3_zero(tpCam.lastSafeOffset);
+    tpCam.hasLastSafeOffset = false;
     tpCam.moving         = false;
     tpCam.anyDrag        = false;
     tpCam.mouseY         = 0.0f;
@@ -79,6 +83,7 @@ void thirdPersonCameraSetTarget(engine::Scene* scene, u32 entityId) {
     tpCam.groundLocked   = false;
     tpCam.skyPitchOffset = 0.0f;
     tpCam.smoothDist     = -1.0f;
+    tpCam.hasLastSafeOffset = false;
 }
 
 void thirdPersonCameraHandleInput(float dx, float dy) {
@@ -160,9 +165,7 @@ static bool tpCameraGroundHeightAt(const vec3 pos, const vec3 playerPos, float* 
     return true;
 }
 
-static bool tpCameraHitIsGround(const vec3 hit, const vec3 rayDir) {
-    if (rayDir[1] >= -0.001f) return false;
-
+static bool tpCameraHitIsGround(const vec3 hit) {
     engine::HeightmapTerrain* terrain = engine::heightmapTerrainGetActive();
     if (terrain && terrain->initialized) {
         const float groundY =
@@ -276,6 +279,7 @@ void thirdPersonCameraUpdate(void) {
     } else {
         // ── Collision raycast (sphere approximation) ───────────────────────
         bool groundCollision = false;
+        bool currentSafe = false;
         {
             const float cameraRadius = tpCameraRadius;
 
@@ -305,7 +309,6 @@ void thirdPersonCameraUpdate(void) {
 
                 float closestDist = mainLen;
                 vec3 closestHit = {};
-                vec3 closestRayDir = {};
                 bool haveHit = false;
 
                 for (int i = 0; i < 5; i++) {
@@ -324,14 +327,12 @@ void thirdPersonCameraUpdate(void) {
                         if (projected < closestDist) {
                             closestDist = projected;
                             glm_vec3_copy(hit, closestHit);
-                            glm_vec3_copy(rayDir, closestRayDir);
                             haveHit = true;
                         }
                     }
                 }
 
-                groundCollision =
-                    haveHit && tpCameraHitIsGround(closestHit, closestRayDir);
+                groundCollision = haveHit && tpCameraHitIsGround(closestHit);
 
                 float safeDist = closestDist;
                 if (safeDist < 0.05f) safeDist = 0.05f;
@@ -353,6 +354,7 @@ void thirdPersonCameraUpdate(void) {
             float fullDist    = glm_vec3_distance(playerPos, probePos);
             float clampedDist = glm_vec3_distance(playerPos, desiredCamPos);
             bool wasClamped   = (clampedDist < fullDist - 0.01f);
+            currentSafe       = !wasClamped && !groundCollision;
 
             if (tpCam.smoothDist < 0.0f) tpCam.smoothDist = clampedDist;
 
@@ -372,16 +374,36 @@ void thirdPersonCameraUpdate(void) {
             }
         }
 
-        // Enter ground-contact mode only for an upward drag into terrain.
-        // Other obstacles keep the usual collision response.
-        if (groundCollision && tpCam.pitch < 0.0f && tpCam.mouseY < 0.0f &&
-            tpCam.anyDrag) {
+        // Latch on the first terrain hit during an upward drag, regardless of
+        // whether the view is currently pointing down or up. Other obstacles
+        // keep the usual collision response.
+        if (groundCollision && tpCam.mouseY < 0.0f && tpCam.anyDrag) {
             tpCam.groundLocked = true;
             tpCam.groundPitch = tpCam.pitch;
             tpCam.groundYaw = tpCam.yaw;
-            glm_vec3_sub(desiredCamPos, playerPos, tpCam.groundOffset);
+            if (tpCam.hasLastSafeOffset) {
+                glm_vec3_copy(tpCam.lastSafeOffset, tpCam.groundOffset);
+            } else {
+                glm_vec3_sub(desiredCamPos, playerPos, tpCam.groundOffset);
+            }
+            glm_vec3_add(playerPos, tpCam.groundOffset, desiredCamPos);
+
+            float groundY;
+            if (tpCameraGroundHeightAt(desiredCamPos, playerPos, &groundY)) {
+                const float minY = groundY + tpCameraRadius;
+                if (desiredCamPos[1] < minY) {
+                    desiredCamPos[1] = minY;
+                    tpCam.groundOffset[1] = desiredCamPos[1] - playerPos[1];
+                }
+            }
             tpCam.skyPitchOffset = 0.0f;
             tpCam.smoothDist = glm_vec3_norm(tpCam.groundOffset);
+            tpCam.hasLastSafeOffset = false;
+        } else if (currentSafe) {
+            glm_vec3_sub(desiredCamPos, playerPos, tpCam.lastSafeOffset);
+            tpCam.hasLastSafeOffset = true;
+        } else {
+            tpCam.hasLastSafeOffset = false;
         }
     }
 
