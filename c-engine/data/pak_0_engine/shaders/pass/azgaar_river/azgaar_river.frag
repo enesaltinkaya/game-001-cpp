@@ -41,9 +41,6 @@ layout(location = 0) out vec4 outColor;  // premultiplied river layer
 // where overlapping ribbons cover the same pixel.
 layout(location = 1) out float outRiverCoverage;
 
-// Keep in sync with AZGAAR_RIVER_RIBBON_WIDTH_SCALE in AzgaarWorld.h.
-const float RIBBON_WIDTH_SCALE = 1.85;
-
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
 #include "../../includes/sky.shader"
@@ -341,10 +338,10 @@ void main() {
     // Frozen rivers keep the carved ribbon and its coverage, but use a static,
     // opaque ice surface instead of flowing-water ripples and refraction.
     if (inMaterial == 1u) {
-        float ribbonHalfWidth = max(inCarveW * 0.5 * RIBBON_WIDTH_SCALE, 0.5);
-        float edgeFadeWidth = min(ribbonHalfWidth * 0.20, max(0.25, dpx * 0.5));
+        float bankHalfWidth = hw + 0.5;
+        float edgeFadeWidth = min(bankHalfWidth * 0.20, max(0.25, dpx * 0.5));
         float edgeFade = smoothstep(0.0, max(edgeFadeWidth, 0.001),
-                                    ribbonHalfWidth - abs(inCrossCoord));
+                                    bankHalfWidth - abs(inCrossCoord));
         float iceShoreFade = smoothstep(0.0, shoreFadeWidth, shoreDepth) *
                              channelFade * occlusionFade;
         float iceCoverage = iceShoreFade * edgeFade;
@@ -590,13 +587,15 @@ void main() {
     // Subtle ripple-driven shading modulation (breaks up the flat body).
     surfaceColor *= 0.94 + 0.12 * smoothstep(-0.02, 0.02, hC);
 
-    // Fade the geometric ribbon margin as well as the depth-based shoreline.
-    // Otherwise a ribbon ending inside another ribbon leaves a hard edge when
-    // the two surfaces are accumulated into the union layer.
-    float ribbonHalfWidth = max(inCarveW * 0.5 * RIBBON_WIDTH_SCALE, 0.5);
-    float edgeFadeWidth = min(ribbonHalfWidth * 0.20, max(0.25, dpx * 0.5));
+    // Fade the geometric bank boundary as well as the depth-based shoreline.
+    // The ribbon mesh extends past the carved channel so ordinary terrain
+    // occludes its edge, but on steep cross-slopes the ground outside the
+    // carved bank can drop far below the water plane; fading at the bank keeps
+    // the water from spilling out as a floating shelf over the cliff.
+    float bankHalfWidth = hw + 0.5;
+    float edgeFadeWidth = min(bankHalfWidth * 0.20, max(0.25, dpx * 0.5));
     float edgeFade = smoothstep(0.0, max(edgeFadeWidth, 0.001),
-                                ribbonHalfWidth - abs(inCrossCoord));
+                                bankHalfWidth - abs(inCrossCoord));
     float waterCoverage = shoreFade * edgeFade;
 
     // Where the river enters a natural lake/ocean (the carved bed passes

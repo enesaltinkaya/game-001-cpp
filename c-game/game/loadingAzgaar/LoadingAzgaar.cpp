@@ -468,16 +468,15 @@ static void loadingAzgaarStartLoad(void* _) {
     }
     worldLoaded = true;
     utils::signalEmit("azgaarMapLoaded", nullptr);
+    // Prepare the settlement road hash and D8 plateau before the height
+    // source builds its river carve index: the carve's natural-height callback
+    // applies the plateau, so it must match terrain generation and the ribbon.
+    azgaarSettlementsPrepare(&azgaarWorld);
     azgaarHeightmapSourceInit(&azgaarHeightmapSrc, &azgaarWorld, azgaarWorld.mapName);
 
     // Build the road corridor before settlement generation so residential
     // buildings can be kept clear of the rendered roads.
     azgaarRoadCorridorBuild(&azgaarWorld);
-
-    // Prepare the settlement road hash and D8 plateau before the river and
-    // heightmap workers start. Building instances are generated after
-    // landmarks below, so residential placement can reject bridge footprints.
-    azgaarSettlementsPrepare(&azgaarWorld);
 
     // The river worker only reads the finalized world and height source. Start
     // it now so climate uploads and road setup overlap its resampling work.

@@ -513,24 +513,26 @@ static void finalizeRiverSamples(const AzgaarWorld* world, RiverSample* out, u32
         }
     }
 
-    // Smooth the bed profile along the flow (32 m window) so the water
-    // surface follows the valley instead of every terrain bump.  The old
-    // code smoothed the water surface itself without a bank clamp, which
+    // Smooth the bed profile along the flow (12 m triangular window, matching
+    // the carve index's own smoothing) so the water surface follows the valley
+    // without a 32 m window dragging it far below the bed on steep descents.
+    // The old code smoothed the water surface itself without a bank clamp, which
     // lifted it above the banks on slopes (the floating sheet).  Here the
     // smoothed bed is clamped below the lower bank top (freeboard) and above
     // the local bed (minimum depth), so the surface stays in the channel.
     std::vector<float> bedSmooth(nSamples);
     for (u32 k = 0; k < nSamples; ++k) {
         float sum = 0.0f;
-        u32 cnt = 0u;
-        i32 lo = static_cast<i32>(k) - 8;
-        i32 hi = static_cast<i32>(k) + 8;
+        float wsum = 0.0f;
+        i32 lo = static_cast<i32>(k) - 3;
+        i32 hi = static_cast<i32>(k) + 3;
         for (i32 j = lo; j <= hi; ++j) {
             if (j < 0 || j >= static_cast<i32>(nSamples)) continue;
-            sum += out[j].bedY;
-            ++cnt;
+            float weight = 4.0f - static_cast<float>(j < 0 ? -j : j);
+            sum += out[j].bedY * weight;
+            wsum += weight;
         }
-        bedSmooth[k] = sum / static_cast<float>(cnt);
+        bedSmooth[k] = sum / wsum;
     }
     for (u32 k = 0; k < nSamples; ++k) {
         float wy = bedSmooth[k] + out[k].waterDepth;

@@ -889,7 +889,14 @@ static float azgaarRiverCarveDepthImpl(
         float carve;
         if (useBedY) {
             float bedY = s.bedYA + (s.bedYB - s.bedYA) * t;
-            carve = (naturalY - bedY) * profile;
+            // Carve toward a level trough whose banks rise from the bed to
+            // bedY + dep at the outer edge, rather than scaling the natural
+            // height difference by the profile.  On steep cross-slopes the
+            // old profile left a natural ridge mid-channel, splitting the
+            // water into disconnected strips.
+            float targetY = bedY + (1.0f - profile) * dep;
+            float oldCarve = (naturalY - bedY) * profile;
+            carve = fmaxf(naturalY - targetY, oldCarve);
             if (carve < 0.0f) carve = 0.0f;
         } else {
             carve = dep * profile;
