@@ -121,9 +121,18 @@ struct AzgaarZone {
     std::vector<u32> cells;
 };
 
+enum AzgaarIceKind {
+    AZGAAR_ICE_UNKNOWN = 0,
+    AZGAAR_ICE_ICEBERG,
+    AZGAAR_ICE_GLACIER,
+};
+
 struct AzgaarIce {
     u32              id;
-    u32              cell;
+    u32              cell; // 0xFFFFFFFF when the authored record has no cellId
+    float            size;
+    AzgaarIceKind    kind;
+    char             type[16];
     std::vector<float> pointsPx;
 };
 

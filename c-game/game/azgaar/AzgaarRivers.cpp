@@ -1,4 +1,5 @@
 #include "azgaar/AzgaarRivers.h"
+#include "azgaar/AzgaarIce.h"
 #include "azgaar/AzgaarWorld.h"
 #include "ecs/Ecs.h"
 #include "ecs/system/camera/CameraSystem.h"
@@ -36,9 +37,9 @@ struct RiverHashPoint {
 
 // ── Azgaar rivers (workstream C) ────
 // Builds, from the parsed AzgaarWorld rivers (section 32 metadata + section
-// 5 SVG centerlines):
-//   • a thin animated ribbon mesh uploaded to the azgaar_river pass; the
-//     water surface is rendered analytically from the carve profile (no
+// 5 SVG centerlines) and ice polygons (section 39):
+//   • river ribbons and static iceberg surfaces uploaded to the azgaar_river
+//     pass; river water is rendered analytically from the carve profile (no
 //     geometry is dug below the walkable heightfield)
 //   • a river-point spatial hash (10 m buckets) shared with riparian (B) and
 //     bridges (E)
@@ -102,6 +103,15 @@ static float (*g_maskGroundAt)(void*, float, float) = nullptr;
 static void* g_maskGroundUserData = nullptr;
 static double g_buildStartMs = 0.0;
 static u32 g_riverWithGeom = 0;
+static u32 g_frozenWithGeom = 0;
+static u32 g_riverVertCount = 0;
+static u32 g_riverIdxCount = 0;
+static u32 g_icebergWithGeom = 0;
+static u32 g_icebergDeferred = 0;
+static u32 g_glacierDeferred = 0;
+static u32 g_iceUnsupported = 0;
+static u32 g_iceVertCount = 0;
+static u32 g_iceIdxCount = 0;
 
 static void stopRiverGrassMaskWorker(void);
 static void clearRiverGrassMaskState(void);
@@ -260,6 +270,11 @@ void azgaarRiversClear(void) {
     g_idxCount = g_idxCap = 0;
     g_hashCount = g_hashCap = 0;
     g_hashReady = false;
+    g_riverWithGeom = g_frozenWithGeom = 0;
+    g_riverVertCount = g_riverIdxCount = 0;
+    g_icebergWithGeom = g_icebergDeferred = 0;
+    g_glacierDeferred = g_iceUnsupported = 0;
+    g_iceVertCount = g_iceIdxCount = 0;
     g_riverWorld = nullptr;
     g_buildWorld = nullptr;
     clearRiverGrassMaskState();
@@ -1064,6 +1079,67 @@ void azgaarRiverGrassMaskUpdate(float centerX, float centerZ, float fieldRadius)
     g_maskCv.notify_one();
 }
 
+static void appendIcebergMesh(const AzgaarWorld* world) {
+    g_icebergWithGeom = g_icebergDeferred = 0;
+    g_glacierDeferred = g_iceUnsupported = 0;
+    g_iceVertCount = g_iceIdxCount = 0;
+
+    const char* env = getenv("ENGINE_AZGAAR_ICE_DISABLED");
+    if (env && atoi(env)) {
+        utils::info("Azgaar ice: disabled via ENGINE_AZGAAR_ICE_DISABLED");
+        return;
+    }
+
+    const float surfaceY = azgaarSeaLevelMeters(world);
+    for (const AzgaarIce& ice : world->ice) {
+        if (ice.kind == AZGAAR_ICE_GLACIER) {
+            g_glacierDeferred++;
+            continue;
+        }
+        if (ice.kind != AZGAAR_ICE_ICEBERG) {
+            g_iceUnsupported++;
+            continue;
+        }
+
+        std::vector<float> points;
+        std::vector<u32> triangles;
+        if (!azgaarIceTriangulatePolygon(ice.pointsPx, &points, &triangles)) {
+            utils::warn("Azgaar iceberg %u has invalid polygon geometry; deferred", ice.id);
+            g_icebergDeferred++;
+            continue;
+        }
+        const size_t pointCount = points.size() / 2u;
+        if (pointCount == 0u || triangles.empty() ||
+            g_vertCount > 0xFFFFFFFFu - pointCount ||
+            g_idxCount > 0xFFFFFFFFu - triangles.size()) {
+            utils::warn("Azgaar iceberg %u exceeds the mesh index capacity; deferred", ice.id);
+            g_icebergDeferred++;
+            continue;
+        }
+
+        growVerts(g_vertCount + pointCount);
+        growIndices(g_idxCount + triangles.size());
+        const u32 vertexBase = static_cast<u32>(g_vertCount);
+        for (size_t i = 0; i < pointCount; ++i) {
+            engine::SceneVertex vertex = {};
+            azgaarMapToWorld(world, points[i * 2u], points[i * 2u + 1u],
+                             &vertex.position[0], &vertex.position[2]);
+            vertex.position[1] = surfaceY;
+            // The polygon-ice shader path does not use ribbon flow coordinates;
+            // a finite tangent keeps the shared vertex shader's normalize safe.
+            vertex.tangent[0] = 1.0f;
+            vertex.joints = 2u;
+            g_verts[g_vertCount++] = vertex;
+        }
+        for (u32 index : triangles) {
+            g_indices[g_idxCount++] = vertexBase + index;
+        }
+        g_icebergWithGeom++;
+        g_iceVertCount += static_cast<u32>(pointCount);
+        g_iceIdxCount += static_cast<u32>(triangles.size());
+    }
+}
+
 // ── Build entry point ────────────────────────────────────────────────────
 // CPU-only construction. The caller must clear the previous rivers on the
 // main thread and keep `world` alive until azgaarRiversPublish().
@@ -1078,15 +1154,20 @@ void azgaarRiversBuildCpu(const AzgaarWorld* world,
         utils::info("Azgaar rivers: disabled via ENGINE_AZGAAR_RIVERS_DISABLED");
         return;
     }
-    if (world->rivers.empty() || world->riverCount == 0u) {
-        utils::info("Azgaar rivers: no river geometry, skipping");
+    const bool hasRivers = !world->rivers.empty() && world->riverCount > 0u;
+    if (!hasRivers && world->ice.empty()) {
+        utils::info("Azgaar rivers: no river or ice geometry, skipping");
         return;
     }
 
     g_buildWorld = world;
+    g_buildStartMs = utils::millies();
+    if (!hasRivers) {
+        appendIcebergMesh(world);
+        return;
+    }
     g_maskGroundAt = groundAt;
     g_maskGroundUserData = groundUserData;
-    g_buildStartMs = utils::millies();
 
     buildCenterlineCache(world);
 
@@ -1161,11 +1242,13 @@ void azgaarRiversBuildCpu(const AzgaarWorld* world,
         }
     }
     u32 riverWithGeom = 0;
+    u32 frozenWithGeom = 0;
     for (u32 i = 0; i < world->riverCount; ++i) {
         const AzgaarRiver* r = &world->rivers[i];
         u32 samples = sampleCounts[i];
         if (r->pointCount < 2u || samples < 2u) continue;
         riverWithGeom++;
+        if (r->group == AZGAAR_RIVER_FROZEN) frozenWithGeom++;
 
         float flowFactor = maxDischarge > 0.0f ? r->discharge / maxDischarge : 0.0f;
 
@@ -1188,6 +1271,7 @@ void azgaarRiversBuildCpu(const AzgaarWorld* world,
         // across the channel, so two vertices across are exact; extra cross
         // rows only added triangles.
         const u32 vertsPerSample = AZGAAR_RIVER_VERTS_PER_SAMPLE;
+        const bool frozen = r->group == AZGAAR_RIVER_FROZEN;
         size_t vBase = g_vertCount;
         for (u32 k = 0; k < n; ++k) {
             RiverSample* s = &smp[k];
@@ -1218,6 +1302,8 @@ void azgaarRiversBuildCpu(const AzgaarWorld* world,
                 // for stable, flow-aligned ripple coordinates.
                 v->tangent[3] = across;
                 v->uv[0] = s->arcLen; v->uv[1] = flowFactor;
+                v->joints = frozen ? 1u : 0u;
+                v->weights = 0u;
             }
 
             // Hash point (every AZGAAR_RIVER_HASH_STRIDE samples, plus the
@@ -1284,10 +1370,15 @@ void azgaarRiversBuildCpu(const AzgaarWorld* world,
 
     }
 
+    g_riverVertCount = static_cast<u32>(g_vertCount);
+    g_riverIdxCount = static_cast<u32>(g_idxCount);
+    appendIcebergMesh(world);
+
     // Build the spatial hash from the collected centerline points.
     buildHash();
     buildSegmentWater(world);
     g_riverWithGeom = riverWithGeom;
+    g_frozenWithGeom = frozenWithGeom;
 }
 
 void azgaarRiversPublish(void) {
@@ -1302,18 +1393,25 @@ void azgaarRiversPublish(void) {
         vulkanAzgaarRiverSetMesh(g_verts.data(), static_cast<u32>(g_vertCount), g_indices.data(), static_cast<u32>(g_idxCount));
     }
 
-    float anchorX = 0.0f, anchorZ = 0.0f;
-    engine::Entity* camEntity = engine::cameraGetEntity();
-    if (camEntity) {
-        engine::Transform* t = getComponent(camEntity->scene, engine::Transform, camEntity->id);
-        if (t) { anchorX = t->pos[0]; anchorZ = t->pos[2]; }
+    if (g_riverWorld->riverCount > 0u) {
+        float anchorX = 0.0f, anchorZ = 0.0f;
+        engine::Entity* camEntity = engine::cameraGetEntity();
+        if (camEntity) {
+            engine::Transform* t = getComponent(camEntity->scene, engine::Transform, camEntity->id);
+            if (t) { anchorX = t->pos[0]; anchorZ = t->pos[2]; }
+        }
+        azgaarRiverGrassMaskUpdate(anchorX, anchorZ);
     }
-    azgaarRiverGrassMaskUpdate(anchorX, anchorZ);
 
-    utils::info("Azgaar rivers: %u rivers (%u with geometry), %u ribbon verts, %u indices, "
-          "%u hash points, %u wet decals, built in %.1f ms",
-          g_riverWorld->riverCount, g_riverWithGeom, static_cast<u32>(g_vertCount), static_cast<u32>(g_idxCount),
-          static_cast<u32>(g_hashCount), g_decalCount, utils::millies() - g_buildStartMs);
+    utils::info("Azgaar rivers: %u rivers (%u with geometry, %u frozen), %u ribbon verts, %u indices, "
+          "%u hash points, %u wet decals",
+          g_riverWorld->riverCount, g_riverWithGeom, g_frozenWithGeom,
+          g_riverVertCount, g_riverIdxCount, static_cast<u32>(g_hashCount), g_decalCount);
+    utils::info("Azgaar ice: %u icebergs implemented, %u deferred, %u verts, %u indices; "
+          "%u glaciers deferred, %u unsupported; total mesh %u verts/%u indices, built in %.1f ms",
+          g_icebergWithGeom, g_icebergDeferred, g_iceVertCount, g_iceIdxCount,
+          g_glacierDeferred, g_iceUnsupported, static_cast<u32>(g_vertCount),
+          static_cast<u32>(g_idxCount), utils::millies() - g_buildStartMs);
 }
 
 void azgaarRiversInit(const AzgaarWorld* world,
@@ -1324,8 +1422,8 @@ void azgaarRiversInit(const AzgaarWorld* world,
         utils::info("Azgaar rivers: disabled via ENGINE_AZGAAR_RIVERS_DISABLED");
         return;
     }
-    if (world->rivers.empty() || world->riverCount == 0u) {
-        utils::info("Azgaar rivers: no river geometry, skipping");
+    if ((world->rivers.empty() || world->riverCount == 0u) && world->ice.empty()) {
+        utils::info("Azgaar rivers: no river or ice geometry, skipping");
         return;
     }
     azgaarRiversClear();

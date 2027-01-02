@@ -17,11 +17,23 @@ struct AzgaarJourneyPath {
 };
 
 // Transport names are FMG's authored names, not a second transport registry.
-// Only the default land transports and Stay are accepted by the land-agent
-// path follower. Other domains remain explicit deferrals.
+// Stay is domain-neutral; the other domains select the agent's height and
+// terrain-validation rules. Unknown names remain explicit deferrals.
+enum AzgaarJourneyTransportDomain {
+    AZGAAR_JOURNEY_TRANSPORT_UNKNOWN = 0,
+    AZGAAR_JOURNEY_TRANSPORT_STAY,
+    AZGAAR_JOURNEY_TRANSPORT_LAND,
+    AZGAAR_JOURNEY_TRANSPORT_WATER,
+    AZGAAR_JOURNEY_TRANSPORT_AIR,
+};
+
+AzgaarJourneyTransportDomain azgaarJourneyTransportDomain(const char* transport);
 bool azgaarJourneyTransportIsStay(const char* transport);
 bool azgaarJourneyTransportIsLand(const char* transport);
+bool azgaarJourneyTransportIsWater(const char* transport);
+bool azgaarJourneyTransportIsAir(const char* transport);
 bool azgaarJourneyCanUseLandAgents(const AzgaarJourney* journey);
+bool azgaarJourneyCanUseAgents(const AzgaarJourney* journey);
 
 // Build a world-space polyline and its cumulative metre distances. Stay paths
 // contain one point and have zero length. Invalid or empty routes return false.

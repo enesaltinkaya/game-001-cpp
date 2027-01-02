@@ -3,6 +3,7 @@
 #include "azgaar/AzgaarPack.h"
 #include "azgaar/AzgaarWorld.h"
 #include "azgaar/AzgaarJourney.h"
+#include "azgaar/AzgaarIce.h"
 
 #include <jansson.h>
 #include <cstdarg>
@@ -117,6 +118,14 @@ void setPopulationParser(bool enabled) {
     _putenv_s("ENGINE_AZGAAR_POPULATION_PARSER", enabled ? "1" : "0");
 #else
     setenv("ENGINE_AZGAAR_POPULATION_PARSER", enabled ? "1" : "0", 1);
+#endif
+}
+
+void setPlaceholders(bool enabled) {
+#ifdef _WIN32
+    _putenv_s("ENGINE_AZGAAR_PLACEHOLDERS", enabled ? "1" : "0");
+#else
+    setenv("ENGINE_AZGAAR_PLACEHOLDERS", enabled ? "1" : "0", 1);
 #endif
 }
 
@@ -428,6 +437,7 @@ bool testFullLoaderSynthetic() {
     fidelity[32] = R"([{"i":1,"name":"Frozen","group":"frozen"},{"i":2,"name":"Regular","group":"regular"}])";
     fidelity[40] = "1,2,99";
     fidelity[35] = R"([{"i":1,"type":"volcanoes","name":"Test Volcano","note":"authored note","x":5,"y":5,"cell":0,"size":0.5},{"i":2,"type":"ruins","x":15,"y":15,"cell":0},{"i":3,"type":"inns","name":"Test Inn","x":25,"y":25,"cell":0},{"i":4,"type":"mystery","x":35,"y":35,"cell":0}])";
+    fidelity[39] = R"([{"i":10,"type":"iceberg","cellId":1,"size":0.5,"points":[[5,5],[15,5],[15,15],[10,10],[5,15],[5,5]]},{"i":11,"type":"glacier","points":[[5,5],[15,5],[15,15],[5,15]]},{"i":12,"type":"mystery","points":[[5,5],[15,5],[15,15]]},{"i":13,"type":"iceberg","cellId":99,"points":[[0,0],[1,0]]}])";
     const std::string fidelityPath = writeFixture("fidelity", fidelity);
     game::AzgaarWorld fidelityWorld = {};
     const bool fidelityLoaded = game::azgaarWorldLoad(&fidelityWorld, fidelityPath.c_str());
@@ -469,11 +479,87 @@ bool testFullLoaderSynthetic() {
                         game::azgaarWorldGoodById(&fidelityWorld, 99u) == nullptr &&
                         fidelityWorld.packCells[2].good == 99u,
                     "good lookup preserves authored tint and rejects unknown IDs");
+        ok &= check(fidelityWorld.ice.size() == 4u &&
+                        fidelityWorld.ice[0].kind == game::AZGAAR_ICE_ICEBERG &&
+                        fidelityWorld.ice[0].cell == 1u &&
+                        std::fabs(fidelityWorld.ice[0].size - 0.5f) < 0.0001f &&
+                        fidelityWorld.ice[1].kind == game::AZGAAR_ICE_GLACIER &&
+                        fidelityWorld.ice[1].cell == 0xFFFFFFFFu &&
+                        fidelityWorld.ice[2].kind == game::AZGAAR_ICE_UNKNOWN &&
+                        fidelityWorld.ice[3].pointsPx.size() == 4u,
+                    "ice kind, size, cell, and malformed geometry metadata are retained");
     }
     game::azgaarWorldDestroy(&fidelityWorld);
     std::remove(fidelityPath.c_str());
 
     setPopulationParser(false);
+    return ok;
+}
+
+bool testIceTriangulation() {
+    bool ok = true;
+    std::vector<float> points;
+    std::vector<u32> indices;
+    const std::vector<float> concave = {0, 0, 4, 0, 4, 4, 2, 2, 0, 4};
+    ok &= check(game::azgaarIceTriangulatePolygon(concave, &points, &indices) &&
+                    points.size() == 10u && indices.size() == 9u,
+                "concave iceberg outline triangulates without an explicit closing point");
+
+    const std::vector<float> duplicates = {0, 0, 2, 0, 2, 0, 2, 2, 0, 2, 0, 0};
+    ok &= check(game::azgaarIceTriangulatePolygon(duplicates, &points, &indices) &&
+                    points.size() == 8u && indices.size() == 6u,
+                "consecutive and explicit closing duplicates are removed");
+
+    const std::vector<float> bowTie = {0, 0, 2, 2, 0, 2, 2, 0};
+    ok &= check(!game::azgaarIceTriangulatePolygon(bowTie, &points, &indices) &&
+                    points.empty() && indices.empty(),
+                "self-intersecting ice polygons fail atomically");
+    const std::vector<float> degenerate = {0, 0, 1, 0, 2, 0};
+    ok &= check(!game::azgaarIceTriangulatePolygon(degenerate, &points, &indices) &&
+                    points.empty() && indices.empty(),
+                "zero-area ice polygons fail atomically");
+    const std::vector<float> malformed = {0, 0, 1};
+    ok &= check(!game::azgaarIceTriangulatePolygon(malformed, &points, &indices) &&
+                    points.empty() && indices.empty(),
+                "odd-coordinate ice polygons fail atomically");
+    return ok;
+}
+
+bool testGameplayMarkerPlaceholderRegistry() {
+    bool ok = true;
+    setPopulationParser(true);
+    setPlaceholders(false);
+    std::vector<std::string> records = completeSyntheticRecords();
+    records[35] = R"([{"i":1,"type":"dungeons","name":"Test Dungeon","x":5,"y":5,"cell":0},{"i":2,"type":"encounters","name":"Test Encounter","x":15,"y":15,"cell":1},{"i":3,"type":"portals","name":"Test Portal","x":25,"y":25,"cell":2},{"i":4,"type":"brigands","name":"Test Brigand","x":35,"y":35,"cell":0}])";
+    const std::string path = writeFixture("gameplay-marker-placeholders", records);
+
+    setPlaceholders(true);
+    game::AzgaarWorld debugWorld = {};
+    const bool debugLoaded = game::azgaarWorldLoad(&debugWorld, path.c_str());
+    ok &= check(debugLoaded, "full loader accepts debug gameplay-marker placeholders");
+    if (debugLoaded) {
+        ok &= check(debugWorld.markers.size() == 4u, "debug gameplay-marker fixture count");
+        for (const game::AzgaarMarker& marker : debugWorld.markers) {
+            ok &= check(marker.disposition == game::AZGAAR_MARKER_DISPOSITION_PLACEHOLDER,
+                        "debug gameplay markers have explicit placeholder dispositions");
+        }
+    }
+    game::azgaarWorldDestroy(&debugWorld);
+
+    setPlaceholders(false);
+    game::AzgaarWorld normalWorld = {};
+    const bool normalLoaded = game::azgaarWorldLoad(&normalWorld, path.c_str());
+    ok &= check(normalLoaded, "full loader keeps normal gameplay markers deferred");
+    if (normalLoaded) {
+        ok &= check(normalWorld.markers.size() == 4u, "normal gameplay-marker fixture count");
+        for (const game::AzgaarMarker& marker : normalWorld.markers) {
+            ok &= check(marker.disposition == game::AZGAAR_MARKER_DISPOSITION_DEFERRED,
+                        "normal gameplay markers remain deferred");
+        }
+    }
+    game::azgaarWorldDestroy(&normalWorld);
+    std::remove(path.c_str());
+    setPlaceholders(false);
     return ok;
 }
 
@@ -536,10 +622,44 @@ bool checkReferenceWorld(const game::AzgaarWorld& world, u32 expectedCount, bool
                     "market centerBurgId uses the authored burg ID, not the legacy array index");
         ok &= check(world.zones.size() == 12u, "active zones collection");
         ok &= check(world.ice.size() == 6002u, "active ice collection");
+        u32 icebergs = 0u, glaciers = 0u, unknownIce = 0u, deferredIcebergs = 0u;
+        u32 iceVertices = 0u, iceTriangles = 0u;
+        for (const game::AzgaarIce& ice : world.ice) {
+            if (ice.kind == game::AZGAAR_ICE_GLACIER) {
+                glaciers++;
+                continue;
+            }
+            if (ice.kind != game::AZGAAR_ICE_ICEBERG) {
+                unknownIce++;
+                continue;
+            }
+            std::vector<float> points;
+            std::vector<u32> indices;
+            if (!game::azgaarIceTriangulatePolygon(ice.pointsPx, &points, &indices)) {
+                deferredIcebergs++;
+                continue;
+            }
+            icebergs++;
+            iceVertices += static_cast<u32>(points.size() / 2u);
+            iceTriangles += static_cast<u32>(indices.size() / 3u);
+        }
+        ok &= check(icebergs == 5970u && glaciers == 32u && unknownIce == 0u &&
+                        deferredIcebergs == 0u && iceVertices == 35729u && iceTriangles == 23789u,
+                    "all active iceberg polygons triangulate within the recorded caps");
         ok &= check(world.journeys.size() == 1u && world.journeys[0].segments.size() == 10u,
                     "active journey collection");
         ok &= check(world.events.size() == 14u, "active events collection");
         ok &= check(world.routes.size() == 1089u, "active routes collection");
+        const game::AzgaarRoute* firstSeaRoute = nullptr;
+        for (const game::AzgaarRoute& route : world.routes) {
+            if (route.group == game::AZGAAR_ROUTE_SEAROUTE) {
+                firstSeaRoute = &route;
+                break;
+            }
+        }
+        ok &= check(firstSeaRoute && !firstSeaRoute->points.empty() &&
+                        firstSeaRoute->points.front().cell != 0xFFFFFFFFu,
+                    "authored route point cell IDs are retained");
         ok &= check(world.markers.size() == 408u, "active markers collection");
         u32 implementedMarkers = 0u, deferredMarkers = 0u, unsupportedMarkers = 0u;
         for (const game::AzgaarMarker& marker : world.markers) {
@@ -558,6 +678,14 @@ bool checkReferenceWorld(const game::AzgaarWorld& world, u32 expectedCount, bool
         }
         ok &= check(regularRivers == 419u && frozenRivers == 91u && unknownRivers == 0u,
                     "active regular/frozen river grouping matches FMG");
+        u32 frozenGeometryRivers = 0u;
+        for (const game::AzgaarRiver& river : world.rivers) {
+            if (river.group == game::AZGAAR_RIVER_FROZEN && river.pointCount >= 2u) {
+                frozenGeometryRivers++;
+            }
+        }
+        ok &= check(frozenGeometryRivers == 45u,
+                    "active frozen-river render target has 45 SVG centerlines");
         ok &= check(world.biomes.size() >= 13u && world.biomes[6].habitability == 100u &&
                         world.biomes[9].habitability == 12u,
                     "active biome habitability values are retained");
@@ -713,6 +841,9 @@ void hashZone(WorldHash* hash, const game::AzgaarZone& zone) {
 void hashIce(WorldHash* hash, const game::AzgaarIce& ice) {
     hash->pod(ice.id);
     hash->pod(ice.cell);
+    hash->pod(ice.size);
+    hash->pod(ice.kind);
+    hash->text(ice.type);
     hash->vector(ice.pointsPx);
 }
 
@@ -1007,6 +1138,32 @@ bool testJourneyAgents() {
     std::snprintf(water.segments[0].transport, sizeof(water.segments[0].transport), "Sailing boat");
     ok &= check(!game::azgaarJourneyCanUseLandAgents(&water),
                 "water journey is an explicit land-agent deferral");
+    ok &= check(game::azgaarJourneyTransportIsWater(water.segments[0].transport) &&
+                    game::azgaarJourneyCanUseAgents(&water),
+                "water journeys are eligible for domain-aware agents");
+    game::AzgaarJourneyAgentState waterState = {};
+    game::azgaarJourneyAgentInit(&world, &water, &waterState);
+    game::azgaarJourneyAgentAdvance(&world, &water, 72.0, &waterState);
+    ok &= check(std::fabs(waterState.x - 300.0) < 1.0e-5 &&
+                    std::fabs(waterState.z - 400.0) < 1.0e-5,
+                "water journeys use the same authored-polyline follower");
+
+    game::AzgaarJourney air = water;
+    std::snprintf(air.segments[0].transport,
+                  sizeof(air.segments[0].transport),
+                  "Airship");
+    ok &= check(game::azgaarJourneyTransportIsAir(air.segments[0].transport) &&
+                    !game::azgaarJourneyTransportIsWater(air.segments[0].transport) &&
+                    game::azgaarJourneyCanUseAgents(&air),
+                "air transport is distinct from water transport");
+    game::AzgaarJourney unknown = water;
+    std::snprintf(unknown.segments[0].transport,
+                  sizeof(unknown.segments[0].transport),
+                  "Teleport");
+    ok &= check(game::azgaarJourneyTransportDomain(unknown.segments[0].transport) ==
+                    game::AZGAAR_JOURNEY_TRANSPORT_UNKNOWN &&
+                    !game::azgaarJourneyCanUseAgents(&unknown),
+                "unknown transports remain explicit deferrals");
     return ok;
 }
 
@@ -1021,6 +1178,8 @@ int main() {
     ok &= buildReference(mapDir + "/azgaar1.map", 38609u, true);
     ok &= buildReference(mapDir + "/Chilerel 2026-08-11-15-35.map", 5633u, false);
     ok &= testFullLoaderSynthetic();
+    ok &= testIceTriangulation();
+    ok &= testGameplayMarkerPlaceholderRegistry();
     ok &= testFullLoaderReferences(mapDir);
     ok &= testRuralQueries();
     ok &= testJourneyAgents();

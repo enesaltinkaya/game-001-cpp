@@ -67,6 +67,9 @@ static VkVertexInputAttributeDescription vertexAttrs[] = {
     {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 12},
     {.location = 2, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 24},
     {.location = 3, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 40},
+    // Water and ice surfaces do not use skinning joints; reuse the field for
+    // the regular/frozen-river/polygon-ice material flag.
+    {.location = 4, .binding = 0, .format = VK_FORMAT_R32_UINT, .offset = 48},
 };
 
 static void recreatePipelines(void) {
@@ -86,7 +89,7 @@ static void recreatePipelines(void) {
         .clearColor1          = {0, 0, 0, 0}, .clearColor1Enabled = 1,
         .clearDepth           = {0, 0}, .clearDepthEnabled = 0,
         .vertexAttributes     = vertexAttrs,
-        .vertexAttributeCount = 4,
+        .vertexAttributeCount = 5,
         .vertexBindings       = &vertexBinding,
         .vertexBindingCount   = 1);
     compositePipe = vulkanCreatePipe(

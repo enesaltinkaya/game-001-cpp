@@ -1,6 +1,6 @@
 # Azgaar world-population plan
 
-_Status: Phases 0–4 COMPLETE; Phase 5 journey/zone/debug-placeholder increment implemented; water/air movement, remaining gameplay markers, final character assets, and Phase 6 remain follow-up._
+_Status: Phases 0–4 COMPLETE; Phase 5 journey/zone/debug-placeholder, moving-camera label validation, four-sea-route water/air increment, whole-scene sea-route render-budget measurement, and debug-only dungeon/encounter/portal placeholders implemented; Phase 6 frozen-river and iceberg-polygon increments implemented. Actual gameplay behavior for those markers, final character assets, full event simulation, 32 glacier polygons, 46 metadata-only frozen river records, and remaining Phase 6 work follow up._
 
 ## 1. Objective
 
@@ -70,16 +70,16 @@ for every Azgaar file.
 
 | data | reference-map count | current use |
 |---|---:|---|
-| markers | 408 | 100 implemented (36 legacy + 64 Phase 3), 308 deferred with logged reasons; 76 POI instances placed after clearance |
+| markers | 408 | 100 implemented (36 legacy + 64 Phase 3), 308 deferred with logged reasons; 76 POI instances placed after clearance; debug-only placeholders cover 46 dungeon/encounter/portal markers (295 placeholder dispositions in debug mode) |
 | routes | 1,089 | 30 roads, 749 trails, 310 sea routes; sea routes skipped by ground systems |
-| river metadata | 510 | 419 regular, 91 frozen; grouping retained, frozen rendering deferred to Phase 6 |
+| river metadata | 510 | 419 regular, 91 frozen; 45 frozen SVG ribbons use the ice material, 46 metadata-only records deferred |
 | goods definitions | 71 | 14 implemented generic resource nodes, 57 explicit missing-asset deferrals |
 | market records | 28 | 28 placed at authored burgs in the settlement global set |
 | trade/deal records | 17,554 | retained; route visualization/full simulation deferred |
 | NPC journeys | 1 with 10 segments | land-agent runtime follows polylines and `Stay` pauses; water/air movement deferred |
 | war/vassalage records | 14 | deterministic event conflict markers within the agent cap; full event simulation deferred |
 | zone records | 12 | 9 deterministic land patrols placed; 3 water-crossing patrols explicitly deferred |
-| ice polygons | 6,002 | 5,970 icebergs and 32 glaciers; not consumed |
+| ice polygons | 6,002 | 5,970 icebergs triangulated into the existing ice draw; 32 glaciers deferred to terrain-aware rendering |
 
 ## 3. Design decisions
 
@@ -651,6 +651,42 @@ update time, 5 ms added dynamic upload time, and 10% added triangles in an
 agent-view render sample. These are ceilings, not claimed improvements; before/after
 measurements must be recorded in the acceptance results.
 
+#### Phase 5 water/air increment scope and budgets (recorded before implementation)
+
+The next increment targets four deterministic sea-route agents, selected in ascending
+implicit route-index order from authored water-cell polylines. At most 32 water-cell
+candidates are validated; routes that cross land or exceed the candidate cap remain
+explicit deferrals. The reference map has no authored air journey, so air transport is
+supported for valid authored/synthetic journeys but no air content is invented. Sea
+routes use an 8 km/h fallback because their route records do not author a speed.
+
+The resident-agent cap increases from 16 to 20 to add four sea routes without removing
+existing journey, patrol, or event content. The rendered cap remains eight agents inside
+the 512 m streaming radius and the visible-label cap remains eight. The existing shared
+NPC placeholder mesh is reused; no per-agent mesh or new global instance set is added.
+Budgets are at most four additional resident agents, 1 MiB added mesh/metadata, 16 MiB
+peak-RSS delta, 0.5 s added load/screenshot time, 0.25 ms average added agent update
+time, 5 ms added dynamic upload time, and 10% added triangles in a sea-route view sample.
+These are ceilings, not claimed improvements; before/after measurements must be recorded
+in the acceptance results.
+
+#### Phase 5 gameplay-marker debug increment scope and budgets (recorded before implementation)
+
+The next increment targets the reference map's 28 dungeons, six encounters, and 12
+portals as debug-only placeholders through `ENGINE_AZGAAR_PLACEHOLDERS=1`. Normal mode
+keeps all three categories deferred and does not add agents or instances. The five
+existing NPC marker categories retain a six-resident debug allocation; the three new
+categories have a 46-resident allocation. With the 14 journey/patrol/sea-route residents
+and up to 14 event markers, the debug resident cap is 80 (normal cap remains 20). The
+rendered-agent and visible-label caps remain eight, and the existing shared NPC mesh is
+reused without a new mesh or global instance set.
+
+Budgets are at most 60 additional debug-only resident agents, 1 MiB added mesh/metadata,
+16 MiB peak-RSS delta, 0.5 s added load/screenshot time, 0.25 ms average added agent
+update time, 5 ms added dynamic upload time, and 10% added triangles in a debug-marker
+view sample. Invalid terrain and cap deferrals remain explicit; these are ceilings, not
+claimed improvements, and before/after measurements must be recorded below.
+
 **Acceptance**
 
 - A journey NPC follows the authored polyline and pauses at authored stops.
@@ -679,7 +715,7 @@ measurements must be recorded in the acceptance results.
   (placeholder)` above the agent, with distance fade, off-screen culling, and an eight-label
   cap. Verified captures are `/tmp2/azgaar-phase5-journey3.jpg` and
   `/tmp2/azgaar-phase5-timing.jpg`; the original transform database was restored byte-for-byte.
-  Moving-label tracking is implemented, but moving-camera validation remains outstanding.
+  Moving-label tracking is implemented; moving-camera validation is recorded below.
 - Agent update measured 0.086–0.105 ms/frame in steady state. After moving dropped async
   uploads to a fence-checked retire queue, the active-view first 60-frame warm-up averaged
   0.136 ms with a 0.551 ms maximum and no multi-millisecond slow frames; this is within the
@@ -688,14 +724,85 @@ measurements must be recorded in the acceptance results.
   peak RSS was 1,456,484 KiB versus 1,443,384 KiB; these runs show variance, not a claimed
   improvement. The single NPC contributes 116 triangles in the agent-view sample, below the
   10% render budget.
-- Moving-camera logging with a moving patrol confirmed label positions advancing with the
-  agent (`/tmp2/azgaar-phase5-moving-final.log`). A one-second moving-camera screenshot can
-  hit an existing props-worker teardown assertion in `azgaarWorldBiomeHabitability`; the same
-  assertion reproduces with agents disabled, so it is a pre-existing streaming race and was
-  not changed in this increment.
-- Remaining Phase 5 work is explicit: water/air transport and sea routes, dungeons,
-  encounters and portals, final character models, full war/event simulation, and moving-camera
-  label-precision validation. Phase 6 environmental/route polish is unchanged.
+- Moving-camera label precision is validated with hidden eight-frame
+  `ENGINE_TAA_GHOST_MOUSE_LOOK=1` sequences at large world coordinates:
+  `/tmp2/azgaar-phase5-moving-label_1.jpg` … `_8.jpg` cover the paused authored NPC, and
+  `/tmp2/azgaar-phase5-patrol-moving-label_1.jpg` … `_8.jpg` cover the moving
+  `Anratan Intervention` patrol. In the patrol run the label stayed above the agent while its
+  logged position advanced from `(-28774.17, 10523.79)` to `(-28774.52, 10523.35)`; both
+  sequences completed without the earlier props-worker teardown assertion. The saved transform
+  database was restored byte-for-byte (SHA-256 `3f07b51643a851e861fc17e171e362420e228668c7bc5350e26de07083a2558b`).
+  The earlier one-second screenshot could still hit that assertion in
+  `azgaarWorldBiomeHabitability`; it reproduces with agents disabled and remains a separate
+  pre-existing streaming race.
+#### Phase 5 water/air implementation and acceptance results
+
+- Transport domains now drive per-segment agent admission and height sampling: land uses
+  terrain, water uses the sea surface, and air uses 80 m above the higher of terrain and
+  sea level. Unknown transports remain deferred. Authored route point pack-cell IDs are
+  retained; the road corridor explicitly uses position-based height sampling, preserving
+  its previous behavior without treating pack IDs as grid IDs.
+- The final reference run selected routes 784, 801, 804, and 813: four implemented and
+  306 deferred. Of the deferrals, 262 routes failed the all-water prefilter and one
+  additional candidate failed path validation; the remainder are cap/unexamined
+  deferrals. The final 20 residents comprise one authored journey, nine zone patrols,
+  four sea routes, and six event markers. Rendered and visible-label caps remain eight.
+- Sea route 804 rendered one agent while its label advanced from `(11676.32, 314.16)`
+  to `(11677.63, 322.95)` across the sampled frames. The final valid hidden runs and
+  `build/c-game/azgaar-map-tests` pass. Transform rows were identical before and after;
+  hidden/fast-fly save guards preserved the parked location.
+- Matched screenshot wrapper runs took 6.383 s agents-disabled versus 6.356 s enabled
+  (-0.027 s), with peak RSS 1,513,056 versus 1,514,384 KiB (+1.30 MiB). These are
+  within the 0.5 s and 16 MiB ceilings, not a claimed improvement.
+- The instrumented sea view measured 0.131–0.173 ms average agent updates (0.704 ms
+  maximum sampled frame) and 284 dynamic agent uploads averaging 0.095 ms with a 0.474 ms
+  maximum, within the 0.25 ms average-update and 5 ms upload ceilings.
+- No new mesh or global instance set was added. One rendered sea agent contributes 116
+  triangles in the agent slot (four-agent ceiling: 464). `ENGINE_LOG_FPS=1` `PERF` records
+  now include whole-scene draw calls, instances, and triangles. Matched settled route-804
+  views measured 2,056 draw calls / 37,493 instances / 9,713,539 triangles agents-off
+  versus 2,061 / 37,498 / 9,714,011 agents-on: +5 / +5 / +472 triangles (+0.00486%),
+  within the 10% whole-scene budget. The route capture is
+  `/tmp2/azgaar-phase5-sea-on.jpg`; the matched logs are
+  `/tmp2/azgaar-phase5-sea-off.log` and `/tmp2/azgaar-phase5-sea-on.log`. The temporary
+  route camera and flying-camera status were restored byte-for-byte with the original
+  player/camera transforms.
+- Preserving authored route IDs intentionally changed the standalone existing-world hash
+  from `0x2b5ca05556213551` to `0x22a676a7ef9eacb9`; parser-off, parser-on, and repeated
+  loads remain identical, and the population hash remains `0x0dbd2859e614be5c`.
+- Remaining Phase 5 work is explicit: actual dungeon/encounter/portal gameplay behavior
+  (debug placeholders are implemented), final character models, and full war/event
+  simulation. Phase 6 environmental/route polish is unchanged.
+
+#### Phase 5 gameplay-marker debug implementation and acceptance results
+
+- Normal mode remains at 100 implemented / 308 deferred / zero unsupported markers and
+  20 resident agents. `ENGINE_AZGAAR_PLACEHOLDERS=1` reports 100 implemented / 13 deferred /
+  zero unsupported / 295 placeholder dispositions: the existing 249 NPC markers plus the
+  46 new dungeon/encounter/portal markers. The debug reference run accepted 70 residents
+  (14 journey/patrol/sea-route agents, six core NPC placeholders, 43 extended markers, and
+  seven event markers), below the 80-resident debug cap; rendered and visible-label caps
+  remain eight. Dungeon 95, portal 387, and encounter 406 were rejected for invalid terrain
+  and remain explicit deferrals. No normal-mode marker agents or instances were added.
+- `AzgaarAgentGui` now fetches the full debug resident bound before selecting the eight
+  highest-priority visible labels, preventing the larger pool from starving later labels.
+  The shared NPC mesh is reused; no new mesh or global instance set was added.
+- The synthetic normal/debug registry regression passes, the full build and
+  `build/c-game/azgaar-map-tests` pass, and hidden normal/debug runs complete. The final
+  nearby capture `/tmp2/azgaar-phase5-markers-final.jpg` shows `Dungeon — Dungeon
+  (placeholder)` above source marker 82 with one rendered agent and one label. The saved
+  transform database was restored byte-for-byte (SHA-256
+  `ecad783d2317d1739c76ac92a51f6caa54e03150e2524b3aa5b52628ce4632ff`).
+- Matched original-pose wrapper runs took 8.760 s normal versus 8.765 s debug (+0.005 s),
+  with maximum RSS 1,530,920 versus 1,491,356 KiB (-38.6 MiB; variance, not a claimed
+  improvement). Original-pose update averages were 0.032–0.048 ms normal versus
+  0.059–0.093 ms debug. The nearby non-hitch run measured 0.223 ms for its first 60-frame
+  window and 0.139–0.166 ms afterward; the hitch-instrumented steady windows were
+  0.155–0.171 ms (its first instrumented warm-up window was 0.274 ms).
+- The nearby hitch sample recorded 287 agent uploads averaging 0.096 ms with a 0.449 ms
+  maximum, below the 5 ms ceiling. Matched settled nearby `PERF` views measured 178 draw
+  calls / 222 instances / 3,648,929 triangles normal versus 185 / 229 / 3,649,617 debug:
+  +7 / +7 / +688 triangles (+0.01885%), below the 10% render budget.
 
 ### Phase 6 — environmental completeness and polish (follow-up)
 
@@ -705,9 +812,108 @@ population systems are stable.
 Tasks:
 
 - Add frozen-river and ice/glacier rendering or an explicit deferred asset decision.
-- Add sea-route visualization or boat/agent paths if maritime population is desired.
+- Extend sea-route visualization/boat/agent paths beyond the four-agent Phase 5 subset
+  if maritime population is desired.
 - Add support for additional biome icons and region/culture-specific prop variants.
 - Re-check trail corridor behavior and route/river/POI clearance after all content exists.
+
+#### Phase 6 frozen-river increment scope and budgets (recorded before implementation)
+
+The first environmental target is the 45 reference-map frozen rivers that have an
+SVG centerline. They reuse the existing carved river ribbon and pass; the vertex
+material flag selects a static, opaque ice surface instead of flowing-water
+refraction. The other 46 frozen metadata records have no SVG geometry and remain
+explicitly deferred. No new global instance set, agent, mesh, or default-visible
+placeholder is introduced. The 5,970 iceberg and 32 glacier polygons remain an
+outstanding mesh/streaming decision and are not silently represented by rock or
+other props.
+
+The hard caps are 45 frozen ribbon paths, zero additional instances/agents/meshes,
+and one existing river draw. Budgets are at most 50 ms added river-build time, 0.5 s
+added load/screenshot time, 16 MiB peak-RSS delta, and 10% added whole-scene triangles
+in a frozen-river view. These are ceilings, not claimed improvements; before/after
+measurements must be recorded below.
+
+#### Phase 6 frozen-river implementation and acceptance results
+
+- `AzgaarRivers` marks frozen ribbon vertices through `SceneVertex::joints`; the
+  Vulkan river pass consumes that field as vertex attribute 4. The vertex/fragment
+  shaders select a static, opaque ice surface with world-anchored ice noise and
+  cracks, while regular rivers retain the existing flowing-water path.
+- The reference run logged 280 rivers, 45 frozen ribbons, 527,208 ribbon vertices,
+  1,579,944 indices, and 132,013 hash points. The other 46 frozen metadata records
+  have no SVG geometry and remain deferred. No new instance set, agent, mesh, or
+  default-visible placeholder was added.
+- `./scripts/build.sh` and `build/c-game/azgaar-map-tests` pass. The regression
+  check covers the 45 frozen SVG centerlines. Hidden normal and top-down `Ebble`
+  captures are `/tmp2/azgaar-phase6-frozen-current.jpg` and
+  `/tmp2/azgaar-phase6-ebble-topdown.jpg`; the original transform database was
+  restored byte-for-byte (SHA-256 `ecad783d2317d1739c76ac92a51f6caa54e03150e2524b3aa5b52628ce4632ff`).
+- Matched original-pose wrapper runs measured 8.759776 s / 1,530,920 KiB before
+  versus 8.777 s / 1,540,100 KiB after (+0.017 s, +8.97 MiB), within the 0.5 s and
+  16 MiB ceilings. A first after-repeat measured 8.780 s / 1,575,040 KiB, showing
+  run-to-run RSS variance rather than a claimed improvement. River-build timings
+  were 758.4 ms before and 728.7/732.1 ms after; no additional build pass was added.
+- Settled matched `PERF` samples had identical 1,771 draw calls, 57,118 instances,
+  and 9,677,925 triangles before and after; GPU frame time was 4.317 ms versus
+  4.293 ms (variance, not a claimed improvement). The instrumented top-down frozen
+  view recorded 212 draw calls / 734 instances / 5,627,983 triangles at about
+  3.49 ms GPU frame time. There is no added geometry or triangle delta by construction.
+- Remaining Phase 6 work is the 46 metadata-only frozen records, 32 glacier
+  polygons, optional expansion beyond four sea-route agents, additional
+  biome/culture variants, and the final trail/route clearance re-check.
+
+#### Phase 6 iceberg-polygon increment scope and budgets (recorded before implementation)
+
+The first ice-polygon target is all 5,970 reference-map `iceberg` records. Their
+closed or implicitly closed outlines are triangulated as authored and appended to
+the existing river/ice mesh at sea level; this reuses the static opaque-ice shader
+and one draw without substituting rock props or adding instances/agents. The 32
+`glacier` polygons remain deferred to a separate terrain-aware increment. Duplicate
+consecutive/closing points are removed, and unknown, degenerate, or self-intersecting
+outlines receive explicit deferral/unsupported warnings rather than partial geometry.
+
+The reference data cleans to 35,729 vertices and 23,789 triangles (71,367 indices).
+Hard caps are 5,970 implemented iceberg polygons, 35,814 source vertices, and 71,622
+indices. The increment adds no draw call, instance, agent, or new mesh/pass. Budgets
+are at most 4 MiB added CPU/GPU mesh storage, 50 ms added river/ice build time, 0.5 s
+added load/screenshot time, 16 MiB peak-RSS delta, and 10% added whole-scene triangles
+in an iceberg-view sample. These are ceilings, not claimed improvements; before/after
+measurements must be recorded below. `ENGINE_AZGAAR_ICE_DISABLED=1` provides an A/B
+switch without disabling ordinary rivers.
+
+#### Phase 6 iceberg-polygon implementation and acceptance results
+
+- `AzgaarIce` retains the authored kind, size, raw type, and a missing-cell
+  sentinel. A standalone ear-clipping triangulator removes consecutive/closing
+  duplicates and rejects malformed, zero-area, and self-intersecting outlines
+  atomically. The reference run implemented all 5,970 icebergs with zero
+  deferrals; 32 glaciers remain explicitly deferred and unknown types are
+  unsupported. The mesh contains 35,729 vertices / 71,367 indices (23,789
+  triangles), bringing the shared total to 562,937 vertices / 1,651,311 indices.
+- Icebergs use a resident whole-map static mesh in the existing river/ice draw;
+  no per-tile streaming was added because the complete increment is only 2.18 MiB
+  of vertex/index data and 23,789 triangles. There are no new instances, agents,
+  draw calls, meshes, or passes. `ENGINE_AZGAAR_ICE_DISABLED=1` provides the A/B
+  control without disabling ordinary rivers.
+- `./scripts/build.sh` and `build/c-game/azgaar-map-tests` pass. Tests cover the
+  exact reference registry/triangulation totals plus concave, duplicate-point,
+  self-intersecting, zero-area, and malformed synthetic outlines. Enabled and
+  disabled hidden runs completed without new errors.
+- Matched original-pose wrapper runs measured 8.773141 s / 1,539,484 KiB enabled
+  versus 8.778361 s / 1,529,468 KiB disabled (-0.005220 s, +10,016 KiB / +9.78
+  MiB). River/ice build time was 750.2 ms versus 720.6 ms (+29.6 ms). Vertex and
+  index data add 2,286,292 bytes (2.18 MiB). All are within the recorded ceilings;
+  the wall-time difference is variance, not a claimed improvement.
+- Settled original-pose `PERF` samples had identical 1,771 draw calls and 57,118
+  instances, with 9,677,925 triangles disabled versus 9,701,714 enabled (+23,789,
+  +0.246%). The matched iceberg view had 75 draw calls / 65,595 instances in both
+  runs and 5,360,275 versus 5,384,064 triangles (+23,789, +0.444%), within 10%.
+- Enabled/disabled iceberg captures are `/tmp2/azgaar-ice-on-view.jpg` and
+  `/tmp2/azgaar-ice-off-view.jpg`; the clean enabled capture is
+  `/tmp2/azgaar-ice-clean.jpg`. The temporary flying-camera pose was restored
+  from the pre-capture database backup, including flying status 0 and the original
+  player transform at `(-3642.31, 364.64, -17204.89)`.
 
 **Acceptance**
 

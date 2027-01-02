@@ -50,14 +50,10 @@ static float smootherstepf(float t) {
 }
 
 static float controlHeightMeters(const AzgaarWorld* world, const AzgaarRoutePoint* pt) {
-    // The route point's cell is authoritative; fall back to the nearest cell
-    // when the index is out of range (Azgaar occasionally emits 0/placeholder).
-    float raw;
-    if (pt->cell < world->cellCount) {
-        raw = world->cells[pt->cell].height;
-    } else {
-        raw = azgaarWorldSampleHeightNearest(world, pt->x, pt->y);
-    }
+    // Route point cells belong to the reconstructed pack graph, not the grid.
+    // Always use the authored position for the legacy position-based road
+    // height sampling; the retained pack-cell ID is for route consumers.
+    const float raw = azgaarWorldSampleHeightNearest(world, pt->x, pt->y);
     return azgaarHeightToMeters(world, raw);
 }
 

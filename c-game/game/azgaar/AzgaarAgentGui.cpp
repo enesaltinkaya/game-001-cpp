@@ -73,8 +73,10 @@ void AzgaarAgentGuiSystem::update() {
         labelTextBuffer[i][0] = '\0';
     }
 
-    AzgaarAgentLabel labels[AZGAAR_AGENT_MAX_RESIDENT];
-    const u32 labelCount = azgaarAgentsGetLabels(labels, AZGAAR_AGENT_MAX_RESIDENT);
+    // Fetch the full debug resident bound before applying the eight-label
+    // distance/priority selection; a normal-sized fetch can starve later labels.
+    AzgaarAgentLabel labels[AZGAAR_AGENT_MAX_RESIDENT_DEBUG];
+    const u32 labelCount = azgaarAgentsGetLabels(labels, AZGAAR_AGENT_MAX_RESIDENT_DEBUG);
     engine::Entity* cameraEntity = engine::cameraGetEntity();
     engine::Camera* camera = cameraEntity
                                  ? getComponent(cameraEntity->scene, engine::Camera, cameraEntity->id)

@@ -21,6 +21,10 @@ bool startsWith(const std::string& value, const char* prefix) {
     return value.size() >= length && value.compare(0, length, prefix) == 0;
 }
 
+bool contains(const std::string& value, const char* part) {
+    return value.find(part) != std::string::npos;
+}
+
 double distanceUnitMeters(const AzgaarWorld* world) {
     if (!world) return 1.0;
     if (std::strcmp(world->distanceUnit, "px") == 0) return world->metersPerPixel;
@@ -94,23 +98,61 @@ bool enterSegment(const AzgaarWorld* world,
 
 }  // namespace
 
+AzgaarJourneyTransportDomain azgaarJourneyTransportDomain(const char* transport) {
+    const std::string name = lowerTransport(transport);
+    if (name == "stay") return AZGAAR_JOURNEY_TRANSPORT_STAY;
+    if (startsWith(name, "on foot") || startsWith(name, "horseback") ||
+        startsWith(name, "carriage") || startsWith(name, "stagecoach") ||
+        startsWith(name, "train") || startsWith(name, "automobile") ||
+        startsWith(name, "modern automobile")) {
+        return AZGAAR_JOURNEY_TRANSPORT_LAND;
+    }
+    // Check air before water so names such as "airship" are not classified as
+    // ships merely because they contain "ship".
+    if (contains(name, "air") || startsWith(name, "fly") || contains(name, "flight") ||
+        contains(name, "plane") || contains(name, "aircraft") || contains(name, "glider") ||
+        contains(name, "dragon") || contains(name, "griffin")) {
+        return AZGAAR_JOURNEY_TRANSPORT_AIR;
+    }
+    if (contains(name, "boat") || contains(name, "ship") || contains(name, "sail") ||
+        contains(name, "ferry") || contains(name, "canoe") || contains(name, "raft") ||
+        contains(name, "rowing") || contains(name, "paddle") || contains(name, "submarine")) {
+        return AZGAAR_JOURNEY_TRANSPORT_WATER;
+    }
+    return AZGAAR_JOURNEY_TRANSPORT_UNKNOWN;
+}
+
 bool azgaarJourneyTransportIsStay(const char* transport) {
-    return lowerTransport(transport) == "stay";
+    return azgaarJourneyTransportDomain(transport) == AZGAAR_JOURNEY_TRANSPORT_STAY;
 }
 
 bool azgaarJourneyTransportIsLand(const char* transport) {
-    if (azgaarJourneyTransportIsStay(transport)) return true;
-    const std::string name = lowerTransport(transport);
-    return startsWith(name, "on foot") || startsWith(name, "horseback") ||
-           startsWith(name, "carriage") || startsWith(name, "stagecoach") ||
-           startsWith(name, "train") || startsWith(name, "automobile") ||
-           startsWith(name, "modern automobile");
+    const AzgaarJourneyTransportDomain domain = azgaarJourneyTransportDomain(transport);
+    return domain == AZGAAR_JOURNEY_TRANSPORT_LAND || domain == AZGAAR_JOURNEY_TRANSPORT_STAY;
+}
+
+bool azgaarJourneyTransportIsWater(const char* transport) {
+    return azgaarJourneyTransportDomain(transport) == AZGAAR_JOURNEY_TRANSPORT_WATER;
+}
+
+bool azgaarJourneyTransportIsAir(const char* transport) {
+    return azgaarJourneyTransportDomain(transport) == AZGAAR_JOURNEY_TRANSPORT_AIR;
 }
 
 bool azgaarJourneyCanUseLandAgents(const AzgaarJourney* journey) {
     if (!journey || journey->segments.empty()) return false;
     for (const AzgaarJourneySegment& segment : journey->segments) {
         if (!azgaarJourneyTransportIsLand(segment.transport)) return false;
+    }
+    return true;
+}
+
+bool azgaarJourneyCanUseAgents(const AzgaarJourney* journey) {
+    if (!journey || journey->segments.empty()) return false;
+    for (const AzgaarJourneySegment& segment : journey->segments) {
+        if (azgaarJourneyTransportDomain(segment.transport) == AZGAAR_JOURNEY_TRANSPORT_UNKNOWN) {
+            return false;
+        }
     }
     return true;
 }

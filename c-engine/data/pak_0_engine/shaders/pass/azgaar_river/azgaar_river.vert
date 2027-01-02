@@ -3,7 +3,7 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_ARB_shading_language_include : enable
 
-// ── Azgaar river ribbon vertex shader ──────────────────────────────────
+// ── Azgaar river and ice vertex shader ─────────────────────────────────
 // Unlike the water grid, the river ribbon is authored directly in world
 // space, so there is no camera-following recentering.  Per-vertex attributes
 // (SceneVertex layout):
@@ -14,11 +14,13 @@
 //                    w signed across-channel distance (m)
 //   loc3 uv        = x arc length (for scrolling ripples), y flow factor
 //                      (0..1, discharge-normalised)
+//   loc4 joints    = material: 0 regular water, 1 frozen river, 2 ice polygon
 
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec4 inTangent;
 layout(location = 3) in vec2 inUV;
+layout(location = 4) in uint inMaterial;
 
 #include "../../includes/utils.shader"
 #include "../../includes/globalset.shader"
@@ -33,6 +35,7 @@ layout(location = 6) out float outTargetDepth;
 layout(location = 7) out float outCarveW;
 layout(location = 8) out float outBankNoise;
 layout(location = 9) out float outCarveDepth;
+layout(location = 10) flat out uint outMaterial;
 
 void main() {
     // Match the terrain's anchored clip-space path to avoid losing precision
@@ -54,4 +57,5 @@ void main() {
     outCarveW      = inNormal.x;
     outBankNoise   = inNormal.y;
     outCarveDepth  = inNormal.z;
+    outMaterial    = inMaterial;
 }

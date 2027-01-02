@@ -5,7 +5,8 @@
 
 namespace game {
 
-constexpr u32 AZGAAR_AGENT_MAX_RESIDENT = 16u;
+constexpr u32 AZGAAR_AGENT_MAX_RESIDENT = 20u;
+constexpr u32 AZGAAR_AGENT_MAX_RESIDENT_DEBUG = 80u;
 constexpr u32 AZGAAR_AGENT_MAX_RENDERED = 8u;
 constexpr u32 AZGAAR_AGENT_LABEL_CAP = 8u;
 constexpr float AZGAAR_AGENT_STREAM_RADIUS_M = 512.0f;

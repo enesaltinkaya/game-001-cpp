@@ -34,6 +34,7 @@ layout(location = 6) in float inTargetDepth;
 layout(location = 7) in float inCarveW;
 layout(location = 8) in float inBankNoise;
 layout(location = 9) in float inCarveDepth;
+layout(location = 10) flat in uint inMaterial;
 
 layout(location = 0) out vec4 outColor;  // premultiplied river layer
 // Summed water coverage for the AO pass. Additive blending clamps this to one
@@ -178,6 +179,39 @@ float rippleHeight(vec2 p, float across, float along, float t, float speed,
            windRipple(p, t, dpx, dpy);
 }
 
+vec3 evaluateIceSurface(vec3 worldPos, vec2 coord) {
+    vec3 iceNormal = vec3(0.0, 1.0, 0.0);
+    vec3 iceView = normalize(sceneBuffer.cameras[0].position.xyz - worldPos);
+    vec3 iceSunDir = normalize(-sceneBuffer.directionalLight.direction.xyz);
+    vec3 iceSunColor = sceneBuffer.directionalLight.color.rgb *
+                       sceneBuffer.directionalLight.direction.w;
+    vec4 iceShadowFull = sampleShadowFull(worldPos, iceNormal);
+    float iceContactShadow = sampleContactShadow();
+    vec3 iceShadow = iceShadowFull.rgb * iceContactShadow;
+    float iceNight = clamp(sceneBuffer.directionalLight.skyParams.x, 0.0, 1.0);
+
+    float iceNoise = 0.5 + 0.5 * snoise(vec2(coord.x * 0.42, coord.y * 0.09));
+    float iceFine = 0.5 + 0.5 * snoise(vec2(coord.x * 1.70 + 11.0,
+                                             coord.y * 0.31 - 7.0));
+    float iceCrack = smoothstep(0.80, 0.97,
+                                0.5 + 0.5 * snoise(vec2(coord.x * 0.85 + 3.0,
+                                                         coord.y * 0.12)));
+    vec3 iceBase = mix(vec3(0.36, 0.55, 0.66), vec3(0.80, 0.90, 0.96), iceNoise);
+    iceBase = mix(iceBase, vec3(0.94, 0.98, 1.0), iceFine * 0.18);
+    iceBase *= 1.0 - iceCrack * 0.24;
+
+    vec3 iceAmbient = skyEvaluateDiffuse(iceNormal);
+    vec3 iceLight = iceSunColor * max(dot(iceNormal, iceSunDir), 0.0) *
+                    iceShadow / PI + iceAmbient * 0.55;
+    vec3 iceColor = iceBase * iceLight * mix(1.0, 0.08, iceNight);
+    vec3 iceHalf = normalize(iceView + iceSunDir);
+    float iceSpec = pow(max(dot(iceNormal, iceHalf), 0.0), 96.0) *
+                    max(dot(iceNormal, iceSunDir), 0.0) * 0.18;
+    iceColor += iceSunColor * iceSpec * iceShadow;
+    if (any(isnan(iceColor)) || any(isinf(iceColor))) iceColor = vec3(0.0);
+    return clamp(iceColor, vec3(0.0), vec3(65504.0));
+}
+
 void main() {
     float time = float(sceneBuffer.time) / 1000.0;
 
@@ -211,6 +245,23 @@ void main() {
         sceneGround = texelFetch(sampler2D(textures[nonuniformEXT(pc.materialIndex)],
                                            samplers[SAMPLER_NEAREST]),
                                  ivec2(gl_FragCoord.xy), 0).a;
+    }
+
+    // Authored iceberg polygons are opaque surfaces at sea level, not river
+    // ribbons. Use scene occlusion only: river depth and sea-handoff rules would
+    // incorrectly erase ice floating over the submerged seabed.
+    if (inMaterial == 2u) {
+        float iceCoverage = 1.0;
+        if (hasScene && fragLinZ > sceneLinZ + 0.02) {
+            if (sceneGround < 0.5) discard;
+            float occlusionWidth = max(0.35, dpx * 0.75);
+            iceCoverage = 1.0 - smoothstep(0.0, occlusionWidth, fragLinZ - sceneLinZ);
+            if (iceCoverage <= 0.001) discard;
+        }
+        vec3 iceColor = evaluateIceSurface(inWorldPos, inWorldPos.xz);
+        outColor = vec4(iceColor * iceCoverage, iceCoverage);
+        outRiverCoverage = iceCoverage;
+        return;
     }
 
     // ── Smooth analytic channel depth ────────────────────────────────────
@@ -286,6 +337,28 @@ void main() {
     // cannot fade the whole river back into the bed.
     float shoreFadeWidth = max(0.12, min(max(dpx, dpy) * 8.0, colorDepth));
     if (shoreDepth <= 0.0) discard;
+
+    // Frozen rivers keep the carved ribbon and its coverage, but use a static,
+    // opaque ice surface instead of flowing-water ripples and refraction.
+    if (inMaterial == 1u) {
+        float ribbonHalfWidth = max(inCarveW * 0.5 * RIBBON_WIDTH_SCALE, 0.5);
+        float edgeFadeWidth = min(ribbonHalfWidth * 0.20, max(0.25, dpx * 0.5));
+        float edgeFade = smoothstep(0.0, max(edgeFadeWidth, 0.001),
+                                    ribbonHalfWidth - abs(inCrossCoord));
+        float iceShoreFade = smoothstep(0.0, shoreFadeWidth, shoreDepth) *
+                             channelFade * occlusionFade;
+        float iceCoverage = iceShoreFade * edgeFade;
+        if (hasScene && sceneBuffer.water.enabled > 0.5) {
+            float seaLevel = sceneBuffer.water.surfaceY.x;
+            iceCoverage *= smoothstep(-1.0, 0.0, scenePos.y - seaLevel);
+        }
+        if (iceCoverage <= 0.001) discard;
+
+        vec3 iceColor = evaluateIceSurface(inWorldPos, vec2(inCrossCoord, inArcLen));
+        outColor = vec4(iceColor * iceCoverage, iceCoverage);
+        outRiverCoverage = iceCoverage;
+        return;
+    }
 
     // ── Flow-advected ripples + wind chop ────────────────────────────────
     vec3 T = vec3(flowXZ.x, 0.0, flowXZ.y);

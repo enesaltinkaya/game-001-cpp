@@ -2,12 +2,11 @@
 
 #include "azgaar/AzgaarWorld.h"
 
-// Azgaar rivers (workstream C).  Builds the river
-// ribbon mesh (uploaded to the azgaar_river Vulkan pass), the river-point
-// spatial hash (shared with riparian workstream B and bridge workstream E),
-// and the wet-strip ground decals.  All additive and failure-tolerant: with
-// the ENGINE_AZGAAR_RIVERS_DISABLED=1 kill switch (or no river geometry) the
-// functions become no-ops.
+// Azgaar rivers and ice (workstream C / Phase 6). Builds river ribbons and
+// authored iceberg polygons into the azgaar_river Vulkan pass mesh, plus the
+// river-point spatial hash and wet-strip ground decals. All additive and
+// failure-tolerant: the kill switches or absence of both mesh families make
+// the functions no-ops.
 
 // A river-point hit from the spatial hash (10 m buckets).
 namespace game {
@@ -20,8 +19,9 @@ struct AzgaarRiverNearHit {
     float waterY;      // local river water surface height
 };
 
-// Build the ribbon mesh + hash + wet-strip decals and upload the mesh.
-// No-op when the kill switch is set or there is no river geometry.
+// Build the ribbon/iceberg mesh + hash + wet-strip decals and upload the mesh.
+// No-op when the kill switch is set or there is no river or ice geometry.
+// ENGINE_AZGAAR_ICE_DISABLED=1 disables only authored iceberg polygons.
 // `groundAt` is the heightmap source' exact heightAt callback (same contract
 // as azgaarSettlementsInit): it includes the settlement plateau, detail noise
 // and river carve, so the ribbon water surface matches the rendered terrain.

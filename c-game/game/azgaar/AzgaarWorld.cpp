@@ -1085,12 +1085,12 @@ static const AzgaarMarkerTypeDef kMarkerTypeDefs[] = {
     {"caves", "cave", AZGAAR_MARKER_CAVE, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
     {"battlefields", "battlefield", AZGAAR_MARKER_BATTLEFIELD, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
     {"brigands", "brigand", AZGAAR_MARKER_BRIGAND, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final character model deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
-    {"dungeons", "dungeon", AZGAAR_MARKER_DUNGEON, AZGAAR_MARKER_DISPOSITION_DEFERRED, "gameplay agent behavior is deferred"},
-    {"encounters", "encounter", AZGAAR_MARKER_ENCOUNTER, AZGAAR_MARKER_DISPOSITION_DEFERRED, "gameplay agent behavior is deferred"},
+    {"dungeons", "dungeon", AZGAAR_MARKER_DUNGEON, AZGAAR_MARKER_DISPOSITION_DEFERRED, "gameplay behavior is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"encounters", "encounter", AZGAAR_MARKER_ENCOUNTER, AZGAAR_MARKER_DISPOSITION_DEFERRED, "gameplay behavior is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
     {"hill-monsters", "hill-monster", AZGAAR_MARKER_HILL_MONSTER, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final character model deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
     {"lake-monsters", "lake-monster", AZGAAR_MARKER_LAKE_MONSTER, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final character model deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
     {"pirates", "pirate", AZGAAR_MARKER_PIRATE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final character model deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
-    {"portals", "portal", AZGAAR_MARKER_PORTAL, AZGAAR_MARKER_DISPOSITION_DEFERRED, "gameplay agent behavior is deferred"},
+    {"portals", "portal", AZGAAR_MARKER_PORTAL, AZGAAR_MARKER_DISPOSITION_DEFERRED, "gameplay behavior is deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
     {"sea-monsters", "sea-monster", AZGAAR_MARKER_SEA_MONSTER, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final character model deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
     {"canoes", "canoe", AZGAAR_MARKER_CANOE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
     {"customs-houses", "customs-house", AZGAAR_MARKER_CUSTOMS_HOUSE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
@@ -1115,7 +1115,8 @@ static const AzgaarMarkerTypeDef* findMarkerTypeDef(const char* type) {
 static bool markerKindHasDebugPlaceholder(AzgaarMarkerKind kind) {
     return kind == AZGAAR_MARKER_BRIGAND || kind == AZGAAR_MARKER_PIRATE ||
            kind == AZGAAR_MARKER_HILL_MONSTER || kind == AZGAAR_MARKER_LAKE_MONSTER ||
-           kind == AZGAAR_MARKER_SEA_MONSTER;
+           kind == AZGAAR_MARKER_SEA_MONSTER || kind == AZGAAR_MARKER_DUNGEON ||
+           kind == AZGAAR_MARKER_ENCOUNTER || kind == AZGAAR_MARKER_PORTAL;
 }
 
 static AzgaarMarkerDisposition effectiveMarkerDisposition(const AzgaarMarkerTypeDef* def) {
@@ -2327,10 +2328,31 @@ static void azgaarPackParseIce(AzgaarWorld* world, const AzgaarMapDocument& docu
     for (u32 i = 0u; i < count; ++i) {
         AzgaarIce& ice = world->ice[i];
         ice = AzgaarIce{};
+        ice.cell = 0xFFFFFFFFu;
+        ice.size = 1.0f;
         json_t* obj = json_array_get(array, i);
-        if (!json_is_object(obj)) continue;
+        if (!json_is_object(obj)) {
+            utils::warn("Azgaar ice record %u is not an object", i);
+            continue;
+        }
         ice.id = static_cast<u32>(jsonNumberOr(obj, "i", static_cast<double>(i)));
-        ice.cell = static_cast<u32>(jsonNumberOr(obj, "cell", jsonNumberOr(obj, "cellId", 0.0)));
+        const double cell = jsonNumberOr(obj, "cell", jsonNumberOr(obj, "cellId", -1.0));
+        if (cell >= 0.0 && cell <= 4294967295.0 && floor(cell) == cell) {
+            ice.cell = static_cast<u32>(cell);
+        } else if (json_object_get(obj, "cell") || json_object_get(obj, "cellId")) {
+            utils::warn("Azgaar ice record %u has an invalid cell reference", ice.id);
+        }
+        const double size = jsonNumberOr(obj, "size", 1.0);
+        if (isfinite(size) && size >= 0.0) ice.size = static_cast<float>(size);
+        else utils::warn("Azgaar ice record %u has an invalid size; using 1", ice.id);
+        const char* type = jsonStringOr(obj, "type", "unknown");
+        snprintf(ice.type, sizeof(ice.type), "%s", type);
+        if (strcmp(type, "iceberg") == 0) ice.kind = AZGAAR_ICE_ICEBERG;
+        else if (strcmp(type, "glacier") == 0) ice.kind = AZGAAR_ICE_GLACIER;
+        else {
+            ice.kind = AZGAAR_ICE_UNKNOWN;
+            utils::warn("Azgaar ice record %u has unsupported type '%s'", ice.id, type);
+        }
         json_t* points = json_object_get(obj, "points");
         if (!json_is_array(points)) continue;
         u32 pointCount = static_cast<u32>(json_array_size(points));
@@ -3970,20 +3992,15 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
     // stored in .map (FMG derives them via reGraph), so zone lookups from a
     // .map resolve to neutral until pack cells are reconstructed.
 
-    // Routes (section 37).  Their point cells are pack-cell indices, which do
-    // not map onto our grid cells, so blank them to force position-based
-    // height sampling in the road corridor builder.
+    // Routes (section 37).  Keep the authored pack-cell IDs on each point.
+    // They are not grid-cell IDs; the road corridor deliberately samples
+    // height by position instead of indexing the grid with these values.
     u32 routesLen          = 0u;
     const char* routesJson = azgaarRecordData(document.get(AzgaarMapRoutes), &routesLen);
     if (routesJson && routesLen > 0u) {
         json_t* routes = json_loadb(routesJson, routesLen, 0, &jerr);
         if (json_is_array(routes)) {
             parseRoutesArray(world, routes);
-            for (u32 r = 0u; r < world->routeCount; r++) {
-                for (u32 p = 0u; p < world->routes[r].pointCount; p++) {
-                    world->routes[r].points[p].cell = (u32)-1;
-                }
-            }
         }
         json_decref(routes);
     }

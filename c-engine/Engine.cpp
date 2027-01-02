@@ -109,8 +109,12 @@ void engineStart(void) {
                 double now = utils::nanos();
                 if (now - lastLog >= BILLION / 10.0) {
                     lastLog = now;
-                    utils::info("PERF: fps=%.2f gpu_frame_time=%.3f ms",
-                                utils::timer.fps, renderer.rendererElapsedGpu / MILLION);
+                    utils::info("PERF: fps=%.2f gpu_frame_time=%.3f ms draw_calls=%u instances=%u triangles=%u",
+                                utils::timer.fps,
+                                renderer.rendererElapsedGpu / MILLION,
+                                renderer.drawCalls,
+                                renderer.instanceCount,
+                                renderer.triangleCount);
                 }
             }
         }
