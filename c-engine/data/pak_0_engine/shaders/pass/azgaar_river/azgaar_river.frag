@@ -312,7 +312,10 @@ void main() {
     // Feather the waterline from the scene or analytic depth and widen the
     // band with the view footprint so it remains soft at grazing angles.
     float channelFadeWidth = max(0.35, dpx * 0.75);
-    float channelFade = smoothstep(-channelFadeWidth, 0.0, colorDepth);
+    // Scene depth may deepen water inside the channel, but it must not expand
+    // coverage past the analytic bank onto a cross-slope.
+    float channelFade = smoothstep(-channelFadeWidth, 0.0, colorDepth) *
+                        smoothstep(-channelFadeWidth, 0.0, analyticDepth);
     if (channelFade <= 0.001) discard;
 
     // ── Organic shoreline ────────────────────────────────────────────────
