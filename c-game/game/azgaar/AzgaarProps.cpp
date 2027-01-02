@@ -1,6 +1,7 @@
 #include "azgaar/AzgaarProps.h"
 #include "azgaar/AzgaarWorld.h"
 #include "azgaar/AzgaarLandmarks.h"
+#include "azgaar/AzgaarSettlements.h"
 #include "azgaar/AzgaarRivers.h"
 #include "azgaar/AzgaarWeather.h"
 #include "ecs/system/heightmap/HeightmapTerrain.h"
@@ -29,6 +30,7 @@
 #include <memory>
 #include <span>
 #include <thread>
+#include <unordered_map>
 #include <stdlib.h>
 #include <string.h>
 
@@ -60,6 +62,8 @@ namespace game {
         return sp != AZGAAR_PROP_ROCK;
     }
     static u32 g_mapSeed;                          // map hash only: scatter is stable across loads
+    static u32 g_ruralSeed;                        // authored FMG seed + map ID
+    static bool g_economicEnabled = true;
     static u32 g_treeSeedBase;                     // map hash only: tree variant seeds are cached
     static u32 g_treeVariantLimit = 8;             // variant pool size, capped by kTreeVariants
     static bool g_runtimeTextured[AZGAAR_PROP_COUNT];
@@ -408,6 +412,16 @@ namespace game {
             {"mineral", 0.12f, 0.45f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_MINERAL, 0},
         [AZGAAR_PROP_DUNE] =
             {"dune", 0.6f, 2.0f, 0.55f, 0.25f, 1.0f, AZGAAR_PROP_DUNE, 0},
+        [AZGAAR_PROP_FARM] =
+            {"farm", 4.0f, 6.0f, 0.35f, 0.0f, 0.0f, AZGAAR_PROP_FARM, 0},
+        [AZGAAR_PROP_CAMP] =
+            {"camp", 2.0f, 3.0f, 0.45f, 0.0f, 0.0f, AZGAAR_PROP_CAMP, 0},
+        [AZGAAR_PROP_WORKSHOP] =
+            {"workshop", 4.0f, 6.0f, 0.35f, 0.0f, 0.0f, AZGAAR_PROP_WORKSHOP, 0},
+        [AZGAAR_PROP_MARKET] =
+            {"market", 3.0f, 4.0f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_MARKET, 0},
+        [AZGAAR_PROP_NPC] =
+            {"npc", 1.8f, 1.8f, 1.0f, 0.0f, 0.0f, AZGAAR_PROP_NPC, 0},
     };
 
     // GPU LOD role for a species: 0 = near, 1 = far, 2 = no LOD (always visible),
@@ -456,6 +470,10 @@ namespace game {
     };
 
     static void mbEnsureCapacity(MeshBuilder* mb, u32 extraVerts, u32 extraIndices);
+    static void mbSetBridgeColorSince(MeshBuilder* mb,
+                                      u32 start,
+                                      const float color[3],
+                                      u32 texId);
 
     static void mbInit(MeshBuilder* mb, u32 vertCap, u32 idxCap) {
         mb->verts.resize(vertCap);
@@ -845,6 +863,176 @@ namespace game {
         mbGableRoof(mb, 0, 0, 0.65f, 1.0f, 0.55f, 0.48f);
     }
 
+    // Phase 3 marker variants. These are purpose-built POI meshes, not
+    // default-visible placeholders for unsupported authored records.
+    static void buildInn(MeshBuilder* mb) {
+        mbEnsureCapacity(mb, 512, 1024);
+        const float signColor[3] = {0.72f, 0.48f, 0.16f};
+        mbBox(mb, -0.08f, 0.0f, 0.0f, 0.48f, 0.52f, 0.36f);
+        mbGableRoof(mb, -0.08f, 0.0f, 0.48f, 0.95f, 0.60f, 0.42f);
+        u32 start = mb->vertCount;
+        mbBox(mb, 0.48f, 0.30f, 0.0f, 0.68f, 0.025f, 0.025f);
+        mbBox(mb, 0.48f, 0.30f, 0.52f, 0.68f, 0.12f, 0.025f);
+        mbSetBridgeColorSince(mb, start, signColor, NO_PROPS_TEX);
+    }
+
+    static void buildMerchantHouse(MeshBuilder* mb) {
+        mbEnsureCapacity(mb, 512, 1024);
+        const float cloth[3] = {0.62f, 0.24f, 0.16f};
+        buildHouse(mb);
+        u32 start = mb->vertCount;
+        mbBox(mb, 0.42f, 0.40f, 0.34f, 0.42f, 0.30f, 0.18f);
+        mbSetBridgeColorSince(mb, start, cloth, NO_PROPS_TEX);
+        start = mb->vertCount;
+        mbBox(mb, 0.16f, 0.40f, 0.0f, 0.36f, 0.025f, 0.025f);
+        mbBox(mb, 0.68f, 0.40f, 0.0f, 0.36f, 0.025f, 0.025f);
+        mbSetBridgeColorSince(mb, start, cloth, NO_PROPS_TEX);
+    }
+
+    static void buildGuildHall(MeshBuilder* mb) {
+        mbEnsureCapacity(mb, 512, 1024);
+        mbBox(mb, -0.12f, 0.0f, 0.0f, 0.52f, 0.52f, 0.32f);
+        mbGableRoof(mb, -0.12f, 0.0f, 0.52f, 0.78f, 0.60f, 0.38f);
+        mbCylinder(mb, 0.42f, 0.0f, 0.0f, 0.88f, 0.16f, 8);
+        mbCone(mb, 0.42f, 0.0f, 0.88f, 1.0f, 0.20f, 0.02f, 8);
+    }
+
+    static void buildLibrary(MeshBuilder* mb) {
+        mbEnsureCapacity(mb, 512, 1024);
+        mbBox(mb, 0.0f, 0.0f, 0.0f, 0.18f, 0.62f, 0.38f);
+        for (u32 side = 0; side < 2u; ++side) {
+            for (u32 row = 0; row < 2u; ++row) {
+                const float x = side == 0u ? -0.42f : 0.42f;
+                const float z = row == 0u ? -0.25f : 0.25f;
+                mbCylinder(mb, x, z, 0.18f, 0.72f, 0.055f, 6);
+            }
+        }
+        mbBox(mb, 0.0f, 0.0f, 0.72f, 1.0f, 0.68f, 0.42f);
+    }
+
+    static void buildFarm(MeshBuilder* mb) {
+        const float soil[3] = {0.34f, 0.22f, 0.12f};
+        const float crop[3] = {0.30f, 0.48f, 0.16f};
+        const float wall[3] = {0.62f, 0.48f, 0.30f};
+        const float roof[3] = {0.38f, 0.20f, 0.12f};
+        u32 start = mb->vertCount;
+        mbBox(mb, 0, 0, 0.0f, 0.035f, 0.85f, 0.65f);
+        mbSetBridgeColorSince(mb, start, soil, NO_PROPS_TEX);
+        for (u32 i = 0u; i < 5u; ++i) {
+            start = mb->vertCount;
+            mbBox(mb, -0.60f + static_cast<float>(i) * 0.30f, 0, 0.035f, 0.065f, 0.10f, 0.55f);
+            mbSetBridgeColorSince(mb, start, crop, NO_PROPS_TEX);
+        }
+        start = mb->vertCount;
+        mbBox(mb, 0.45f, 0, 0.035f, 0.55f, 0.22f, 0.25f);
+        mbSetBridgeColorSince(mb, start, wall, NO_PROPS_TEX);
+        start = mb->vertCount;
+        mbGableRoof(mb, 0.45f, 0, 0.55f, 1.0f, 0.28f, 0.30f);
+        mbSetBridgeColorSince(mb, start, roof, NO_PROPS_TEX);
+    }
+
+    static void buildCamp(MeshBuilder* mb) {
+        const float cloth[3] = {0.48f, 0.30f, 0.16f};
+        const float stone[3] = {0.30f, 0.30f, 0.28f};
+        const float ember[3] = {0.85f, 0.25f, 0.06f};
+        u32 start = mb->vertCount;
+        mbCone(mb, -0.25f, 0, 0.0f, 0.75f, 0.42f, 0.03f, 4);
+        mbSetBridgeColorSince(mb, start, cloth, NO_PROPS_TEX);
+        start = mb->vertCount;
+        mbCylinder(mb, 0.35f, 0.15f, 0.0f, 0.08f, 0.20f, 8);
+        mbSetBridgeColorSince(mb, start, stone, NO_PROPS_TEX);
+        start = mb->vertCount;
+        mbCylinder(mb, 0.35f, 0.15f, 0.08f, 0.16f, 0.12f, 6);
+        mbSetBridgeColorSince(mb, start, ember, NO_PROPS_TEX);
+    }
+
+    static void buildCircus(MeshBuilder* mb) {
+        mbEnsureCapacity(mb, 512, 1024);
+        const float colors[3][3] = {
+            {0.62f, 0.20f, 0.16f}, {0.20f, 0.42f, 0.62f}, {0.72f, 0.52f, 0.16f},
+        };
+        const float x[3] = {-0.32f, 0.30f, 0.0f};
+        const float z[3] = {-0.12f, -0.15f, 0.32f};
+        for (u32 i = 0; i < 3u; ++i) {
+            u32 start = mb->vertCount;
+            mbCone(mb, x[i], z[i], 0.0f, 0.72f, 0.28f, 0.02f, 6);
+            mbSetBridgeColorSince(mb, start, colors[i], NO_PROPS_TEX);
+        }
+        const float ring[3] = {0.36f, 0.30f, 0.22f};
+        u32 start = mb->vertCount;
+        mbCylinder(mb, 0.0f, 0.0f, 0.0f, 0.04f, 0.12f, 12);
+        mbSetBridgeColorSince(mb, start, ring, NO_PROPS_TEX);
+    }
+
+    static void buildFair(MeshBuilder* mb) {
+        mbEnsureCapacity(mb, 512, 1024);
+        const float cloth[3] = {0.68f, 0.36f, 0.14f};
+        const float wood[3] = {0.38f, 0.25f, 0.14f};
+        u32 start = mb->vertCount;
+        mbCone(mb, -0.25f, 0.0f, 0.0f, 0.70f, 0.30f, 0.02f, 6);
+        mbSetBridgeColorSince(mb, start, cloth, NO_PROPS_TEX);
+        start = mb->vertCount;
+        mbBox(mb, 0.30f, 0.15f, 0.0f, 0.36f, 0.30f, 0.20f);
+        mbSetBridgeColorSince(mb, start, wood, NO_PROPS_TEX);
+        start = mb->vertCount;
+        mbBox(mb, 0.30f, 0.15f, 0.36f, 0.44f, 0.34f, 0.24f);
+        mbSetBridgeColorSince(mb, start, cloth, NO_PROPS_TEX);
+    }
+
+    static void buildBattlefieldCamp(MeshBuilder* mb) {
+        mbEnsureCapacity(mb, 512, 1024);
+        const float cloth[3] = {0.28f, 0.25f, 0.20f};
+        const float ember[3] = {0.85f, 0.25f, 0.06f};
+        u32 start = mb->vertCount;
+        mbCone(mb, -0.28f, 0.0f, 0.0f, 0.62f, 0.25f, 0.02f, 5);
+        mbCone(mb, 0.28f, 0.12f, 0.0f, 0.55f, 0.22f, 0.02f, 5);
+        mbSetBridgeColorSince(mb, start, cloth, NO_PROPS_TEX);
+        start = mb->vertCount;
+        mbCylinder(mb, 0.0f, -0.25f, 0.0f, 0.12f, 0.10f, 8);
+        mbCylinder(mb, 0.0f, -0.25f, 0.12f, 0.20f, 0.08f, 6);
+        mbSetBridgeColorSince(mb, start, ember, NO_PROPS_TEX);
+    }
+
+    static void buildWorkshop(MeshBuilder* mb) {
+        const float wall[3] = {0.52f, 0.45f, 0.34f};
+        const float roof[3] = {0.25f, 0.25f, 0.23f};
+        const float iron[3] = {0.16f, 0.17f, 0.18f};
+        u32 start = mb->vertCount;
+        mbBox(mb, 0, 0, 0.0f, 0.55f, 0.60f, 0.40f);
+        mbSetBridgeColorSince(mb, start, wall, NO_PROPS_TEX);
+        start = mb->vertCount;
+        mbGableRoof(mb, 0, 0, 0.55f, 0.85f, 0.68f, 0.48f);
+        mbSetBridgeColorSince(mb, start, roof, NO_PROPS_TEX);
+        start = mb->vertCount;
+        mbBox(mb, 0.32f, 0.20f, 0.55f, 1.0f, 0.08f, 0.08f);
+        mbSetBridgeColorSince(mb, start, iron, NO_PROPS_TEX);
+        start = mb->vertCount;
+        mbBox(mb, -0.72f, 0, 0.0f, 0.16f, 0.16f, 0.12f);
+        mbSetBridgeColorSince(mb, start, iron, NO_PROPS_TEX);
+    }
+
+    static void buildMarket(MeshBuilder* mb) {
+        // Open timber stall: four posts, a counter, and a gabled canopy. The
+        // default white vertices let the authored market colour tint the stall.
+        mbBox(mb, -0.48f, -0.30f, 0.0f, 0.68f, 0.045f, 0.045f);
+        mbBox(mb,  0.48f, -0.30f, 0.0f, 0.68f, 0.045f, 0.045f);
+        mbBox(mb, -0.48f,  0.30f, 0.0f, 0.68f, 0.045f, 0.045f);
+        mbBox(mb,  0.48f,  0.30f, 0.0f, 0.68f, 0.045f, 0.045f);
+        mbBox(mb, 0.0f, 0.0f, 0.22f, 0.52f, 0.16f, 0.30f);
+        mbGableRoof(mb, 0.0f, 0.0f, 0.68f, 1.0f, 0.62f, 0.42f);
+    }
+
+    static void buildNpc(MeshBuilder* mb) {
+        // A small, readable traveller silhouette at unit height. The instance
+        // colour distinguishes journeys, patrols, and debug marker placeholders.
+        mbCylinder(mb, -0.10f, 0.0f, 0.0f, 0.42f, 0.055f, 6);
+        mbCylinder(mb,  0.10f, 0.0f, 0.0f, 0.42f, 0.055f, 6);
+        mbBox(mb, 0.0f, 0.0f, 0.38f, 0.72f, 0.18f, 0.11f);
+        mbCylinder(mb, -0.23f, 0.0f, 0.42f, 0.68f, 0.045f, 6);
+        mbCylinder(mb,  0.23f, 0.0f, 0.42f, 0.68f, 0.045f, 6);
+        mbBlob(mb, 0.0f, 0.84f, 0.0f, 0.14f, 1.0f, 17u);
+    }
+
     static void buildTower(MeshBuilder* mb) {
         mbCylinder(mb, 0, 0, 0.0f, 0.8f, 0.2f, 8);
         mbCone(mb, 0, 0, 0.8f, 1.0f, 0.26f, 0.02f, 8);
@@ -952,6 +1140,16 @@ namespace game {
         mbBlob(mb, 0.0f, 0.84f, 0.0f, 0.10f, 0.7f, 7);  // crumbled capital
     }
 
+    static void buildStatue(MeshBuilder* mb) {
+        mbEnsureCapacity(mb, 512, 1024);
+        mbBox(mb, 0.0f, 0.0f, 0.0f, 0.12f, 0.20f, 0.20f);
+        mbBox(mb, 0.0f, 0.0f, 0.12f, 0.32f, 0.12f, 0.12f);
+        mbCylinder(mb, 0.0f, 0.0f, 0.32f, 0.72f, 0.07f, 8);
+        mbBlob(mb, 0.0f, 0.80f, 0.0f, 0.10f, 0.8f, 19);
+        mbBox(mb, -0.11f, 0.0f, 0.48f, 0.62f, 0.04f, 0.04f);
+        mbBox(mb, 0.11f, 0.0f, 0.48f, 0.62f, 0.04f, 0.04f);
+    }
+
     // Ruin arch: two uprights + lintel, plus a fallen drum and rubble at the
     // base so it reads as collapsed up close.
     static void buildRuinArch(MeshBuilder* mb) {
@@ -960,6 +1158,20 @@ namespace game {
         mbBox(mb, 0, 0, 0.74f, 0.84f, 0.36f, 0.10f);           // lintel
         mbBox(mb, 0.05f, 0.30f, 0.0f, 0.13f, 0.26f, 0.055f);   // fallen drum
         mbBlob(mb, 0.42f, 0.10f, 0.05f, 0.09f, 0.7f, 31);      // rubble
+    }
+
+    static void buildCave(MeshBuilder* mb) {
+        mbEnsureCapacity(mb, 512, 1024);
+        const float dark[3] = {0.025f, 0.025f, 0.030f};
+        const float rock[3] = {0.34f, 0.33f, 0.31f};
+        u32 start = mb->vertCount;
+        mbBox(mb, 0.0f, 0.10f, 0.0f, 0.58f, 0.22f, 0.035f);
+        mbSetBridgeColorSince(mb, start, dark, NO_PROPS_TEX);
+        start = mb->vertCount;
+        mbBlob(mb, -0.34f, 0.32f, 0.0f, 0.38f, 1.0f, 23);
+        mbBlob(mb, 0.34f, 0.32f, 0.0f, 0.38f, 1.0f, 29);
+        mbBlob(mb, 0.0f, 0.68f, 0.08f, 0.36f, 0.8f, 37);
+        mbSetBridgeColorSince(mb, start, rock, NO_PROPS_TEX);
     }
 
     // Mine adit headframe: two timber posts, crossbeam, low brace, and the rock
@@ -2641,6 +2853,19 @@ namespace game {
         buildReed(&builders[AZGAAR_PROP_REED][0]);
         buildHut(&builders[AZGAAR_PROP_HUT][0]);
         buildHouse(&builders[AZGAAR_PROP_HOUSE][0]);
+        buildInn(&builders[AZGAAR_PROP_HOUSE][1]);
+        buildMerchantHouse(&builders[AZGAAR_PROP_HOUSE][2]);
+        buildGuildHall(&builders[AZGAAR_PROP_HOUSE][3]);
+        buildLibrary(&builders[AZGAAR_PROP_HOUSE][4]);
+        buildFarm(&builders[AZGAAR_PROP_FARM][0]);
+        buildCamp(&builders[AZGAAR_PROP_CAMP][0]);
+        buildCircus(&builders[AZGAAR_PROP_CAMP][1]);
+        buildFair(&builders[AZGAAR_PROP_CAMP][2]);
+        buildBattlefieldCamp(&builders[AZGAAR_PROP_CAMP][3]);
+        buildWorkshop(&builders[AZGAAR_PROP_WORKSHOP][0]);
+        if (getenv("ENGINE_AZGAAR_ECONOMIC_DISABLED") == nullptr)
+            buildMarket(&builders[AZGAAR_PROP_MARKET][0]);
+        buildNpc(&builders[AZGAAR_PROP_NPC][0]);
         buildTower(&builders[AZGAAR_PROP_TOWER][0]);
         buildWall(&builders[AZGAAR_PROP_WALL][0]);
         buildTemple(&builders[AZGAAR_PROP_TEMPLE][0]);
@@ -2650,10 +2875,32 @@ namespace game {
         buildLighthouse(&builders[AZGAAR_PROP_LIGHTHOUSE][0]);
         buildLighthouseCap(&builders[AZGAAR_PROP_LIGHTHOUSE_CAP][0]);
         buildRuinColumn(&builders[AZGAAR_PROP_RUIN_COLUMN][0]);
+        buildStatue(&builders[AZGAAR_PROP_RUIN_COLUMN][1]);
         buildRuinArch(&builders[AZGAAR_PROP_RUIN_ARCH][0]);
+        buildCave(&builders[AZGAAR_PROP_RUIN_ARCH][1]);
         buildMineFrame(&builders[AZGAAR_PROP_MINE_FRAME][0]);
         buildBridge(&builders[AZGAAR_PROP_BRIDGE][0], bridgeWoodTex, kBridgePlanks, true);
         buildBridge(&builders[AZGAAR_PROP_BRIDGE][1], bridgeWoodTex, kBridgePlanks * 2u, false);
+
+        if (getenv("ENGINE_AZGAAR_PROPS_DEBUG")) {
+            utils::info("azgaarProps: Phase 5 NPC mesh verts=%u indices=%u triangles=%u",
+                        builders[AZGAAR_PROP_NPC][0].vertCount,
+                        builders[AZGAAR_PROP_NPC][0].idxCount,
+                        builders[AZGAAR_PROP_NPC][0].idxCount / 3u);
+            const u32 poiVariants[][2] = {
+                {AZGAAR_PROP_HOUSE, 1u}, {AZGAAR_PROP_HOUSE, 2u},
+                {AZGAAR_PROP_HOUSE, 3u}, {AZGAAR_PROP_HOUSE, 4u},
+                {AZGAAR_PROP_CAMP, 1u}, {AZGAAR_PROP_CAMP, 2u}, {AZGAAR_PROP_CAMP, 3u},
+                {AZGAAR_PROP_RUIN_COLUMN, 1u}, {AZGAAR_PROP_RUIN_ARCH, 1u},
+            };
+            u32 poiVerts = 0u, poiIndices = 0u;
+            for (const auto& row : poiVariants) {
+                poiVerts += builders[row[0]][row[1]].vertCount;
+                poiIndices += builders[row[0]][row[1]].idxCount;
+            }
+            utils::info("azgaarProps: Phase 3 POI variants=9 verts=%u indices=%u geometry-bytes=%u",
+                        poiVerts, poiIndices, poiVerts * 48u + poiIndices * 4u);
+        }
 
         // [TEMP DEBUG]
         if (getenv("ENGINE_AZGAAR_PROPS_DUMP")) {
@@ -2693,7 +2940,6 @@ namespace game {
                 totalIdx += builders[s][v].idxCount;
             }
         }
-
         outVerts.resize(totalVerts);
         outIdx.resize(totalIdx);
         engine::PropsVertex* mergedVerts = outVerts.data();
@@ -2866,6 +3112,18 @@ namespace game {
         h     = (h ^ (h >> 15)) * 0x2c1b3c6du;
         h     = (h ^ (h >> 12)) * 0x297a2d39u;
         return h ^ (h >> 15);
+    }
+
+    static u64 propsInstanceHash(const engine::PropInstance* instances, u32 count) {
+        u64 hash = 1469598103934665603ull;
+        for (u32 i = 0u; i < count; ++i) {
+            const u8* bytes = reinterpret_cast<const u8*>(&instances[i]);
+            for (size_t k = 0u; k < sizeof(engine::PropInstance); ++k) {
+                hash ^= bytes[k];
+                hash *= 1099511628211ull;
+            }
+        }
+        return hash;
     }
 
     // Stable [0,1) random from a tile seed + texel index + salt.  Pure function of
@@ -3397,7 +3655,9 @@ namespace game {
         [AZGAAR_PROP_DEAD_TREE]     = 0.0002f,
         [AZGAAR_PROP_REED]          = 0.015f,
         [AZGAAR_PROP_SHRUB]         = 0.004f,
-        [AZGAAR_PROP_ROCK]          = 0.0f,
+        // Authored biome rock icons use the same base density as the separate
+        // steep/high-ground geology roll; the icon weight controls frequency.
+        [AZGAAR_PROP_ROCK]          = 0.001f,
         [AZGAAR_PROP_FLOWER]        = 0.004f,
         // Buildings never enter the biome scatter; AzgaarSettlements places them.
         [AZGAAR_PROP_HUT]    = 0.0f,
@@ -3417,6 +3677,11 @@ namespace game {
         [AZGAAR_PROP_BRIDGE]         = 0.0f,
         [AZGAAR_PROP_MINERAL]       = 0.0f,
         [AZGAAR_PROP_DUNE]          = 0.003f,
+        [AZGAAR_PROP_FARM]          = 0.0f,
+        [AZGAAR_PROP_CAMP]          = 0.0f,
+        [AZGAAR_PROP_WORKSHOP]      = 0.0f,
+        [AZGAAR_PROP_MARKET]        = 0.0f,
+        [AZGAAR_PROP_NPC]           = 0.0f,
     };
 
     // Forest understory shrub density (instances/m^2 at full tree cover and
@@ -3511,7 +3776,10 @@ namespace game {
         [AZGAAR_PROP_LIGHTHOUSE_CAP] = 0.0f, [AZGAAR_PROP_RUIN_COLUMN] = 0.0f,
         [AZGAAR_PROP_RUIN_ARCH] = 0.0f,      [AZGAAR_PROP_MINE_FRAME] = 0.0f,
         [AZGAAR_PROP_BRIDGE] = 0.0f,         [AZGAAR_PROP_MINERAL] = 1.0f,
-        [AZGAAR_PROP_DUNE] = 1.5f,
+        [AZGAAR_PROP_DUNE] = 1.5f,          [AZGAAR_PROP_FARM] = 6.0f,
+        [AZGAAR_PROP_CAMP] = 3.0f,          [AZGAAR_PROP_WORKSHOP] = 6.0f,
+        [AZGAAR_PROP_MARKET] = 2.0f,
+        [AZGAAR_PROP_NPC] = 0.0f,
     };
 
     // Effective canopy radius as a fraction of the instance's height (scale),
@@ -3539,7 +3807,10 @@ namespace game {
         [AZGAAR_PROP_LIGHTHOUSE_CAP] = 0.0f, [AZGAAR_PROP_RUIN_COLUMN] = 0.0f,
         [AZGAAR_PROP_RUIN_ARCH] = 0.0f,      [AZGAAR_PROP_MINE_FRAME] = 0.0f,
         [AZGAAR_PROP_BRIDGE] = 0.0f,         [AZGAAR_PROP_MINERAL] = 0.0f,
-        [AZGAAR_PROP_DUNE] = 0.0f,
+        [AZGAAR_PROP_DUNE] = 0.0f,          [AZGAAR_PROP_FARM] = 0.0f,
+        [AZGAAR_PROP_CAMP] = 0.0f,          [AZGAAR_PROP_WORKSHOP] = 0.0f,
+        [AZGAAR_PROP_MARKET] = 0.0f,
+        [AZGAAR_PROP_NPC] = 0.0f,
     };
 
     // Solid-radius factor (fraction of instance height/scale) at undergrowth
@@ -3564,7 +3835,10 @@ namespace game {
         [AZGAAR_PROP_LIGHTHOUSE_CAP] = 0.0f, [AZGAAR_PROP_RUIN_COLUMN] = 0.0f,
         [AZGAAR_PROP_RUIN_ARCH] = 0.0f,      [AZGAAR_PROP_MINE_FRAME] = 0.0f,
         [AZGAAR_PROP_BRIDGE] = 0.0f,         [AZGAAR_PROP_MINERAL] = 0.25f,
-        [AZGAAR_PROP_DUNE] = 0.35f,
+        [AZGAAR_PROP_DUNE] = 0.35f,         [AZGAAR_PROP_FARM] = 0.80f,
+        [AZGAAR_PROP_CAMP] = 0.35f,         [AZGAAR_PROP_WORKSHOP] = 0.80f,
+        [AZGAAR_PROP_MARKET] = 0.0f,
+        [AZGAAR_PROP_NPC] = 0.0f,
     };
 
 #define AZGAAR_PROPS_TILE_CAP 2000000u  // hard per-tile instance cap (plan B)
@@ -3666,11 +3940,16 @@ namespace game {
                     // respect their own min distance — a placed tree's large
                     // minDist/canopy must not block grass from growing at its base.
                     float sep = kMinDist[candSpecies];
-                    if (kCanopyFactor[candSpecies] > 0.0f) {
+                    const bool ruralStructure = candSpecies == AZGAAR_PROP_FARM ||
+                                                candSpecies == AZGAAR_PROP_CAMP ||
+                                                candSpecies == AZGAAR_PROP_WORKSHOP;
+                    if (kCanopyFactor[candSpecies] > 0.0f || ruralStructure) {
                         if (kMinDist[other] > sep) sep = kMinDist[other];
-                        float need = kCanopyFactor[candSpecies] * candScale +
-                                     kCanopyFactor[other] * ph->scale[i];
-                        if (need > sep) sep = need;
+                        if (kCanopyFactor[candSpecies] > 0.0f) {
+                            float need = kCanopyFactor[candSpecies] * candScale +
+                                         kCanopyFactor[other] * ph->scale[i];
+                            if (need > sep) sep = need;
+                        }
                     } else if (candSpecies == AZGAAR_PROP_SHRUB) {
                         // Undergrowth clearance: only props with real geometry at
                         // shrub height reject a shrub, and only by their solid
@@ -3704,6 +3983,12 @@ namespace game {
         if (strcmp(name, "rock") == 0) return AZGAAR_PROP_ROCK;
         if (strcmp(name, "dune") == 0) return AZGAAR_PROP_DUNE;
         return (u32)-1;  // unsupported icon
+    }
+
+    // FMG habitability is authored on a 0..100 scale.  Use it as a bounded
+    // density multiplier; unknown biomes retain the legacy neutral density.
+    static float propsHabitabilityFactor(const AzgaarWorld* world, u32 biome) {
+        return azgaarWorldBiomeHabitability(world, biome);
     }
 
     // Precompute the per-biome species mix (weighted by the biome's icon
@@ -4444,6 +4729,11 @@ namespace game {
         [AZGAAR_PROP_BRIDGE]         = 2000.0f,
         [AZGAAR_PROP_MINERAL]        = 400.0f,
         [AZGAAR_PROP_DUNE]           = 180.0f,
+        [AZGAAR_PROP_FARM]           = 1200.0f,
+        [AZGAAR_PROP_CAMP]           = 800.0f,
+        [AZGAAR_PROP_WORKSHOP]       = 1200.0f,
+        [AZGAAR_PROP_MARKET]         = 2000.0f,
+        [AZGAAR_PROP_NPC]            = 512.0f,
     };
 
     // ── Impostor tier state (plans/proctree-impostors.md Phase 2) ─────────────
@@ -4966,6 +5256,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
 
         std::vector<engine::PropInstance> cullOut;
         std::vector<engine::PropTileRange> cullRO;
+        double compactMs = 0.0;
         u32 w = 0, rc = 0;
         if (job->source && !job->source->instances.empty()) {
             cullOut.resize(job->source->instances.size());
@@ -4982,6 +5273,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                              job->capMargin,
                              &w,
                              &rc);
+            compactMs = (utils::nanos() - cT0) / 1e6;
         }
 
         if (job->isGlobal) {
@@ -5090,12 +5382,14 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                 utils::threadUnlock(&g_stateLock);
             }
         }
-        if (cHitchOn)
-            utils::info("HITCH: cull job %s(%d,%d) %.1f ms (worker)",
+        if (cHitchOn) {
+            utils::info("HITCH: cull job %s(%d,%d) %.1f ms (worker; compact %.3f ms)",
                         job->isGlobal ? (job->landmarks ? "landmarks" : "global") : "tile",
                         job->tileX,
                         job->tileZ,
-                        (utils::nanos() - cT0) / 1e6);
+                        (utils::nanos() - cT0) / 1e6,
+                        compactMs);
+        }
         delete job;
     }
 
@@ -5395,6 +5689,12 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         auto source = std::make_shared<PropsSourceSet>();
         if (instanceCount > 0) source->instances.assign(instances, instances + instanceCount);
         if (rangeCount > 0) source->ranges.assign(ranges, ranges + rangeCount);
+        if (getenv("ENGINE_AZGAAR_PROPS_DEBUG")) {
+            utils::info("azgaarProps: %s global instance-hash=%016llx count=%u",
+                        landmarks ? "landmark" : "settlement",
+                        static_cast<unsigned long long>(propsInstanceHash(instances, instanceCount)),
+                        instanceCount);
+        }
 
         PropsGlobalSet* gs = landmarks ? &g_landmarkSet : &g_globalSet;
         utils::threadLock(&g_stateLock);
@@ -5469,6 +5769,690 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         bool havePlanes;     // false when no camera was available at enqueue
         bool planesCurrent;  // captured planes match the camera transform
     };
+
+    // Rural sites are owned by the tile containing their lattice centre.  A
+    // scatter job also evaluates the neighbouring owner tiles, then keeps only
+    // instances whose final position belongs to the current tile.  Site caps
+    // are therefore independent of camera movement and tile eviction.
+    static constexpr float kRuralLatticeM       = 16.0f;
+    static constexpr float kRuralQueryMarginM   = 16.0f;
+    static constexpr u32 kRuralMaxSitesPerOwner = 14u;
+    static constexpr u32 kRuralMaxPerSite       = 4u;
+    static constexpr u32 kRuralMaxPerTile       = 512u;
+    static constexpr u32 kEconomicMaxSites      = 512u;
+    static constexpr u32 kEconomicMaxPerTile    = 64u;
+    static constexpr u32 kEconomicPerSite       = 2u;
+    static constexpr float kEconomicQueryMarginM = 16.0f;
+    static_assert(9u * kRuralMaxSitesPerOwner * kRuralMaxPerSite <= kRuralMaxPerTile,
+                  "rural owner-neighbourhood must fit the per-tile budget");
+
+    enum RuralSiteKind : u32 {
+        RURAL_SITE_FARM,
+        RURAL_SITE_CAMP,
+        RURAL_SITE_WORKSHOP,
+        RURAL_SITE_RESOURCE,
+        RURAL_SITE_GOOD,
+    };
+
+    enum RuralRejectReason : u32 {
+        RURAL_REJECT_OUTSIDE,
+        RURAL_REJECT_BOUNDARY,
+        RURAL_REJECT_WATER,
+        RURAL_REJECT_RIVER,
+        RURAL_REJECT_ROAD,
+        RURAL_REJECT_BURG,
+        RURAL_REJECT_MASK,
+        RURAL_REJECT_SLOPE,
+        RURAL_REJECT_OVERLAP,
+        RURAL_REJECT_CAP,
+        RURAL_REJECT_ASSET,
+        RURAL_REJECT_POI,
+        RURAL_REJECT_BRIDGE,
+    };
+
+    struct RuralSite {
+        float x, z;
+        i32   lx, lz;
+        u32   seed;
+        u32   kind;
+        u32   count;
+        u32   packCell;
+        u32   biome;
+        u32   goodId;
+        u32   species;
+        float tint[3];
+    };
+
+    struct RuralReport {
+        u64 candidates = 0u;
+        u64 populated = 0u;
+        u64 unpopulated = 0u;
+        u64 unsuitable = 0u;
+        u64 rollRejected = 0u;
+        u64 siteCapRejected = 0u;
+        u64 sites = 0u;
+        u64 instances = 0u;
+        double populationSum = 0.0;
+        float populationMax = 0.0f;
+        u64 biomeCandidates[AZGAAR_PROPS_MAX_BIOMES] = {};
+        u64 biomeSites[AZGAAR_PROPS_MAX_BIOMES] = {};
+        u64 farmSites = 0u, campSites = 0u, workshopSites = 0u, resourceSites = 0u;
+        u64 farmInstances = 0u, campInstances = 0u, workshopInstances = 0u, resourceInstances = 0u;
+        u64 economicCandidates = 0u, economicSites = 0u, economicInstances = 0u;
+        u64 rejectOutside = 0u, rejectBoundary = 0u, rejectWater = 0u, rejectRiver = 0u, rejectRoad = 0u;
+        u64 rejectBurg = 0u, rejectMask = 0u, rejectSlope = 0u, rejectOverlap = 0u;
+        u64 rejectCap = 0u, rejectAsset = 0u, rejectPoi = 0u, rejectBridge = 0u;
+    };
+
+    struct RuralScatterContext {
+        const AzgaarWorld* world = nullptr;
+        i32 tileX = 0, tileZ = 0;
+        float tileSize = 0.0f;
+        float originX = 0.0f, originZ = 0.0f;
+        float halfW = 0.0f, halfH = 0.0f, mpp = 1.0f;
+        float seaY = 0.0f, psnScale = 1.0f;
+        u32 psn = 0u;
+        const float* physHeights = nullptr;
+        std::vector<engine::PropInstance>* temp = nullptr;
+        u32* tempCount = nullptr;
+        u32* perSpecies = nullptr;
+        PlacedHash* placed = nullptr;
+        u32 economicCount = 0u;
+        RuralReport report = {};
+    };
+
+    static void propsRuralReject(RuralReport* report, u32 reason) {
+        switch (reason) {
+            case RURAL_REJECT_OUTSIDE: report->rejectOutside++; break;
+            case RURAL_REJECT_BOUNDARY: report->rejectBoundary++; break;
+            case RURAL_REJECT_WATER: report->rejectWater++; break;
+            case RURAL_REJECT_RIVER: report->rejectRiver++; break;
+            case RURAL_REJECT_ROAD: report->rejectRoad++; break;
+            case RURAL_REJECT_BURG: report->rejectBurg++; break;
+            case RURAL_REJECT_MASK: report->rejectMask++; break;
+            case RURAL_REJECT_SLOPE: report->rejectSlope++; break;
+            case RURAL_REJECT_OVERLAP: report->rejectOverlap++; break;
+            case RURAL_REJECT_CAP: report->rejectCap++; break;
+            case RURAL_REJECT_ASSET: report->rejectAsset++; break;
+            case RURAL_REJECT_POI: report->rejectPoi++; break;
+            case RURAL_REJECT_BRIDGE: report->rejectBridge++; break;
+            default: break;
+        }
+    }
+
+    static RuralSiteKind propsRuralChooseKind(const AzgaarWorld* world,
+                                               const AzgaarPackCell* cell,
+                                               u32 seed,
+                                               i32 lx,
+                                               i32 lz) {
+        const float roll = propsRand(seed, static_cast<u32>(lx), static_cast<u32>(lz), 0x6100u);
+        const float habitability = azgaarWorldBiomeHabitability(world, cell->biome);
+        bool rocky = cell->height >= 30u;
+        if (cell->biome < world->biomeCount && cell->biome < AZGAAR_PROPS_MAX_BIOMES) {
+            const BiomeSpecies& mix = g_biomeSpecies[cell->biome];
+            for (u32 i = 0u; i < mix.count; ++i) {
+                if (mix.species[i] == AZGAAR_PROP_ROCK) rocky = true;
+            }
+        }
+        if (cell->burg != 0u && roll < 0.30f) return RURAL_SITE_WORKSHOP;
+        if (habitability >= 0.50f && roll < 0.65f) return RURAL_SITE_FARM;
+        if (rocky && roll < 0.85f) return RURAL_SITE_RESOURCE;
+        return RURAL_SITE_CAMP;
+    }
+
+    static u32 propsRuralInstanceSpecies(const RuralSite& site, u32 index) {
+        if (site.kind == RURAL_SITE_GOOD) return site.species;
+        if (site.kind == RURAL_SITE_RESOURCE) {
+            if (index == 0u && g_variantCount[AZGAAR_PROP_MINERAL] > 0u &&
+                propsRand(site.seed, static_cast<u32>(site.lx), static_cast<u32>(site.lz),
+                          0x6110u + index) < 0.25f)
+                return AZGAAR_PROP_MINERAL;
+            return AZGAAR_PROP_ROCK;
+        }
+        if (site.kind == RURAL_SITE_FARM) return index == 0u ? AZGAAR_PROP_FARM : AZGAAR_PROP_HUT;
+        if (site.kind == RURAL_SITE_WORKSHOP)
+            return index == 0u ? AZGAAR_PROP_WORKSHOP : AZGAAR_PROP_HUT;
+        return AZGAAR_PROP_CAMP;
+    }
+
+    struct RuralSiteCacheEntry {
+        std::vector<RuralSite> sites;
+        RuralReport report = {};
+    };
+    static utils::Thread g_ruralCacheLock = {};
+    static std::unordered_map<u64, RuralSiteCacheEntry> g_ruralSiteCache;
+    static std::vector<RuralSite> g_economicSites;
+    static std::unordered_map<u32, u32> g_economicSiteByCell;
+
+    static u64 propsRuralCacheKey(i32 x, i32 z) {
+        return (static_cast<u64>(static_cast<u32>(x)) << 32) | static_cast<u32>(z);
+    }
+
+    static RuralSiteCacheEntry propsRuralBuildOwnerEntry(const AzgaarWorld* world,
+                                                          i32 ownerX,
+                                                          i32 ownerZ,
+                                                          float tileSize,
+                                                          float halfW,
+                                                          float halfH,
+                                                          float mpp) {
+        RuralSiteCacheEntry entry = {};
+        const float ownerOriginX = static_cast<float>(ownerX) * tileSize;
+        const float ownerOriginZ = static_cast<float>(ownerZ) * tileSize;
+        const i32 lx0 = static_cast<i32>(floorf(ownerOriginX / kRuralLatticeM));
+        const i32 lz0 = static_cast<i32>(floorf(ownerOriginZ / kRuralLatticeM));
+        const i32 lx1 = static_cast<i32>(floorf((ownerOriginX + tileSize - 0.001f) / kRuralLatticeM));
+        const i32 lz1 = static_cast<i32>(floorf((ownerOriginZ + tileSize - 0.001f) / kRuralLatticeM));
+        u32 acceptedSites = 0u;
+        for (i32 lz = lz0; lz <= lz1; ++lz) {
+            for (i32 lx = lx0; lx <= lx1; ++lx) {
+                const float x = static_cast<float>(lx) * kRuralLatticeM;
+                const float z = static_cast<float>(lz) * kRuralLatticeM;
+                if (x < ownerOriginX || x >= ownerOriginX + tileSize ||
+                    z < ownerOriginZ || z >= ownerOriginZ + tileSize)
+                    continue;
+                entry.report.candidates++;
+                const float mapX = (halfW - x) / mpp;
+                const float mapY = (halfH - z) / mpp;
+                if (mapX < 0.0f || mapY < 0.0f ||
+                    mapX > static_cast<float>(world->widthPx) ||
+                    mapY > static_cast<float>(world->heightPx)) {
+                    propsRuralReject(&entry.report, RURAL_REJECT_OUTSIDE);
+                    continue;
+                }
+                const u32 cellIndex = azgaarWorldFindPackCell(world, mapX, mapY);
+                const AzgaarPackCell* cell = azgaarWorldPackCellAt(world, cellIndex);
+                if (!cell) continue;
+                const float density = azgaarWorldRuralDensity(world, cellIndex);
+                if (cell->biome < AZGAAR_PROPS_MAX_BIOMES)
+                    entry.report.biomeCandidates[cell->biome]++;
+                entry.report.populationSum += cell->population;
+                entry.report.populationMax = fmaxf(entry.report.populationMax, cell->population);
+                if (cell->population <= 0.0f) entry.report.unpopulated++;
+                else if (density <= 0.0f) entry.report.unsuitable++;
+                else entry.report.populated++;
+                if (density <= 0.0f) continue;
+                u32 siteSeed = g_ruralSeed ^ (cell->id * 374761393u) ^
+                               (static_cast<u32>(lx) * 668265263u) ^
+                               (static_cast<u32>(lz) * 2246822519u);
+                if (siteSeed == 0u) siteSeed = 1u;
+                const float expected = density * kRuralLatticeM * kRuralLatticeM;
+                if (propsRand(siteSeed, static_cast<u32>(lx), static_cast<u32>(lz), 0x6102u) >= expected) {
+                    entry.report.rollRejected++;
+                    continue;
+                }
+                if (acceptedSites >= kRuralMaxSitesPerOwner) {
+                    entry.report.siteCapRejected++;
+                    continue;
+                }
+                acceptedSites++;
+                RuralSite site = {};
+                site.x = x;
+                site.z = z;
+                site.lx = lx;
+                site.lz = lz;
+                site.seed = siteSeed;
+                site.kind = propsRuralChooseKind(world, cell, siteSeed, lx, lz);
+                site.count = 2u + static_cast<u32>(
+                    propsRand(siteSeed, static_cast<u32>(lx), static_cast<u32>(lz), 0x6103u) * 3.0f);
+                if (site.count > kRuralMaxPerSite) site.count = kRuralMaxPerSite;
+                site.packCell = cell->id;
+                site.biome = cell->biome;
+                entry.sites.push_back(site);
+                entry.report.sites++;
+                if (site.biome < AZGAAR_PROPS_MAX_BIOMES) entry.report.biomeSites[site.biome]++;
+                if (site.kind == RURAL_SITE_FARM) entry.report.farmSites++;
+                else if (site.kind == RURAL_SITE_CAMP) entry.report.campSites++;
+                else if (site.kind == RURAL_SITE_WORKSHOP) entry.report.workshopSites++;
+                else entry.report.resourceSites++;
+            }
+        }
+        return entry;
+    }
+
+    static const RuralSiteCacheEntry* propsRuralOwnerEntry(const AzgaarWorld* world,
+                                                            i32 ownerX,
+                                                            i32 ownerZ,
+                                                            float tileSize,
+                                                            float halfW,
+                                                            float halfH,
+                                                            float mpp) {
+        const u64 key = propsRuralCacheKey(ownerX, ownerZ);
+        utils::threadLock(&g_ruralCacheLock);
+        auto found = g_ruralSiteCache.find(key);
+        if (found != g_ruralSiteCache.end()) {
+            const RuralSiteCacheEntry* result = &found->second;
+            utils::threadUnlock(&g_ruralCacheLock);
+            return result;
+        }
+        utils::threadUnlock(&g_ruralCacheLock);
+
+        RuralSiteCacheEntry built = propsRuralBuildOwnerEntry(world, ownerX, ownerZ, tileSize, halfW, halfH, mpp);
+        utils::threadLock(&g_ruralCacheLock);
+        auto inserted = g_ruralSiteCache.emplace(key, std::move(built));
+        const RuralSiteCacheEntry* result = &inserted.first->second;
+        utils::threadUnlock(&g_ruralCacheLock);
+        return result;
+    }
+
+    static float propsRuralGroundAt(const RuralScatterContext* ctx, float x, float z) {
+        return engine::heightmapGridBilinear(ctx->physHeights,
+                                             ctx->psn,
+                                             (x - ctx->originX) * ctx->psnScale,
+                                             (z - ctx->originZ) * ctx->psnScale);
+    }
+
+    static float propsRuralSlopeAt(const RuralScatterContext* ctx, float x, float z) {
+        const float gx = (x - ctx->originX) * ctx->psnScale;
+        const float gz = (z - ctx->originZ) * ctx->psnScale;
+        const float e = 2.0f * ctx->psnScale;
+        // Neighbouring height grids are not available in this job.  Do not
+        // clamp across a tile edge and accidentally accept water or a steep
+        // slope on the other side; report it as a boundary rejection instead.
+        if (gx - e < 0.0f || gx + e > static_cast<float>(ctx->psn - 1u) ||
+            gz - e < 0.0f || gz + e > static_cast<float>(ctx->psn - 1u))
+            return -1.0f;
+        const float dx = (engine::heightmapGridBilinear(ctx->physHeights, ctx->psn, gx + e, gz) -
+                          engine::heightmapGridBilinear(ctx->physHeights, ctx->psn, gx - e, gz)) / 4.0f;
+        const float dz = (engine::heightmapGridBilinear(ctx->physHeights, ctx->psn, gx, gz + e) -
+                          engine::heightmapGridBilinear(ctx->physHeights, ctx->psn, gx, gz - e)) / 4.0f;
+        return sqrtf(dx * dx + dz * dz);
+    }
+
+    static void propsRuralPlaceSite(RuralScatterContext* ctx, const RuralSite& site, u32& ruralCount) {
+        const AzgaarWorld* world = ctx->world;
+        const i32 lx = site.lx;
+        const i32 lz = site.lz;
+        const bool economic = site.kind == RURAL_SITE_GOOD;
+        bool economicPlaced = false;
+        for (u32 index = 0u; index < site.count; ++index) {
+            const u32 sp = propsRuralInstanceSpecies(site, index);
+            if (sp >= AZGAAR_PROP_COUNT || g_variantCount[sp] == 0u) {
+                if (economic) propsRuralReject(&ctx->report, RURAL_REJECT_ASSET);
+                continue;
+            }
+            const PropSpeciesDef* def = &kSpecies[sp];
+            float scale = def->baseMin + (def->baseMax - def->baseMin) *
+                propsRand(site.seed, static_cast<u32>(lx), static_cast<u32>(lz), 0x6220u + index);
+            if (economic && sp == AZGAAR_PROP_MINERAL) scale *= 1.5f;
+            const float yaw = propsRand(site.seed, static_cast<u32>(lx), static_cast<u32>(lz),
+                                        0x6230u + index) * 2.0f * static_cast<float>(M_PI);
+            const float angle = propsRand(site.seed, static_cast<u32>(lx), static_cast<u32>(lz),
+                                          0x6200u + index) * 2.0f * static_cast<float>(M_PI);
+            const float radius = index == 0u ? 0.0f :
+                2.5f + 7.5f * propsRand(site.seed, static_cast<u32>(lx), static_cast<u32>(lz), 0x6210u + index);
+            const float px = site.x + cosf(angle) * radius;
+            const float pz = site.z + sinf(angle) * radius;
+            if (px < ctx->originX || px >= ctx->originX + ctx->tileSize ||
+                pz < ctx->originZ || pz >= ctx->originZ + ctx->tileSize)
+                continue;
+            const float finalMapX = (ctx->halfW - px) / ctx->mpp;
+            const float finalMapY = (ctx->halfH - pz) / ctx->mpp;
+            if (finalMapX < 0.0f || finalMapY < 0.0f ||
+                finalMapX > static_cast<float>(world->widthPx) ||
+                finalMapY > static_cast<float>(world->heightPx)) {
+                propsRuralReject(&ctx->report, RURAL_REJECT_OUTSIDE);
+                continue;
+            }
+            const float ground = propsRuralGroundAt(ctx, px, pz);
+            u32 rejection = 0u;
+            if (ground < ctx->seaY + 0.05f) rejection = RURAL_REJECT_WATER;
+            else if (azgaarRiverCarveDepth(world, px, pz) > 0.04f) rejection = RURAL_REJECT_RIVER;
+            else if (roadNear(&g_roadHash, px, pz, 20.0f)) rejection = RURAL_REJECT_ROAD;
+            else if (azgaarSettlementsNearest(world, px, pz)) rejection = RURAL_REJECT_BURG;
+            else if (!vegetationMaskAllows(px, pz)) rejection = RURAL_REJECT_MASK;
+            if (!rejection) {
+                float footprint = (sp == AZGAAR_PROP_FARM || sp == AZGAAR_PROP_WORKSHOP)
+                    ? 0.85f * kSpecies[sp].baseMax
+                    : 0.45f * kSpecies[sp].baseMax;
+                if (economic) footprint = 0.45f * scale;
+                for (u32 corner = 0u; corner < 4u && !rejection; ++corner) {
+                    const float a = (static_cast<float>(corner) + 0.5f) * 0.5f * static_cast<float>(M_PI);
+                    const float qx = px + cosf(a) * footprint;
+                    const float qz = pz + sinf(a) * footprint;
+                    if (qx < ctx->originX || qx >= ctx->originX + ctx->tileSize ||
+                        qz < ctx->originZ || qz >= ctx->originZ + ctx->tileSize) {
+                        rejection = RURAL_REJECT_BOUNDARY;
+                        break;
+                    }
+                    if (propsRuralGroundAt(ctx, qx, qz) < ctx->seaY + 0.05f)
+                        rejection = RURAL_REJECT_WATER;
+                    else if (azgaarRiverCarveDepth(world, qx, qz) > 0.04f)
+                        rejection = RURAL_REJECT_RIVER;
+                    else if (roadNear(&g_roadHash, qx, qz, 4.0f))
+                        rejection = RURAL_REJECT_ROAD;
+                    else if (azgaarSettlementsNearest(world, qx, qz))
+                        rejection = RURAL_REJECT_BURG;
+                    else if (!vegetationMaskAllows(qx, qz))
+                        rejection = RURAL_REJECT_MASK;
+                }
+            }
+            if (!rejection) {
+                const float slope = propsRuralSlopeAt(ctx, px, pz);
+                if (slope < 0.0f) rejection = RURAL_REJECT_BOUNDARY;
+                else if (slope > kSpecies[sp].slopeMax) rejection = RURAL_REJECT_SLOPE;
+            }
+            if (economic && !rejection) {
+                const float halfFootprint = 0.45f * scale;
+                if (azgaarLandmarksPoiFootprintOverlap(px, pz, yaw, halfFootprint, halfFootprint))
+                    rejection = RURAL_REJECT_POI;
+                else if (azgaarLandmarksBridgeFootprintOverlap(px, pz, yaw, halfFootprint, halfFootprint))
+                    rejection = RURAL_REJECT_BRIDGE;
+            }
+            if (!rejection && placedTooClose(ctx->placed, px, pz, sp, scale))
+                rejection = RURAL_REJECT_OVERLAP;
+            u32& instanceCount = economic ? ctx->economicCount : ruralCount;
+            const u32 instanceCap = economic ? kEconomicMaxPerTile : kRuralMaxPerTile;
+            if (!rejection && (*ctx->tempCount >= AZGAAR_PROPS_TILE_CAP || instanceCount >= instanceCap))
+                rejection = RURAL_REJECT_CAP;
+            if (rejection) {
+                propsRuralReject(&ctx->report, rejection);
+                continue;
+            }
+
+            engine::PropInstance inst = {};
+            inst.pos[0] = px;
+            inst.pos[1] = ground;
+            inst.pos[2] = pz;
+            inst.yaw = yaw;
+            inst.scale = scale;
+            inst.color[0] = inst.color[1] = inst.color[2] = 1.0f;
+            if (sp == AZGAAR_PROP_HUT) {
+                inst.color[0] = 0.62f;
+                inst.color[1] = 0.48f;
+                inst.color[2] = 0.30f;
+            } else if (sp == AZGAAR_PROP_ROCK) {
+                inst.color[0] = 0.45f;
+                inst.color[1] = 0.43f;
+                inst.color[2] = 0.40f;
+            }
+            if (economic) {
+                inst.color[0] = site.tint[0];
+                inst.color[1] = site.tint[1];
+                inst.color[2] = site.tint[2];
+            }
+            inst.species = sp;
+            const u32 variants = g_variantCount[sp];
+            inst.variant = variants > 1u ? static_cast<u32>(
+                propsRand(site.seed, static_cast<u32>(lx), static_cast<u32>(lz),
+                          0x6240u + index) * static_cast<float>(variants)) : 0u;
+            (*ctx->temp)[(*ctx->tempCount)++] = inst;
+            ctx->perSpecies[sp]++;
+            placedHashInsert(ctx->placed, px, pz, sp, scale);
+            instanceCount++;
+            if (economic) {
+                economicPlaced = true;
+                ctx->report.economicInstances++;
+                continue;
+            }
+            ctx->report.instances++;
+            if (sp == AZGAAR_PROP_FARM || (sp == AZGAAR_PROP_HUT && site.kind == RURAL_SITE_FARM))
+                ctx->report.farmInstances++;
+            else if (sp == AZGAAR_PROP_CAMP)
+                ctx->report.campInstances++;
+            else if (sp == AZGAAR_PROP_WORKSHOP ||
+                     (sp == AZGAAR_PROP_HUT && site.kind == RURAL_SITE_WORKSHOP))
+                ctx->report.workshopInstances++;
+            else if (site.kind == RURAL_SITE_RESOURCE)
+                ctx->report.resourceInstances++;
+        }
+        if (economic && economicPlaced) ctx->report.economicSites++;
+    }
+
+    static void propsEconomicScatter(RuralScatterContext* ctx, u32& ruralCount) {
+        if (!g_economicEnabled) return;
+        const AzgaarWorld* world = ctx->world;
+        const AzgaarCellGrid* grid = &world->packCellGrid;
+        if (!world->packDataValid || grid->bucketStart.empty() || grid->bucketCells.empty() ||
+            grid->cols == 0u || grid->rows == 0u || grid->invBucketSize <= 0.0f)
+            return;
+
+        const float margin = kEconomicQueryMarginM;
+        float minMapX = (ctx->halfW - (ctx->originX + ctx->tileSize + margin)) / ctx->mpp;
+        float maxMapX = (ctx->halfW - (ctx->originX - margin)) / ctx->mpp;
+        float minMapY = (ctx->halfH - (ctx->originZ + ctx->tileSize + margin)) / ctx->mpp;
+        float maxMapY = (ctx->halfH - (ctx->originZ - margin)) / ctx->mpp;
+        if (maxMapX < 0.0f || maxMapY < 0.0f ||
+            minMapX > static_cast<float>(world->widthPx) ||
+            minMapY > static_cast<float>(world->heightPx))
+            return;
+        minMapX = fmaxf(minMapX, 0.0f);
+        minMapY = fmaxf(minMapY, 0.0f);
+        maxMapX = fminf(maxMapX, static_cast<float>(world->widthPx));
+        maxMapY = fminf(maxMapY, static_cast<float>(world->heightPx));
+        if (minMapX > maxMapX || minMapY > maxMapY) return;
+
+        i32 bx0 = static_cast<i32>(floorf(minMapX * grid->invBucketSize));
+        i32 bx1 = static_cast<i32>(floorf(maxMapX * grid->invBucketSize));
+        i32 by0 = static_cast<i32>(floorf(minMapY * grid->invBucketSize));
+        i32 by1 = static_cast<i32>(floorf(maxMapY * grid->invBucketSize));
+        bx0 = std::max(0, std::min(bx0, static_cast<i32>(grid->cols) - 1));
+        bx1 = std::max(0, std::min(bx1, static_cast<i32>(grid->cols) - 1));
+        by0 = std::max(0, std::min(by0, static_cast<i32>(grid->rows) - 1));
+        by1 = std::max(0, std::min(by1, static_cast<i32>(grid->rows) - 1));
+        for (i32 by = by0; by <= by1; ++by) {
+            for (i32 bx = bx0; bx <= bx1; ++bx) {
+                const u32 bucket = static_cast<u32>(by) * grid->cols + static_cast<u32>(bx);
+                if (bucket + 1u >= grid->bucketStart.size()) continue;
+                for (u32 n = grid->bucketStart[bucket]; n < grid->bucketStart[bucket + 1u]; ++n) {
+                    const u32 cellIndex = grid->bucketCells[n];
+                    const AzgaarPackCell* cell = azgaarWorldPackCellAt(world, cellIndex);
+                    if (!cell || cell->good == 0u) continue;
+                    ctx->report.economicCandidates++;
+                    auto found = g_economicSiteByCell.find(cellIndex);
+                    if (found == g_economicSiteByCell.end()) continue;
+                    propsRuralPlaceSite(ctx, g_economicSites[found->second], ruralCount);
+                }
+            }
+        }
+    }
+
+    static void propsRuralScatter(RuralScatterContext* ctx) {
+        static int hitchOn = -1;
+        if (hitchOn < 0) hitchOn = getenv("ENGINE_HITCH_DEBUG") != nullptr;
+        const AzgaarWorld* world = ctx->world;
+        if (!world || !world->packDataValid || !ctx->temp || !ctx->tempCount ||
+            !ctx->perSpecies || !ctx->placed || !ctx->physHeights)
+            return;
+
+        u32 ruralCount = 0u;
+        const RuralSiteCacheEntry* current = propsRuralOwnerEntry(world,
+                                                                  ctx->tileX,
+                                                                  ctx->tileZ,
+                                                                  ctx->tileSize,
+                                                                  ctx->halfW,
+                                                                  ctx->halfH,
+                                                                  ctx->mpp);
+        ctx->report = current->report;
+        for (const RuralSite& site : current->sites) propsRuralPlaceSite(ctx, site, ruralCount);
+
+        const i32 ownerMinX = static_cast<i32>(floorf((ctx->originX - kRuralQueryMarginM) / ctx->tileSize));
+        const i32 ownerMaxX = static_cast<i32>(floorf((ctx->originX + ctx->tileSize + kRuralQueryMarginM) / ctx->tileSize));
+        const i32 ownerMinZ = static_cast<i32>(floorf((ctx->originZ - kRuralQueryMarginM) / ctx->tileSize));
+        const i32 ownerMaxZ = static_cast<i32>(floorf((ctx->originZ + ctx->tileSize + kRuralQueryMarginM) / ctx->tileSize));
+        for (i32 ownerZ = ownerMinZ; ownerZ <= ownerMaxZ; ++ownerZ) {
+            for (i32 ownerX = ownerMinX; ownerX <= ownerMaxX; ++ownerX) {
+                if (ownerX == ctx->tileX && ownerZ == ctx->tileZ) continue;
+                const RuralSiteCacheEntry* entry = propsRuralOwnerEntry(world,
+                                                                         ownerX,
+                                                                         ownerZ,
+                                                                         ctx->tileSize,
+                                                                         ctx->halfW,
+                                                                         ctx->halfH,
+                                                                         ctx->mpp);
+                for (const RuralSite& site : entry->sites) propsRuralPlaceSite(ctx, site, ruralCount);
+            }
+        }
+        const double economicT0 = utils::nanos();
+        propsEconomicScatter(ctx, ruralCount);
+        if (hitchOn) {
+            utils::info("HITCH: economic scatter tile(%d,%d) %.3f ms",
+                        ctx->tileX, ctx->tileZ, (utils::nanos() - economicT0) / 1e6);
+        }
+    }
+
+    static const char* propsGoodDispositionName(u32 disposition) {
+        switch (disposition) {
+            case AZGAAR_GOOD_DISPOSITION_IMPLEMENTED: return "implemented";
+            case AZGAAR_GOOD_DISPOSITION_DEFERRED: return "deferred";
+            case AZGAAR_GOOD_DISPOSITION_UNSUPPORTED: return "unsupported";
+            case AZGAAR_GOOD_DISPOSITION_PLACEHOLDER: return "placeholder";
+            default: return "unknown";
+        }
+    }
+
+    static const char* propsGoodAssetName(u32 asset) {
+        switch (asset) {
+            case AZGAAR_GOOD_ASSET_ROCK: return "rock";
+            case AZGAAR_GOOD_ASSET_MINERAL: return "mineral";
+            default: return "none";
+        }
+    }
+
+    static void propsEconomicBuild(const AzgaarWorld* world) {
+        g_economicSites.clear();
+        g_economicSiteByCell.clear();
+        if (!g_economicEnabled || !world || !world->populationDataEnabled || !world->packDataValid) return;
+
+        std::vector<u32> authored(world->goods.size(), 0u);
+        std::vector<u32> suitable(world->goods.size(), 0u);
+        u32 unknownGoodCells = 0u;
+        u32 siteCapRejected = 0u;
+        for (u32 i = 0u; i < world->packCellCount; ++i) {
+            const AzgaarPackCell& cell = world->packCells[i];
+            if (cell.good == 0u) continue;
+            const AzgaarGood* good = azgaarWorldGoodById(world, cell.good);
+            if (!good) {
+                unknownGoodCells++;
+                continue;
+            }
+            const u32 goodIndex = static_cast<u32>(good - world->goods.data());
+            authored[goodIndex]++;
+            const u32 species = good->asset == AZGAAR_GOOD_ASSET_MINERAL
+                ? AZGAAR_PROP_MINERAL : AZGAAR_PROP_ROCK;
+            const bool assetReady = good->disposition == AZGAAR_GOOD_DISPOSITION_IMPLEMENTED &&
+                                    good->asset != AZGAAR_GOOD_ASSET_NONE &&
+                                    species < AZGAAR_PROP_COUNT && g_variantCount[species] > 0u;
+            if (assetReady && cell.height >= 20u) suitable[goodIndex]++;
+            if (!assetReady || cell.height < 20u) continue;
+            if (g_economicSites.size() >= kEconomicMaxSites) {
+                siteCapRejected++;
+                continue;
+            }
+
+            RuralSite site = {};
+            azgaarMapToWorld(world, cell.x, cell.y, &site.x, &site.z);
+            site.lx = static_cast<i32>(floorf(site.x / kRuralLatticeM));
+            site.lz = static_cast<i32>(floorf(site.z / kRuralLatticeM));
+            site.seed = azgaarWorldContentSeed(world) ^ cell.id * 374761393u ^ good->id * 668265263u;
+            if (site.seed == 0u) site.seed = 1u;
+            site.kind = RURAL_SITE_GOOD;
+            site.count = kEconomicPerSite;
+            site.packCell = cell.id;
+            site.biome = cell.biome;
+            site.goodId = good->id;
+            site.species = species;
+            site.tint[0] = good->tint[0];
+            site.tint[1] = good->tint[1];
+            site.tint[2] = good->tint[2];
+            g_economicSiteByCell.emplace(i, static_cast<u32>(g_economicSites.size()));
+            g_economicSites.push_back(site);
+        }
+
+        u32 implemented = 0u, deferred = 0u, unsupported = 0u;
+        for (u32 i = 0u; i < world->goods.size(); ++i) {
+            const AzgaarGood& good = world->goods[i];
+            if (good.disposition == AZGAAR_GOOD_DISPOSITION_IMPLEMENTED) implemented++;
+            else if (good.disposition == AZGAAR_GOOD_DISPOSITION_DEFERRED) deferred++;
+            else if (good.disposition == AZGAAR_GOOD_DISPOSITION_UNSUPPORTED) unsupported++;
+            const u32 species = good.asset == AZGAAR_GOOD_ASSET_MINERAL
+                ? AZGAAR_PROP_MINERAL : AZGAAR_PROP_ROCK;
+            const bool assetReady = good.disposition == AZGAAR_GOOD_DISPOSITION_IMPLEMENTED &&
+                                    good.asset != AZGAAR_GOOD_ASSET_NONE &&
+                                    species < AZGAAR_PROP_COUNT && g_variantCount[species] > 0u;
+            utils::info(
+                "azgaarEconomy: good=%u name=%s disposition=%s asset=%s asset_ready=%u "
+                "authored_cells=%u suitable_cells=%u reason=%s",
+                good.id, good.name, propsGoodDispositionName(good.disposition),
+                propsGoodAssetName(good.asset), assetReady ? 1u : 0u,
+                authored[i], suitable[i], good.dispositionReason);
+        }
+        if (unknownGoodCells > 0u) {
+            utils::warn("Azgaar pack cells reference %u unknown good IDs; economic placement skipped for them",
+                        unknownGoodCells);
+        }
+        utils::info(
+            "azgaarEconomy: goods implemented=%u deferred=%u unsupported=%u resource_sites=%u "
+            "site_cap_rejected=%u unknown_good_cells=%u",
+            implemented, deferred, unsupported, static_cast<u32>(g_economicSites.size()),
+            siteCapRejected, unknownGoodCells);
+    }
+
+    static void propsRuralLogReport(i32 tileX, i32 tileZ, const RuralReport* report) {
+        utils::info(
+            "azgaarRural: tile(%d,%d) candidates=%llu populated=%llu unpopulated=%llu unsuitable=%llu "
+            "sites=%llu instances=%llu population_sum=%.3f population_max=%.3f",
+            tileX,
+            tileZ,
+            static_cast<unsigned long long>(report->candidates),
+            static_cast<unsigned long long>(report->populated),
+            static_cast<unsigned long long>(report->unpopulated),
+            static_cast<unsigned long long>(report->unsuitable),
+            static_cast<unsigned long long>(report->sites),
+            static_cast<unsigned long long>(report->instances),
+            report->populationSum,
+            static_cast<double>(report->populationMax));
+        utils::info(
+            "azgaarRural: tile(%d,%d) rejected roll=%llu site_cap=%llu outside=%llu boundary=%llu water=%llu river=%llu "
+            "road=%llu burg=%llu mask=%llu slope=%llu overlap=%llu instance_cap=%llu",
+            tileX,
+            tileZ,
+            static_cast<unsigned long long>(report->rollRejected),
+            static_cast<unsigned long long>(report->siteCapRejected),
+            static_cast<unsigned long long>(report->rejectOutside),
+            static_cast<unsigned long long>(report->rejectBoundary),
+            static_cast<unsigned long long>(report->rejectWater),
+            static_cast<unsigned long long>(report->rejectRiver),
+            static_cast<unsigned long long>(report->rejectRoad),
+            static_cast<unsigned long long>(report->rejectBurg),
+            static_cast<unsigned long long>(report->rejectMask),
+            static_cast<unsigned long long>(report->rejectSlope),
+            static_cast<unsigned long long>(report->rejectOverlap),
+            static_cast<unsigned long long>(report->rejectCap));
+        utils::info(
+            "azgaarEconomy: tile(%d,%d) candidates=%llu sites=%llu instances=%llu "
+            "rejected asset=%llu poi=%llu bridge=%llu overlap=%llu cap=%llu",
+            tileX, tileZ,
+            static_cast<unsigned long long>(report->economicCandidates),
+            static_cast<unsigned long long>(report->economicSites),
+            static_cast<unsigned long long>(report->economicInstances),
+            static_cast<unsigned long long>(report->rejectAsset),
+            static_cast<unsigned long long>(report->rejectPoi),
+            static_cast<unsigned long long>(report->rejectBridge),
+            static_cast<unsigned long long>(report->rejectOverlap),
+            static_cast<unsigned long long>(report->rejectCap));
+        utils::info(
+            "azgaarRural: tile(%d,%d) sites farm=%llu camp=%llu workshop=%llu resource=%llu; "
+            "instances farm=%llu camp=%llu workshop=%llu resource=%llu",
+            tileX,
+            tileZ,
+            static_cast<unsigned long long>(report->farmSites),
+            static_cast<unsigned long long>(report->campSites),
+            static_cast<unsigned long long>(report->workshopSites),
+            static_cast<unsigned long long>(report->resourceSites),
+            static_cast<unsigned long long>(report->farmInstances),
+            static_cast<unsigned long long>(report->campInstances),
+            static_cast<unsigned long long>(report->workshopInstances),
+            static_cast<unsigned long long>(report->resourceInstances));
+        for (u32 b = 0u; b < AZGAAR_PROPS_MAX_BIOMES; ++b) {
+            if (report->biomeCandidates[b] == 0u && report->biomeSites[b] == 0u) continue;
+            utils::info("azgaarRural: tile(%d,%d) biome=%u candidates=%llu sites=%llu",
+                        tileX,
+                        tileZ,
+                        b,
+                        static_cast<unsigned long long>(report->biomeCandidates[b]),
+                        static_cast<unsigned long long>(report->biomeSites[b]));
+        }
+    }
 
     static void propsScatterJob(void* userData) {
         ScatterJob* job    = (ScatterJob*)userData;
@@ -5754,6 +6738,29 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             }
         }
 
+        if (g_world->populationDataEnabled && g_world->packDataValid) {
+            RuralScatterContext rural = {};
+            rural.world = g_world;
+            rural.tileX = job->tileX;
+            rural.tileZ = job->tileZ;
+            rural.tileSize = tileSize;
+            rural.originX = originX;
+            rural.originZ = originZ;
+            rural.halfW = halfW;
+            rural.halfH = halfH;
+            rural.mpp = mpp;
+            rural.seaY = seaY;
+            rural.psnScale = psnScale;
+            rural.psn = PSN;
+            rural.physHeights = physHeights.data();
+            rural.temp = &temp;
+            rural.tempCount = &tempCount;
+            rural.perSpecies = perSpecies;
+            rural.placed = &ph;
+            propsRuralScatter(&rural);
+            if (g_propsDebug) propsRuralLogReport(job->tileX, job->tileZ, &rural.report);
+        }
+
         for (u32 tz = 0; tz < TEX; tz++) {
             const float* row  = heightsData + static_cast<size_t>(tz) * TEX;
             const u32 tzN     = (tz + 1u < TEX) ? tz + 1u : TEX - 1u;
@@ -5830,7 +6837,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                     const bool  farCards     = !engine::vulkanGrassIsDisabled() && !grassCardsForceAll();
                     const u32   clusterCards = farCards ? 2u : 4u;
                     const float cardArm      = farCards ? 0.25f : 2.0f;
-                    const float cardSpawnP   = farCards ? 0.08f : 1.0f;
+                    const float cardSpawnP   = (farCards ? 0.08f : 1.0f) *
+                                               propsHabitabilityFactor(g_world, biome);
                     if (propsRand(tileSeed, tx, tz, 0xD1) < cardSpawnP) {
                         const PropSpeciesDef* gdef = &kSpecies[AZGAAR_PROP_GRASS_TUFT];
                         float baseAng =
@@ -5941,7 +6949,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                     if (roadNear(&g_roadHash, wx, wz, 20.0f) || !vegetationMaskAllows(wx, wz)) return;
                     float density =
                         kSpeciesDensity[sp] *
-                        (static_cast<float>(g_world->biomes[biome].iconsDensity) / 120.0f);
+                        (static_cast<float>(g_world->biomes[biome].iconsDensity) / 120.0f) *
+                        propsHabitabilityFactor(g_world, biome);
                     // Trees get the extra density dial (see propsTreeDensity);
                     // the _FAR twins are never picked here, but share the dial
                     // if that ever changes.  Grass / reed / shrub keep the
@@ -6062,7 +7071,8 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                     !roadNear(&g_roadHash, wx, wz, 20.0f) &&
                     vegetationMaskAllows(wx, wz)) {
                     float usD = propsUnderstoryDensity() * g_biomeSpecies[biome].understory *
-                                (static_cast<float>(g_world->biomes[biome].iconsDensity) / 120.0f);
+                                (static_cast<float>(g_world->biomes[biome].iconsDensity) / 120.0f) *
+                                propsHabitabilityFactor(g_world, biome);
                     if (propsRand(tileSeed, tx, tz, 0x1B) < usD * keep * forestBoost * (tsz * tsz)) {
                         const PropSpeciesDef* sdef = &kSpecies[AZGAAR_PROP_SHRUB];
                         float usScale =
@@ -6422,15 +7432,24 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
                     }
                 }
                 u32 total = tile->instanceCount;
+                utils::info("azgaarProps: tile(%d,%d) instance-hash=%016llx count=%u",
+                            job->tileX,
+                            job->tileZ,
+                            static_cast<unsigned long long>(
+                                propsInstanceHash(tile->source->instances.data(), total)),
+                            total);
                 utils::info(
-                    "azgaarProps: tile(%d,%d) built %u instances in %.1f KB (species: %u/%u/%u...)",
+                    "azgaarProps: tile(%d,%d) built %u instances in %.1f KB (species: %u/%u/%u... rural=%u/%u/%u)",
                     job->tileX,
                     job->tileZ,
                     total,
                     static_cast<float>(total * sizeof(engine::PropInstance)) / 1024.0f,
                     tile->perSpecies[AZGAAR_PROP_GRASS_TUFT],
                     tile->perSpecies[AZGAAR_PROP_CONIFER],
-                    tile->perSpecies[AZGAAR_PROP_DECIDUOUS]);
+                    tile->perSpecies[AZGAAR_PROP_DECIDUOUS],
+                    tile->perSpecies[AZGAAR_PROP_FARM],
+                    tile->perSpecies[AZGAAR_PROP_CAMP],
+                    tile->perSpecies[AZGAAR_PROP_WORKSHOP]);
             }
         }
         utils::threadUnlock(&g_stateLock);
@@ -6837,6 +7856,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         g_world         = world;
         g_propsDebug    = getenv("ENGINE_AZGAAR_PROPS_DEBUG") != nullptr;
         g_propsDisabled = getenv("ENGINE_AZGAAR_PROPS_DISABLED") != nullptr;
+        g_economicEnabled = getenv("ENGINE_AZGAAR_ECONOMIC_DISABLED") == nullptr;
 
         // Map seed for deterministic scatter (FNV-1a of the map name, same as the
         // heightmap detail seed).
@@ -6853,6 +7873,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
             loadSeed = static_cast<u32>(strtoul(fixed, nullptr, 0));
         g_mapSeed = h ^ loadSeed;
         if (g_mapSeed == 0) g_mapSeed = 1;
+        g_ruralSeed = azgaarWorldRuralSeed(world);
         // Generated variants are cached in cache/trees/, so their seeds must not
         // depend on the per-load seed: the shapes stay the same on every load and
         // the cache can be reused.
@@ -6893,6 +7914,7 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         }
         engine::vulkanAzgaarPropsSetMeshes(verts.data(), vCount, vCap, idx.data(), iCount, iCap);
         engine::vulkanAzgaarPropsSetVariants(g_variantTable.data(), variantCount);
+        propsEconomicBuild(world);
 
         // Impostor atlases (plans/proctree-impostors.md Phase 4): build the
         // per-variant table the lazy request scan maps tile ranges through.
@@ -7165,6 +8187,11 @@ static_assert(PROPS_IMPOSTOR_SWITCH > PROPS_LOD_CULL_MARGIN,
         if (g_pool) {
             utils::threadPoolWait(g_pool);
         }
+        utils::threadLock(&g_ruralCacheLock);
+        g_ruralSiteCache.clear();
+        g_economicSites.clear();
+        g_economicSiteByCell.clear();
+        utils::threadUnlock(&g_ruralCacheLock);
         utils::threadLock(&g_stateLock);
         propsBridgeCollidersClear();
         g_globalSet.cullCamValid = false;

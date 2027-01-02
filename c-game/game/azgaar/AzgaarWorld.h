@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string>
+
 // Caps for the FMG biome table's icon arrays (section 3).  FMG's authored icon
 // lists are short (<= ~10 entries); 16 is plenty.  Names are short species
 // keys ("conifer", "grass", ...); 16 chars covers every FMG icon name.
@@ -72,6 +74,19 @@ struct AzgaarRouteLink {
     u32 route;
 };
 
+enum AzgaarGoodAsset {
+    AZGAAR_GOOD_ASSET_NONE = 0,
+    AZGAAR_GOOD_ASSET_ROCK,
+    AZGAAR_GOOD_ASSET_MINERAL,
+};
+
+enum AzgaarGoodDisposition {
+    AZGAAR_GOOD_DISPOSITION_IMPLEMENTED = 0,
+    AZGAAR_GOOD_DISPOSITION_DEFERRED,
+    AZGAAR_GOOD_DISPOSITION_UNSUPPORTED,
+    AZGAAR_GOOD_DISPOSITION_PLACEHOLDER,
+};
+
 struct AzgaarGood {
     u32  id;
     char name[64];
@@ -81,6 +96,10 @@ struct AzgaarGood {
     char unit[32];
     float value;
     float carriage;
+    float tint[3];
+    AzgaarGoodAsset asset;
+    AzgaarGoodDisposition disposition;
+    char dispositionReason[96];
 };
 
 struct AzgaarMarket {
@@ -198,6 +217,12 @@ struct AzgaarRoute {
 // the water surface.
 constexpr float AZGAAR_RIVER_RIBBON_WIDTH_SCALE = 1.85f;
 
+enum AzgaarRiverGroup {
+    AZGAAR_RIVER_REGULAR = 0,
+    AZGAAR_RIVER_FROZEN,
+    AZGAAR_RIVER_UNKNOWN,
+};
+
 // Azgaar river (workstream C).  Metadata
 // comes from section 32 JSON; the centerline polyline comes from the SVG
 // paths in section 5, joined by `i == N`.  Widths (`width`, `sourceWidth`)
@@ -219,6 +244,7 @@ struct AzgaarRiver {
     float widthFactor;
     u32   parent;
     u32   basin;
+    AzgaarRiverGroup group; // FMG `group`: regular water or frozen water
     // Centerline polyline in map px (x,y pairs) from the SVG `d` attribute.
     std::vector<float> pointsPx;
     u32     pointCount;
@@ -278,12 +304,14 @@ enum AzgaarBurgGroup {
 #define AZGAAR_SETT_FLAG_SHANTY   (1u << 5)
 
 struct AzgaarSettlement {
-    u32   id;            // 1-based burg id
+    u32   id;            // legacy internal index, retained for existing seeds/UI
+    u32   sourceId;      // authored FMG burg `i` (zero for placeholder records)
     char  name[48];
     float wx, wz;        // world space (azgaarMapToWorld of x,y)
     float flatY;         // natural height at the centre (for the D8 plateau)
     float radiusM;       // footprint radius in metres
     float populationK;   // population in thousands
+    float suitability;   // biome habitability in [0,1], sampled at the burg
     u32   group;        // AzgaarBurgGroup
     u32   flags;        // AZGAAR_SETT_FLAG_* union
     u32   stateId;
@@ -291,10 +319,9 @@ struct AzgaarSettlement {
     float stateColor[3]; // from section 14 (state trim/band colour)
 };
 
-// FMG marker types we render 3D landmarks for (section 35, workstream E).
-// The .map stores plural `type` strings
-// ("volcanoes", "ruins", ...); anything not modelled yet (encounters,
-// dungeons, inns, ...) maps to OTHER and is skipped as Phase-5 gameplay data.
+// Stable logical identities for every FMG marker family (section 35). Raw
+// plural/singular spellings are resolved by AzgaarWorld.cpp; unknown types stay
+// OTHER and are explicitly reported as unsupported rather than silently dropped.
 enum AzgaarMarkerKind {
     AZGAAR_MARKER_OTHER = 0,
     AZGAAR_MARKER_VOLCANO,
@@ -305,6 +332,41 @@ enum AzgaarMarkerKind {
     AZGAAR_MARKER_MINE,
     AZGAAR_MARKER_BRIDGE,
     AZGAAR_MARKER_SACRED_FOREST,
+    AZGAAR_MARKER_INN,
+    AZGAAR_MARKER_MERCHANT_HOUSE,
+    AZGAAR_MARKER_GUILD_HALL,
+    AZGAAR_MARKER_LIBRARY,
+    AZGAAR_MARKER_CIRCUS,
+    AZGAAR_MARKER_FAIR,
+    AZGAAR_MARKER_STATUE,
+    AZGAAR_MARKER_CAVE,
+    AZGAAR_MARKER_BATTLEFIELD,
+    AZGAAR_MARKER_BRIGAND,
+    AZGAAR_MARKER_CANOE,
+    AZGAAR_MARKER_CUSTOMS_HOUSE,
+    AZGAAR_MARKER_DANCE,
+    AZGAAR_MARKER_DISTURBED_BURIAL,
+    AZGAAR_MARKER_DUNGEON,
+    AZGAAR_MARKER_ENCOUNTER,
+    AZGAAR_MARKER_JOUST,
+    AZGAAR_MARKER_HILL_MONSTER,
+    AZGAAR_MARKER_LAKE_MONSTER,
+    AZGAAR_MARKER_MIGRATION,
+    AZGAAR_MARKER_MIRAGE,
+    AZGAAR_MARKER_NECROPOLIS,
+    AZGAAR_MARKER_PIRATE,
+    AZGAAR_MARKER_PORTAL,
+    AZGAAR_MARKER_RIFT,
+    AZGAAR_MARKER_SEA_MONSTER,
+    AZGAAR_MARKER_PARTY,
+    AZGAAR_MARKER_KIND_COUNT,
+};
+
+enum AzgaarMarkerDisposition {
+    AZGAAR_MARKER_DISPOSITION_IMPLEMENTED = 0,
+    AZGAAR_MARKER_DISPOSITION_DEFERRED,
+    AZGAAR_MARKER_DISPOSITION_UNSUPPORTED,
+    AZGAAR_MARKER_DISPOSITION_PLACEHOLDER,
 };
 
 struct AzgaarMarker {
@@ -314,6 +376,10 @@ struct AzgaarMarker {
     float wx, wz;   // world space (azgaarMapToWorld of x,y)
     u32   cell;     // pack cell (informational)
     float size;     // FMG size scalar ~0.2..1.0 (defaults to 1)
+    AzgaarMarkerDisposition disposition;
+    std::string type;  // authored raw type, including plural/singular spelling
+    std::string name;
+    std::string note;
 };
 
 struct AzgaarWorld {
@@ -372,6 +438,10 @@ struct AzgaarWorld {
     u32    routeCount;
     std::vector<AzgaarRoute> routes;
     std::vector<AzgaarRiver> rivers;
+    // All section-32 metadata, including records without an SVG centerline.
+    // Keep this separate so metadata-only frozen rivers are not dropped or
+    // accidentally rendered as empty geometry.
+    std::vector<AzgaarRiver> riverMetadata;
     u32    riverCount;
     AzgaarRiverCarveIndex riverCarve;
     std::vector<AzgaarMarker> markers; // section 35 (workstream E)
@@ -409,6 +479,24 @@ struct AzgaarWorld {
 // (e.g. when the biome table failed to parse).  Safe to call before the world
 // is fully loaded (returns grey).
 void azgaarWorldBiomeColor(const AzgaarWorld* world, u32 biomeId, float outColor[3]);
+
+// Authored biome habitability as a bounded [0,1] multiplier.  Unknown biomes
+// are neutral so older/malformed maps retain their previous placement density.
+float azgaarWorldBiomeHabitability(const AzgaarWorld* world, u32 biomeId);
+
+// Rural site density is sites/m² per unit of authored population × habitability.
+// The cap bounds dense cells before the per-owner-tile site budget is applied.
+constexpr float AZGAAR_RURAL_SITE_DENSITY_BASE = 0.0000004f;
+constexpr float AZGAAR_RURAL_SITE_DENSITY_CAP  = 0.000005f;
+
+float azgaarWorldRuralDensity(const AzgaarWorld* world, u32 packCellIndex);
+// New content uses the authored FMG seed and map ID, not the map name.  The
+// map-name fallback is only for old files with neither value. The rural name is
+// retained for compatibility; Phase 4 economic content uses the same seed.
+u32 azgaarWorldContentSeed(const AzgaarWorld* world);
+u32 azgaarWorldRuralSeed(const AzgaarWorld* world);
+
+const AzgaarGood* azgaarWorldGoodById(const AzgaarWorld* world, u32 id);
 
 void azgaarMapToWorld(const AzgaarWorld* world, float mapX, float mapY, float* outWx, float* outWz);
 

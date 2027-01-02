@@ -1,5 +1,6 @@
 #include "azgaar/AzgaarLandmarks.h"
 #include "azgaar/AzgaarProps.h"
+#include "azgaar/AzgaarRoadCorridor.h"
 #include "azgaar/AzgaarRivers.h"
 #include "azgaar/AzgaarWorld.h"
 #include "renderer/decal/Decal.h"
@@ -15,8 +16,8 @@
  * Landmark and route-crossing pass at load: each modelled marker kind becomes
  * deterministic props (seeded by map name + marker id) uploaded to the
  * azgaar_props pass' landmark slot; hot-springs/water-sources become pool
- * decals; sacred-forests publish 300 m density discs for the scatter's
- * azgaarLandmarksForestBoost query.
+ * decals; sacred-forests publish marker-size-scaled 300 m density discs for
+ * the scatter's azgaarLandmarksForestBoost query.
  *
  * Kill switch: ENGINE_AZGAAR_LANDMARKS_DISABLED=1.
  */
@@ -52,6 +53,13 @@ static float landClamp01Jit(u32 seed, u32 salt, float lo, float hi) {
     return lo + (hi - lo) * landRand(seed, salt);
 }
 
+// FMG marker size is a physical scale multiplier.  Invalid or missing values
+// retain the legacy unit scale rather than producing inverted/NaN transforms.
+static float landMarkerSize(const AzgaarMarker* m) {
+    const float size = m->size;
+    return (isfinite(size) && size > 0.0f) ? size : 1.0f;
+}
+
 // ── State ──────────────────────────────────────────────────────────────────
 
 static const AzgaarWorld* g_world = nullptr;
@@ -70,9 +78,52 @@ static std::vector<u32> g_decals;
 // read it via azgaarLandmarksForestBoost while tiles stream).
 struct LandDisc {
     float wx, wz;
+    float radius;
 };
 static std::vector<LandDisc> g_discs;
 static volatile u32 g_discCount = 0;
+
+// Footprints of the Phase 3 POIs are retained separately so settlement building
+// generation can avoid them after landmarks have been uploaded.
+struct LandPoiFootprint {
+    float x, z, yaw, halfX, halfZ;
+};
+static std::vector<LandPoiFootprint> g_poiFootprints;
+
+enum LandPoiRejection {
+    LAND_POI_REJECT_WATER = 0,
+    LAND_POI_REJECT_RIVER,
+    LAND_POI_REJECT_ROAD,
+    LAND_POI_REJECT_SLOPE,
+    LAND_POI_REJECT_OVERLAP,
+    LAND_POI_REJECT_BOUNDARY,
+    LAND_POI_REJECT_CAP,
+    LAND_POI_REJECT_COUNT,
+};
+static u32 g_poiRejections[LAND_POI_REJECT_COUNT] = {};
+static bool g_poiDebug = false;
+static bool g_poiDisabled = false;
+static const AzgaarMarker* g_poiCurrentMarker = nullptr;
+static u32 g_poiDebugSampleMarker = 0u;
+
+static bool landFootprintsOverlap(float ax, float az, float ayaw, float ahx, float ahz,
+                                  float bx, float bz, float byaw, float bhx, float bhz);
+
+static bool landIsPoiKind(AzgaarMarkerKind kind) {
+    switch (kind) {
+    case AZGAAR_MARKER_INN:
+    case AZGAAR_MARKER_MERCHANT_HOUSE:
+    case AZGAAR_MARKER_GUILD_HALL:
+    case AZGAAR_MARKER_LIBRARY:
+    case AZGAAR_MARKER_CIRCUS:
+    case AZGAAR_MARKER_FAIR:
+    case AZGAAR_MARKER_STATUE:
+    case AZGAAR_MARKER_CAVE:
+    case AZGAAR_MARKER_BATTLEFIELD: return true;
+    default: return false;
+    }
+}
+
 #define LANDMARK_FOREST_DISC_R 300.0f
 #define LANDMARK_FOREST_BOOST 3.0f
 
@@ -111,6 +162,183 @@ static void landPush(engine::PropInstance* temp, u32 cap, u32* w,
 
 static float landGroundY(float (*groundAt)(void*, float, float), void* ud, float wx, float wz) {
     return groundAt ? groundAt(ud, wx, wz) : 0.0f;
+}
+
+// Approximate oriented footprints used only for clearance between authored
+// landmarks. They are deliberately conservative for the procedural meshes.
+static bool landInstanceFootprint(const engine::PropInstance& p, float* outX, float* outZ) {
+    const float s = p.scale;
+    if (!isfinite(s) || s <= 0.0f) return false;
+    const float ws = p.widthScale > 0.0f ? p.widthScale : 1.0f;
+    switch (p.species) {
+    case AZGAAR_PROP_HUT: *outX = 0.42f * s; *outZ = 0.42f * s; break;
+    case AZGAAR_PROP_HOUSE:
+        if (p.variant == 2u) { *outX = 0.75f * s; *outZ = 0.55f * s; }
+        else if (p.variant == 3u || p.variant == 4u) { *outX = 0.70f * s; *outZ = 0.45f * s; }
+        else { *outX = 0.65f * s; *outZ = 0.50f * s; }
+        break;
+    case AZGAAR_PROP_TOWER: *outX = 0.22f * s; *outZ = 0.22f * s; break;
+    case AZGAAR_PROP_WALL: *outX = 0.85f * s; *outZ = 0.12f * s; break;
+    case AZGAAR_PROP_TEMPLE: *outX = 0.55f * s; *outZ = 0.50f * s; break;
+    case AZGAAR_PROP_DOCK: *outX = 0.55f * s; *outZ = 0.20f * s; break;
+    case AZGAAR_PROP_GATE: *outX = 0.65f * s; *outZ = 0.15f * s; break;
+    case AZGAAR_PROP_VOLCANO: *outX = s; *outZ = s; break;
+    case AZGAAR_PROP_LIGHTHOUSE:
+    case AZGAAR_PROP_LIGHTHOUSE_CAP: *outX = 0.20f * s; *outZ = 0.20f * s; break;
+    case AZGAAR_PROP_RUIN_COLUMN:
+        *outX = (p.variant == 1u ? 0.22f : 0.16f) * s;
+        *outZ = (p.variant == 1u ? 0.22f : 0.16f) * s;
+        break;
+    case AZGAAR_PROP_RUIN_ARCH:
+        *outX = (p.variant == 1u ? 0.75f : 0.40f) * s;
+        *outZ = (p.variant == 1u ? 0.45f : 0.15f) * s;
+        break;
+    case AZGAAR_PROP_MINE_FRAME: *outX = 0.55f * s; *outZ = 0.25f * s; break;
+    case AZGAAR_PROP_BRIDGE:
+        *outX = AZGAAR_BRIDGE_HALF_WIDTH * s * ws + 0.5f;
+        *outZ = 0.5f * s + 0.5f;
+        break;
+    case AZGAAR_PROP_FARM: *outX = 0.65f * s; *outZ = 0.65f * s; break;
+    case AZGAAR_PROP_CAMP:
+        if (p.variant == 1u) { *outX = 0.70f * s; *outZ = 0.70f * s; }
+        else if (p.variant == 2u) { *outX = 0.65f * s; *outZ = 0.45f * s; }
+        else { *outX = 0.55f * s; *outZ = 0.45f * s; }
+        break;
+    case AZGAAR_PROP_WORKSHOP: *outX = 0.75f * s; *outZ = 0.50f * s; break;
+    case AZGAAR_PROP_ROCK: *outX = 0.60f * s; *outZ = 0.60f * s; break;
+    case AZGAAR_PROP_DEAD_TREE: *outX = 0.15f * s; *outZ = 0.15f * s; break;
+    default: *outX = 0.50f * s; *outZ = 0.50f * s; break;
+    }
+    return true;
+}
+
+static int landPoiTerrainRejection(const AzgaarWorld* world,
+                                   float (*groundAt)(void*, float, float), void* ud,
+                                   float x, float z, float* outY) {
+    const float mapX = static_cast<float>(world->widthPx * 0.5) - x / static_cast<float>(world->metersPerPixel);
+    const float mapY = static_cast<float>(world->heightPx * 0.5) - z / static_cast<float>(world->metersPerPixel);
+    // FMG heights 0..19 are water; 20 is the dry coastline baseline. Testing
+    // the authored field avoids rejecting dry coast points merely because the
+    // render/source height is exactly sea level (or detail noise dips below it).
+    const float authoredHeight = azgaarWorldSampleHeightNearest(world, mapX, mapY);
+    const float smoothHeight = azgaarWorldSampleHeightSmooth(world, mapX, mapY);
+    float y = landGroundY(groundAt, ud, x, z);
+    if (g_poiDebug && g_poiCurrentMarker && g_poiCurrentMarker->id != g_poiDebugSampleMarker) {
+        g_poiDebugSampleMarker = g_poiCurrentMarker->id;
+        utils::info("azgaarLandmarks: POI sample marker=%u type=%s map=(%.2f, %.2f) authored-height=%.2f smooth-height=%.2f ground=%.2f",
+                    g_poiCurrentMarker->id, g_poiCurrentMarker->type.c_str(), mapX, mapY,
+                    authoredHeight, smoothHeight, y);
+    }
+    // The nearest cell preserves the authored coast baseline, while the smooth
+    // field reflects the rendered shoreline. Reject only when both say water;
+    // this avoids false rejects on dry coast interpolation without placing in
+    // a body of water that is water in both representations.
+    if (authoredHeight < AZGAAR_SEA_LEVEL_HEIGHT &&
+        smoothHeight < AZGAAR_SEA_LEVEL_HEIGHT)
+        return LAND_POI_REJECT_WATER;
+    const float seaLevel = azgaarSeaLevelMeters(world);
+    if (y < seaLevel) y = seaLevel;
+    if (azgaarRiverCarveDepth(world, x, z) > 0.04f) return LAND_POI_REJECT_RIVER;
+    float roadY;
+    if (azgaarRoadCorridorSample(x, z, y, &roadY)) return LAND_POI_REJECT_ROAD;
+    *outY = y;
+    return -1;
+}
+
+static int landPoiCanPlace(const AzgaarWorld* world,
+                           float (*groundAt)(void*, float, float), void* ud,
+                           float x, float z, float yaw, float halfX, float halfZ,
+                           const engine::PropInstance* temp, u32 write, float* outY) {
+    const float radius = sqrtf(halfX * halfX + halfZ * halfZ);
+    const float halfW = static_cast<float>(world->widthPx * 0.5) * static_cast<float>(world->metersPerPixel);
+    const float halfH = static_cast<float>(world->heightPx * 0.5) * static_cast<float>(world->metersPerPixel);
+    if (x - radius < -halfW || x + radius > halfW || z - radius < -halfH || z + radius > halfH)
+        return LAND_POI_REJECT_BOUNDARY;
+
+    int rejection = landPoiTerrainRejection(world, groundAt, ud, x, z, outY);
+    if (rejection >= 0) return rejection;
+    const float centerY = *outY;
+    const float c = cosf(yaw), s = sinf(yaw);
+    const float lx[4] = {halfX, -halfX, halfX, -halfX};
+    const float lz[4] = {halfZ, halfZ, -halfZ, -halfZ};
+    for (u32 k = 0; k < 4u; ++k) {
+        const float px = x + c * lx[k] + s * lz[k];
+        const float pz = z - s * lx[k] + c * lz[k];
+        float sampleY;
+        rejection = landPoiTerrainRejection(world, groundAt, ud, px, pz, &sampleY);
+        if (rejection >= 0) return rejection;
+        const float distance = sqrtf(lx[k] * lx[k] + lz[k] * lz[k]);
+        if (fabsf(sampleY - centerY) > 0.75f * distance + 0.5f) return LAND_POI_REJECT_SLOPE;
+    }
+
+    // Check against every previously authored landmark and earlier POI piece.
+    // Settlement buildings are generated later and query g_poiFootprints.
+    for (u32 i = 0; i < write; ++i) {
+        float otherX, otherZ;
+        if (!landInstanceFootprint(temp[i], &otherX, &otherZ)) continue;
+        if (landFootprintsOverlap(x, z, yaw, halfX + 0.5f, halfZ + 0.5f,
+                                  temp[i].pos[0], temp[i].pos[2], temp[i].yaw,
+                                  otherX + 0.5f, otherZ + 0.5f))
+            return LAND_POI_REJECT_OVERLAP;
+    }
+    return -1;
+}
+
+static void landPushPoi(engine::PropInstance* temp, u32 cap, u32* w,
+                        const AzgaarWorld* world,
+                        float (*groundAt)(void*, float, float), void* ud,
+                        float x, float z, float yaw, float scale, u32 species, u32 variant,
+                        float cr, float cg, float cb, float halfX, float halfZ) {
+    if (*w >= cap) {
+        g_poiRejections[LAND_POI_REJECT_CAP]++;
+        return;
+    }
+    const float authoredX = x, authoredZ = z;
+    float y;
+    int rejection = landPoiCanPlace(world, groundAt, ud, x, z, yaw, halfX, halfZ, temp, *w, &y);
+    if (rejection >= 0) {
+        // Try a bounded, deterministic ring around the authored point. This
+        // keeps roadside/town POIs when a short clearance offset is sufficient;
+        // failure is still explicit when no valid footprint exists.
+        const float maxOffset = 64.0f;
+        for (u32 ring = 1u; ring <= 4u && rejection >= 0; ++ring) {
+            const float radius = maxOffset * static_cast<float>(ring) / 4.0f;
+            for (u32 k = 0u; k < 8u; ++k) {
+                const float angle = yaw + static_cast<float>(k) * (2.0f * M_PI / 8.0f);
+                const float px = x + cosf(angle) * radius;
+                const float pz = z + sinf(angle) * radius;
+                const int candidate = landPoiCanPlace(world, groundAt, ud, px, pz, yaw,
+                                                      halfX, halfZ, temp, *w, &y);
+                if (candidate < 0) {
+                    x = px;
+                    z = pz;
+                    rejection = -1;
+                    break;
+                }
+                rejection = candidate;
+            }
+        }
+    }
+    if (rejection >= 0) {
+        g_poiRejections[rejection]++;
+        if (g_poiDebug && g_poiCurrentMarker) {
+            utils::info("azgaarLandmarks: POI marker=%u type=%s rejected reason=%d at (%.1f, %.1f)",
+                        g_poiCurrentMarker->id, g_poiCurrentMarker->type.c_str(), rejection,
+                        authoredX, authoredZ);
+        }
+        return;
+    }
+    if (g_poiDebug && g_poiCurrentMarker && (x != authoredX || z != authoredZ)) {
+        utils::info("azgaarLandmarks: POI marker=%u type=%s clearance offset to (%.1f, %.1f)",
+                    g_poiCurrentMarker->id, g_poiCurrentMarker->type.c_str(), x, z);
+    }
+    landPush(temp, cap, w, x, y, z, yaw, scale, species, cr, cg, cb,
+             0.0f, 0.0f, 0.0f, 1.0f, variant);
+    if (g_poiDebug && g_poiCurrentMarker) {
+        utils::info("azgaarLandmarks: POI placed marker=%u type=%s species=%u variant=%u pos=(%.1f, %.1f, %.1f)",
+                    g_poiCurrentMarker->id, g_poiCurrentMarker->type.c_str(), species, variant, x, y, z);
+    }
+    g_poiFootprints.push_back({x, z, yaw, halfX, halfZ});
 }
 
 // Automatic bridges are derived from the same world-space river centerlines
@@ -360,6 +588,7 @@ static void landGenVolcano(const AzgaarMarker* m, u32 seed,
     float jit   = landClamp01Jit(seed, 1, 0.90f, 1.10f);
     float scale = landClamp01Jit(seed, 2, 420.0f, 850.0f);
     if (scale > 900.0f) scale = 900.0f;
+    scale *= landMarkerSize(m);
     float gy = landGroundY(groundAt, ud, m->wx, m->wz);
     landPush(temp, cap, w, m->wx, gy, m->wz,
              landRand(seed, 3) * 2.0f * M_PI, scale, AZGAAR_PROP_VOLCANO,
@@ -371,7 +600,7 @@ static void landGenVolcano(const AzgaarMarker* m, u32 seed,
 static void landGenLighthouse(const AzgaarMarker* m, u32 seed,
                               float (*groundAt)(void*, float, float), void* ud,
                               engine::PropInstance* temp, u32 cap, u32* w) {
-    float h   = landClamp01Jit(seed, 1, 22.0f, 30.0f);
+    float h   = landClamp01Jit(seed, 1, 22.0f, 30.0f) * landMarkerSize(m);
     float jit = landClamp01Jit(seed, 2, 0.92f, 1.08f);
     float yaw = landRand(seed, 3) * 2.0f * M_PI;
     float gy  = landGroundY(groundAt, ud, m->wx, m->wz);
@@ -386,19 +615,20 @@ static void landGenRuins(const AzgaarMarker* m, u32 seed,
                          float (*groundAt)(void*, float, float), void* ud,
                          engine::PropInstance* temp, u32 cap, u32* w) {
     u32   n  = 3u + static_cast<u32>(landRand(seed, 1) * 3.0f); // 3..5
+    const float size = landMarkerSize(m);
     float ga = 2.39996f;                              // golden angle
     for (u32 k = 0; k < n; k++) {
         u32   salt = 10u + k * 7u;
         float ang  = ga * static_cast<float>(k) + landRand(seed, salt) * 0.5f;
-        float rad  = 4.0f + 18.0f * sqrtf(landRand(seed, salt + 1u));
+        float rad  = (4.0f + 18.0f * sqrtf(landRand(seed, salt + 1u))) * size;
         float px   = m->wx + cosf(ang) * rad;
         float pz   = m->wz + sinf(ang) * rad;
         float gy   = landGroundY(groundAt, ud, px, pz);
-        float sink = 0.3f + 1.2f * landRand(seed, salt + 2u); // half-buried
+        float sink = (0.3f + 1.2f * landRand(seed, salt + 2u)) * size; // half-buried
         float jit  = landClamp01Jit(seed, salt + 3u, 0.85f, 1.15f);
         bool  col  = landRand(seed, salt + 4u) < 0.7f;
-        float sc   = col ? landClamp01Jit(seed, salt + 5u, 2.5f, 4.5f)
-                         : landClamp01Jit(seed, salt + 5u, 3.0f, 5.0f);
+        float sc   = (col ? landClamp01Jit(seed, salt + 5u, 2.5f, 4.5f)
+                         : landClamp01Jit(seed, salt + 5u, 3.0f, 5.0f)) * size;
         landPush(temp, cap, w, px, gy - sink, pz,
                  landRand(seed, salt + 6u) * 2.0f * M_PI, sc,
                  col ? AZGAAR_PROP_RUIN_COLUMN : AZGAAR_PROP_RUIN_ARCH,
@@ -411,7 +641,8 @@ static void landGenMine(const AzgaarMarker* m, u32 seed,
                         float (*groundAt)(void*, float, float), void* ud,
                         engine::PropInstance* temp, u32 cap, u32* w) {
     float jit = landClamp01Jit(seed, 1, 0.90f, 1.10f);
-    float sc  = landClamp01Jit(seed, 2, 4.0f, 6.0f);
+    const float size = landMarkerSize(m);
+    float sc  = landClamp01Jit(seed, 2, 4.0f, 6.0f) * size;
     float gy  = landGroundY(groundAt, ud, m->wx, m->wz);
     landPush(temp, cap, w, m->wx, gy, m->wz,
              landRand(seed, 3) * 2.0f * M_PI, sc, AZGAAR_PROP_MINE_FRAME,
@@ -421,13 +652,13 @@ static void landGenMine(const AzgaarMarker* m, u32 seed,
     for (u32 k = 0; k < n; k++) {
         u32   salt = 20u + k * 5u;
         float ang  = ga * static_cast<float>(k) + landRand(seed, salt);
-        float rad  = 2.0f + 3.0f * landRand(seed, salt + 1u);
+        float rad  = (2.0f + 3.0f * landRand(seed, salt + 1u)) * size;
         float px   = m->wx + cosf(ang) * rad;
         float pz   = m->wz + sinf(ang) * rad;
         float rjit = landClamp01Jit(seed, salt + 2u, 0.85f, 1.15f);
         landPush(temp, cap, w, px, landGroundY(groundAt, ud, px, pz), pz,
                  landRand(seed, salt + 3u) * 2.0f * M_PI,
-                 landClamp01Jit(seed, salt + 4u, 2.0f, 6.0f), AZGAAR_PROP_ROCK,
+                 landClamp01Jit(seed, salt + 4u, 2.0f, 6.0f) * size, AZGAAR_PROP_ROCK,
                  0.50f * rjit, 0.50f * rjit, 0.50f * rjit);
     }
 }
@@ -489,16 +720,18 @@ static void landGenBridge(const AzgaarWorld* world, const AzgaarMarker* m, u32 s
     // approach surfaces on either side rather than to the carved river bed.
     float deckX = -dirZ;
     float deckZ = dirX;
+    // The span is fixed by the river banks; marker size scales the deck's
+    // cross-section without making a short bridge fail to reach either bank.
     landPushBridge(temp, cap, w, world, hits[nearest].wx, hits[nearest].wz,
-                   deckX, deckZ, span, 1.0f, groundAt, ud, seed);
+                   deckX, deckZ, span, landMarkerSize(m), groundAt, ud, seed);
 }
 
 // Hot-spring / water-source: a small round pool decal (steam is skipped in
 // v1 — the props pass has no billboarded alpha quads).
 static void landGenPoolDecal(const AzgaarMarker* m, u32 seed, bool hot,
                              float (*groundAt)(void*, float, float), void* ud) {
-    float r  = hot ? landClamp01Jit(seed, 1, 3.0f, 6.0f)
-                   : landClamp01Jit(seed, 1, 4.0f, 8.0f);
+    float r  = (hot ? landClamp01Jit(seed, 1, 3.0f, 6.0f)
+                    : landClamp01Jit(seed, 1, 4.0f, 8.0f)) * landMarkerSize(m);
     float gy = landGroundY(groundAt, ud, m->wx, m->wz);
 
     engine::DecalInstance d = {};
@@ -522,23 +755,180 @@ static void landGenPoolDecal(const AzgaarMarker* m, u32 seed, bool hot,
     if (handle != DECAL_INVALID_HANDLE) g_decals.push_back(handle);
 }
 
+// ── Phase 3 static POI generation ─────────────────────────────────────────
+
+static void landPoiOffset(float x, float z, float yaw, float localX, float localZ,
+                          float* outX, float* outZ) {
+    const float c = cosf(yaw), s = sinf(yaw);
+    *outX = x + c * localX + s * localZ;
+    *outZ = z - s * localX + c * localZ;
+}
+
+static void landGenInn(const AzgaarMarker* m, u32 seed,
+                       const AzgaarWorld* world,
+                       float (*groundAt)(void*, float, float), void* ud,
+                       engine::PropInstance* temp, u32 cap, u32* w) {
+    const float size = landMarkerSize(m);
+    const float scale = landClamp01Jit(seed, 1, 7.0f, 10.0f) * size;
+    const float yaw = landRand(seed, 2) * 2.0f * M_PI;
+    landPushPoi(temp, cap, w, world, groundAt, ud, m->wx, m->wz, yaw, scale,
+                AZGAAR_PROP_HOUSE, 1u, 0.76f, 0.55f, 0.34f, 0.65f * scale, 0.50f * scale);
+}
+
+static void landGenMerchantHouse(const AzgaarMarker* m, u32 seed,
+                                 const AzgaarWorld* world,
+                                 float (*groundAt)(void*, float, float), void* ud,
+                                 engine::PropInstance* temp, u32 cap, u32* w) {
+    const float size = landMarkerSize(m);
+    const float scale = landClamp01Jit(seed, 1, 6.0f, 9.0f) * size;
+    const float yaw = landRand(seed, 2) * 2.0f * M_PI;
+    landPushPoi(temp, cap, w, world, groundAt, ud, m->wx, m->wz, yaw, scale,
+                AZGAAR_PROP_HOUSE, 2u, 0.72f, 0.46f, 0.30f, 0.75f * scale, 0.55f * scale);
+}
+
+static void landGenGuildHall(const AzgaarMarker* m, u32 seed,
+                             const AzgaarWorld* world,
+                             float (*groundAt)(void*, float, float), void* ud,
+                             engine::PropInstance* temp, u32 cap, u32* w) {
+    const float size = landMarkerSize(m);
+    const float scale = landClamp01Jit(seed, 1, 8.0f, 11.0f) * size;
+    const float yaw = landRand(seed, 2) * 2.0f * M_PI;
+    landPushPoi(temp, cap, w, world, groundAt, ud, m->wx, m->wz, yaw, scale,
+                AZGAAR_PROP_HOUSE, 3u, 0.66f, 0.58f, 0.42f, 0.70f * scale, 0.45f * scale);
+    float tx, tz;
+    landPoiOffset(m->wx, m->wz, yaw, 0.85f * scale, 0.0f, &tx, &tz);
+    const float towerScale = landClamp01Jit(seed, 3, 5.0f, 7.0f) * size;
+    landPushPoi(temp, cap, w, world, groundAt, ud, tx, tz, yaw, towerScale,
+                AZGAAR_PROP_TOWER, 0u, 0.62f, 0.60f, 0.54f, 0.22f * towerScale, 0.22f * towerScale);
+}
+
+static void landGenLibrary(const AzgaarMarker* m, u32 seed,
+                           const AzgaarWorld* world,
+                           float (*groundAt)(void*, float, float), void* ud,
+                           engine::PropInstance* temp, u32 cap, u32* w) {
+    const float size = landMarkerSize(m);
+    const float scale = landClamp01Jit(seed, 1, 7.0f, 10.0f) * size;
+    const float yaw = landRand(seed, 2) * 2.0f * M_PI;
+    landPushPoi(temp, cap, w, world, groundAt, ud, m->wx, m->wz, yaw, scale,
+                AZGAAR_PROP_HOUSE, 4u, 0.70f, 0.66f, 0.52f, 0.70f * scale, 0.45f * scale);
+}
+
+static void landGenCircus(const AzgaarMarker* m, u32 seed,
+                          const AzgaarWorld* world,
+                          float (*groundAt)(void*, float, float), void* ud,
+                          engine::PropInstance* temp, u32 cap, u32* w) {
+    const float size = landMarkerSize(m);
+    const float scale = landClamp01Jit(seed, 1, 8.0f, 12.0f) * size;
+    const float yaw = landRand(seed, 2) * 2.0f * M_PI;
+    landPushPoi(temp, cap, w, world, groundAt, ud, m->wx, m->wz, yaw, scale,
+                AZGAAR_PROP_CAMP, 1u, 0.82f, 0.68f, 0.48f, 0.70f * scale, 0.70f * scale);
+}
+
+static void landGenFair(const AzgaarMarker* m, u32 seed,
+                        const AzgaarWorld* world,
+                        float (*groundAt)(void*, float, float), void* ud,
+                        engine::PropInstance* temp, u32 cap, u32* w) {
+    const float size = landMarkerSize(m);
+    const float scale = landClamp01Jit(seed, 1, 6.0f, 8.0f) * size;
+    const float yaw = landRand(seed, 2) * 2.0f * M_PI;
+    landPushPoi(temp, cap, w, world, groundAt, ud, m->wx, m->wz, yaw, scale,
+                AZGAAR_PROP_CAMP, 2u, 0.82f, 0.58f, 0.30f, 0.65f * scale, 0.45f * scale);
+    float sx, sz;
+    landPoiOffset(m->wx, m->wz, yaw, 1.35f * scale, 0.0f, &sx, &sz);
+    const float stallScale = landClamp01Jit(seed, 3, 4.0f, 5.0f) * size;
+    landPushPoi(temp, cap, w, world, groundAt, ud, sx, sz, yaw, stallScale,
+                AZGAAR_PROP_WORKSHOP, 0u, 0.68f, 0.50f, 0.32f,
+                0.75f * stallScale, 0.50f * stallScale);
+}
+
+static void landGenStatue(const AzgaarMarker* m, u32 seed,
+                          const AzgaarWorld* world,
+                          float (*groundAt)(void*, float, float), void* ud,
+                          engine::PropInstance* temp, u32 cap, u32* w) {
+    const float size = landMarkerSize(m);
+    const float scale = landClamp01Jit(seed, 1, 4.0f, 6.0f) * size;
+    const float yaw = landRand(seed, 2) * 2.0f * M_PI;
+    landPushPoi(temp, cap, w, world, groundAt, ud, m->wx, m->wz, yaw, scale,
+                AZGAAR_PROP_RUIN_COLUMN, 1u, 0.62f, 0.62f, 0.58f,
+                0.22f * scale, 0.22f * scale);
+}
+
+static void landGenCave(const AzgaarMarker* m, u32 seed,
+                        const AzgaarWorld* world,
+                        float (*groundAt)(void*, float, float), void* ud,
+                        engine::PropInstance* temp, u32 cap, u32* w) {
+    const float size = landMarkerSize(m);
+    const float scale = landClamp01Jit(seed, 1, 12.0f, 18.0f) * size;
+    const float yaw = landRand(seed, 2) * 2.0f * M_PI;
+    landPushPoi(temp, cap, w, world, groundAt, ud, m->wx, m->wz, yaw, scale,
+                AZGAAR_PROP_RUIN_ARCH, 1u, 0.48f, 0.47f, 0.44f,
+                0.75f * scale, 0.45f * scale);
+    for (u32 k = 0; k < 2u; ++k) {
+        const float side = k == 0u ? -1.0f : 1.0f;
+        float rx, rz;
+        landPoiOffset(m->wx, m->wz, yaw, side * 1.10f * scale, 0.0f, &rx, &rz);
+        const float rockScale = landClamp01Jit(seed, 3 + k, 2.0f, 3.5f) * size;
+        landPushPoi(temp, cap, w, world, groundAt, ud, rx, rz,
+                    landRand(seed, 5 + k) * 2.0f * M_PI, rockScale,
+                    AZGAAR_PROP_ROCK, 0u, 0.48f, 0.47f, 0.45f,
+                    0.60f * rockScale, 0.60f * rockScale);
+    }
+}
+
+static void landGenBattlefield(const AzgaarMarker* m, u32 seed,
+                               const AzgaarWorld* world,
+                               float (*groundAt)(void*, float, float), void* ud,
+                               engine::PropInstance* temp, u32 cap, u32* w) {
+    const float size = landMarkerSize(m);
+    const float scale = landClamp01Jit(seed, 1, 5.0f, 7.0f) * size;
+    const float yaw = landRand(seed, 2) * 2.0f * M_PI;
+    float x, z;
+    landPoiOffset(m->wx, m->wz, yaw, -1.25f * scale, 0.0f, &x, &z);
+    landPushPoi(temp, cap, w, world, groundAt, ud, x, z, yaw, scale,
+                AZGAAR_PROP_RUIN_COLUMN, 0u, 0.52f, 0.50f, 0.46f,
+                0.16f * scale, 0.16f * scale);
+    landPoiOffset(m->wx, m->wz, yaw, 1.25f * scale, 0.0f, &x, &z);
+    landPushPoi(temp, cap, w, world, groundAt, ud, x, z, yaw + 0.4f, scale,
+                AZGAAR_PROP_RUIN_ARCH, 0u, 0.52f, 0.50f, 0.46f,
+                0.40f * scale, 0.15f * scale);
+    landPoiOffset(m->wx, m->wz, yaw, 0.0f, 1.40f * scale, &x, &z);
+    const float campScale = landClamp01Jit(seed, 3, 3.0f, 4.0f) * size;
+    landPushPoi(temp, cap, w, world, groundAt, ud, x, z, yaw, campScale,
+                AZGAAR_PROP_CAMP, 3u, 0.42f, 0.38f, 0.32f,
+                0.55f * campScale, 0.45f * campScale);
+    landPoiOffset(m->wx, m->wz, yaw, 0.0f, -1.40f * scale, &x, &z);
+    const float rockScale = landClamp01Jit(seed, 4, 2.0f, 3.0f) * size;
+    landPushPoi(temp, cap, w, world, groundAt, ud, x, z, yaw, rockScale,
+                AZGAAR_PROP_ROCK, 0u, 0.45f, 0.44f, 0.42f,
+                0.60f * rockScale, 0.60f * rockScale);
+}
+
 // ── Public API ─────────────────────────────────────────────────────────────
 
 void azgaarLandmarksInit(const AzgaarWorld* world,
                          float (*groundAt)(void* userData, float wx, float wz),
                          void* groundUserData,
                          float (*bridgeGroundAt)(void* userData, float wx, float wz),
-                         void* bridgeGroundUserData) {
+                         void* bridgeGroundUserData,
+                         float (*poiGroundAt)(void* userData, float wx, float wz),
+                         void* poiGroundUserData) {
     if (!world) return;
     azgaarLandmarksClear();
     g_world    = world;
     g_mapSeed  = landMapSeed(world->mapName);
     g_disabled = getenv("ENGINE_AZGAAR_LANDMARKS_DISABLED") != nullptr;
+    g_poiDebug = getenv("ENGINE_AZGAAR_PROPS_DEBUG") != nullptr;
+    g_poiDisabled = getenv("ENGINE_AZGAAR_POI_DISABLED") != nullptr;
     if (g_disabled) return;
 
+    const double generationStart = utils::nanos();
     if (!bridgeGroundAt) {
         bridgeGroundAt = groundAt;
         bridgeGroundUserData = groundUserData;
+    }
+    if (!poiGroundAt) {
+        poiGroundAt = groundAt;
+        poiGroundUserData = groundUserData;
     }
 
     std::vector<LandBridgeCrossing> crossings;
@@ -548,12 +938,22 @@ void azgaarLandmarksInit(const AzgaarWorld* world,
     // upper-bound slot for each automatically detected crossing.
     u32 cap = static_cast<u32>(crossings.size());
     for (u32 i = 0; i < world->markerCount; i++) {
+        if (g_poiDisabled && landIsPoiKind(world->markers[i].kind)) continue;
         switch (world->markers[i].kind) {
         case AZGAAR_MARKER_VOLCANO: cap += 1; break;
         case AZGAAR_MARKER_LIGHTHOUSE: cap += 2; break;
         case AZGAAR_MARKER_RUINS: cap += 5; break;
         case AZGAAR_MARKER_MINE: cap += 4; break; // frame + 3 rocks
         case AZGAAR_MARKER_BRIDGE: cap += 1; break;
+        case AZGAAR_MARKER_INN:
+        case AZGAAR_MARKER_MERCHANT_HOUSE:
+        case AZGAAR_MARKER_LIBRARY:
+        case AZGAAR_MARKER_CIRCUS:
+        case AZGAAR_MARKER_STATUE: cap += 1; break;
+        case AZGAAR_MARKER_GUILD_HALL:
+        case AZGAAR_MARKER_FAIR: cap += 2; break;
+        case AZGAAR_MARKER_CAVE: cap += 3; break;
+        case AZGAAR_MARKER_BATTLEFIELD: cap += 4; break;
         default: break; // decals / sacred discs add no instances
         }
     }
@@ -563,8 +963,12 @@ void azgaarLandmarksInit(const AzgaarWorld* world,
     u32 write = 0;
     u32 volcanoes = 0, lighthouses = 0, ruins = 0, mines = 0, bridges = 0, pools = 0,
         sacred = 0;
+    u32 poiMarkers = 0, poiInstances = 0;
+    u32 poiPlaced[AZGAAR_MARKER_KIND_COUNT] = {};
     for (u32 i = 0; i < world->markerCount; i++) {
         const AzgaarMarker* m = &world->markers[i];
+        if (g_poiDisabled && landIsPoiKind(m->kind)) continue;
+        g_poiCurrentMarker = m;
         u32 seed = g_mapSeed ^ m->id * 374761393u;
         switch (m->kind) {
         case AZGAAR_MARKER_VOLCANO:
@@ -600,8 +1004,72 @@ void azgaarLandmarksInit(const AzgaarWorld* world,
             g_discs.resize(sacred + 1u);
             g_discs[sacred].wx = m->wx;
             g_discs[sacred].wz = m->wz;
+            g_discs[sacred].radius = LANDMARK_FOREST_DISC_R * landMarkerSize(m);
             sacred++;
             g_discCount = sacred;
+            break;
+        }
+        case AZGAAR_MARKER_INN: {
+            u32 before = write;
+            landGenInn(m, seed, world, poiGroundAt, poiGroundUserData, temp.data(), cap, &write);
+            poiMarkers++; poiInstances += write - before;
+            poiPlaced[AZGAAR_MARKER_INN] += write - before;
+            break;
+        }
+        case AZGAAR_MARKER_MERCHANT_HOUSE: {
+            u32 before = write;
+            landGenMerchantHouse(m, seed, world, poiGroundAt, poiGroundUserData, temp.data(), cap, &write);
+            poiMarkers++; poiInstances += write - before;
+            poiPlaced[AZGAAR_MARKER_MERCHANT_HOUSE] += write - before;
+            break;
+        }
+        case AZGAAR_MARKER_GUILD_HALL: {
+            u32 before = write;
+            landGenGuildHall(m, seed, world, poiGroundAt, poiGroundUserData, temp.data(), cap, &write);
+            poiMarkers++; poiInstances += write - before;
+            poiPlaced[AZGAAR_MARKER_GUILD_HALL] += write - before;
+            break;
+        }
+        case AZGAAR_MARKER_LIBRARY: {
+            u32 before = write;
+            landGenLibrary(m, seed, world, poiGroundAt, poiGroundUserData, temp.data(), cap, &write);
+            poiMarkers++; poiInstances += write - before;
+            poiPlaced[AZGAAR_MARKER_LIBRARY] += write - before;
+            break;
+        }
+        case AZGAAR_MARKER_CIRCUS: {
+            u32 before = write;
+            landGenCircus(m, seed, world, poiGroundAt, poiGroundUserData, temp.data(), cap, &write);
+            poiMarkers++; poiInstances += write - before;
+            poiPlaced[AZGAAR_MARKER_CIRCUS] += write - before;
+            break;
+        }
+        case AZGAAR_MARKER_FAIR: {
+            u32 before = write;
+            landGenFair(m, seed, world, poiGroundAt, poiGroundUserData, temp.data(), cap, &write);
+            poiMarkers++; poiInstances += write - before;
+            poiPlaced[AZGAAR_MARKER_FAIR] += write - before;
+            break;
+        }
+        case AZGAAR_MARKER_STATUE: {
+            u32 before = write;
+            landGenStatue(m, seed, world, poiGroundAt, poiGroundUserData, temp.data(), cap, &write);
+            poiMarkers++; poiInstances += write - before;
+            poiPlaced[AZGAAR_MARKER_STATUE] += write - before;
+            break;
+        }
+        case AZGAAR_MARKER_CAVE: {
+            u32 before = write;
+            landGenCave(m, seed, world, poiGroundAt, poiGroundUserData, temp.data(), cap, &write);
+            poiMarkers++; poiInstances += write - before;
+            poiPlaced[AZGAAR_MARKER_CAVE] += write - before;
+            break;
+        }
+        case AZGAAR_MARKER_BATTLEFIELD: {
+            u32 before = write;
+            landGenBattlefield(m, seed, world, poiGroundAt, poiGroundUserData, temp.data(), cap, &write);
+            poiMarkers++; poiInstances += write - before;
+            poiPlaced[AZGAAR_MARKER_BATTLEFIELD] += write - before;
             break;
         }
         default: break;
@@ -622,6 +1090,23 @@ void azgaarLandmarksInit(const AzgaarWorld* world,
             }
         }
         if (duplicate) continue;
+
+        const float bridgeYaw = atan2f(c.dirX, c.dirZ);
+        const float bridgeHalfX = AZGAAR_BRIDGE_HALF_WIDTH * c.span * c.widthScale + 0.5f;
+        const float bridgeHalfZ = c.span * 0.5f + 0.5f;
+        bool poiOverlap = false;
+        for (const LandPoiFootprint& footprint : g_poiFootprints) {
+            if (landFootprintsOverlap(c.x, c.z, bridgeYaw, bridgeHalfX, bridgeHalfZ,
+                                      footprint.x, footprint.z, footprint.yaw,
+                                      footprint.halfX + 0.5f, footprint.halfZ + 0.5f)) {
+                poiOverlap = true;
+                break;
+            }
+        }
+        if (poiOverlap) {
+            g_poiRejections[LAND_POI_REJECT_OVERLAP]++;
+            continue;
+        }
 
         u32 seed = g_mapSeed ^ (i + 1u) * 374761393u;
         u32 before = write;
@@ -683,10 +1168,22 @@ void azgaarLandmarksInit(const AzgaarWorld* world,
                                       g_ranges.data(), g_rangeCount, aabbMin, aabbMax, true);
     }
 
+    utils::info("azgaarLandmarks: generation %.3f ms", (utils::nanos() - generationStart) / 1e6);
     utils::info("azgaarLandmarks: %u instances in %u species ranges "
-         "(volcanoes=%u lighthouses=%u ruins=%u mines=%u bridges=%u auto-bridges=%u pool-decals=%u sacred-forests=%u)",
+         "(volcanoes=%u lighthouses=%u ruins=%u mines=%u bridges=%u auto-bridges=%u pool-decals=%u sacred-forests=%u "
+         "poi-markers=%u poi-instances=%u poi: inns=%u merchants=%u guilds=%u libraries=%u circuses=%u fairs=%u statues=%u caves=%u battlefields=%u "
+         "rejected: water=%u river=%u road=%u slope=%u overlap=%u boundary=%u cap=%u)",
          g_instanceCount, g_rangeCount, volcanoes, lighthouses, ruins, mines, bridges,
-         autoBridges, pools, sacred);
+         autoBridges, pools, sacred, poiMarkers, poiInstances,
+         poiPlaced[AZGAAR_MARKER_INN], poiPlaced[AZGAAR_MARKER_MERCHANT_HOUSE],
+         poiPlaced[AZGAAR_MARKER_GUILD_HALL], poiPlaced[AZGAAR_MARKER_LIBRARY],
+         poiPlaced[AZGAAR_MARKER_CIRCUS], poiPlaced[AZGAAR_MARKER_FAIR],
+         poiPlaced[AZGAAR_MARKER_STATUE], poiPlaced[AZGAAR_MARKER_CAVE],
+         poiPlaced[AZGAAR_MARKER_BATTLEFIELD],
+         g_poiRejections[LAND_POI_REJECT_WATER], g_poiRejections[LAND_POI_REJECT_RIVER],
+         g_poiRejections[LAND_POI_REJECT_ROAD], g_poiRejections[LAND_POI_REJECT_SLOPE],
+         g_poiRejections[LAND_POI_REJECT_OVERLAP], g_poiRejections[LAND_POI_REJECT_BOUNDARY],
+         g_poiRejections[LAND_POI_REJECT_CAP]);
     // TEMP DEBUG: dump the marquee landmark transforms for screenshot setup.
     // Keep the bridge dump bounded now that crossings can add many instances.
     u32 debugBridgeCount = 0;
@@ -731,6 +1228,18 @@ static bool landFootprintsOverlap(float ax, float az, float ayaw, float ahx, flo
     return true;
 }
 
+bool azgaarLandmarksPoiFootprintOverlap(float wx, float wz, float yaw,
+                                        float halfX, float halfZ) {
+    constexpr float clearance = 0.5f;
+    for (const LandPoiFootprint& footprint : g_poiFootprints) {
+        if (landFootprintsOverlap(wx, wz, yaw, halfX + clearance, halfZ + clearance,
+                                  footprint.x, footprint.z, footprint.yaw,
+                                  footprint.halfX + clearance, footprint.halfZ + clearance))
+            return true;
+    }
+    return false;
+}
+
 bool azgaarLandmarksBridgeFootprintOverlap(float wx, float wz, float yaw,
                                            float halfX, float halfZ) {
     // A small clearance keeps roof eaves and the bridge end posts from touching.
@@ -754,6 +1263,8 @@ void azgaarLandmarksClear(void) {
     g_instanceCount = 0;
     g_ranges.clear();
     g_rangeCount = 0;
+    g_poiFootprints.clear();
+    memset(g_poiRejections, 0, sizeof(g_poiRejections));
     if (!g_decals.empty()) {
         for (u32 i = 0; i < g_decals.size(); i++) {
             engine::decalRemove(g_decals[i]);
@@ -763,6 +1274,10 @@ void azgaarLandmarksClear(void) {
     g_discs.clear();
     g_world     = nullptr;
     g_disabled  = false;
+    g_poiDebug  = false;
+    g_poiDisabled = false;
+    g_poiCurrentMarker = nullptr;
+    g_poiDebugSampleMarker = 0u;
 }
 
 float azgaarLandmarksForestBoost(float wx, float wz) {
@@ -771,7 +1286,10 @@ float azgaarLandmarksForestBoost(float wx, float wz) {
     for (u32 i = 0; i < count; i++) {
         float dx = wx - g_discs[i].wx;
         float dz = wz - g_discs[i].wz;
-        if (dx * dx + dz * dz < LANDMARK_FOREST_DISC_R * LANDMARK_FOREST_DISC_R) {
+        const float radius = g_discs[i].radius > 0.0f
+                                 ? g_discs[i].radius
+                                 : LANDMARK_FOREST_DISC_R;
+        if (dx * dx + dz * dz < radius * radius) {
             return LANDMARK_FOREST_BOOST;
         }
     }

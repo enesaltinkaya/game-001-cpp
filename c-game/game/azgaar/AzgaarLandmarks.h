@@ -17,12 +17,13 @@
  *   - bridges: authored marker bridges plus automatic plank bridges at
  *     route/river centerline intersections (requires rivers to be enabled),
  *   - hot-springs / water-sources: small round pool decals (steam skipped),
- *   - sacred-forests: no mesh — a 300 m vegetation density x3 disc queried
- *     by the props scatter via azgaarLandmarksForestBoost.
+ *   - sacred-forests: no mesh — a marker-size-scaled 300 m vegetation density
+ *     x3 disc queried by the props scatter via azgaarLandmarksForestBoost.
  *
  * Everything is uploaded through the azgaar_props pass' landmark slot
  * (separate from the settlements' global slot).  Kill switch:
  * ENGINE_AZGAAR_LANDMARKS_DISABLED=1 (forest boost then reports 1.0).
+ * ENGINE_AZGAAR_POI_DISABLED=1 skips only the Phase 3 static POIs for A/B checks.
  *
  * Deterministic: a marker's props are a pure function of (mapSeed, marker id)
  * so regeneration after streaming is bit-identical.
@@ -33,14 +34,17 @@
 // azgaarRiversInit (bridges query the river hash).  `groundAt` is the
 // heightmap source' exact heightAt callback (same contract as
 // azgaarSettlementsInit).  `bridgeGroundAt` optionally overrides only bridge
-// bank sampling (for example, with the rendered height lattice).  No-op when
-// disabled or markerless.
+// bank sampling (for example, with the rendered height lattice). `poiGroundAt`
+// optionally supplies the source-height query for Phase 3 POI clearance; it
+// defaults to `groundAt`. No-op when disabled or markerless.
 namespace game {
 void azgaarLandmarksInit(const AzgaarWorld* world,
                          float (*groundAt)(void* userData, float wx, float wz),
                          void* groundUserData,
                          float (*bridgeGroundAt)(void* userData, float wx, float wz) = nullptr,
-                         void* bridgeGroundUserData = nullptr);
+                         void* bridgeGroundUserData = nullptr,
+                         float (*poiGroundAt)(void* userData, float wx, float wz) = nullptr,
+                         void* poiGroundUserData = nullptr);
 void azgaarLandmarksClear(void);
 
 // Returns true when an oriented building footprint (centre, yaw and local
@@ -49,8 +53,13 @@ void azgaarLandmarksClear(void);
 bool azgaarLandmarksBridgeFootprintOverlap(float wx, float wz, float yaw,
                                            float halfX, float halfZ);
 
-// Sacred-forest density boost at (wx, wz): 3.0f inside any disc, 1.0f
-// outside.  Read-only and pool-thread safe (the disc count is published
+// Returns true when an oriented footprint intersects a Phase 3 static POI.
+// Settlement buildings use this to avoid overlapping the new marker clusters.
+bool azgaarLandmarksPoiFootprintOverlap(float wx, float wz, float yaw,
+                                        float halfX, float halfZ);
+
+// Sacred-forest density boost at (wx, wz): 3.0f inside any marker-size-scaled
+// disc, 1.0f outside.  Read-only and pool-thread safe (the disc count is published
 // last, same discipline as the settlement plateau grid).
 float azgaarLandmarksForestBoost(float wx, float wz);
 }  // namespace game

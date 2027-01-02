@@ -37,7 +37,34 @@ static const float kBuildH[AZGAAR_PROP_COUNT][2] = {
     [AZGAAR_PROP_TEMPLE] = {6.0f, 10.0f},
     [AZGAAR_PROP_DOCK]   = {2.0f, 4.0f},
     [AZGAAR_PROP_GATE]   = {8.0f, 12.0f},
+    [AZGAAR_PROP_MARKET] = {3.0f, 4.0f},
 };
+
+enum SettRejectReason : u32 {
+    SETT_REJECT_NONE = 0,
+    SETT_REJECT_CAP,
+    SETT_REJECT_ROAD,
+    SETT_REJECT_BRIDGE,
+    SETT_REJECT_WATER,
+    SETT_REJECT_RIVER,
+    SETT_REJECT_POI,
+    SETT_REJECT_OVERLAP,
+    SETT_REJECT_MISSING_BURG,
+};
+
+static const char* settRejectName(u32 reason) {
+    switch (reason) {
+        case SETT_REJECT_CAP: return "instance-cap";
+        case SETT_REJECT_ROAD: return "road";
+        case SETT_REJECT_BRIDGE: return "bridge";
+        case SETT_REJECT_WATER: return "water";
+        case SETT_REJECT_RIVER: return "river";
+        case SETT_REJECT_POI: return "poi";
+        case SETT_REJECT_OVERLAP: return "building-overlap";
+        case SETT_REJECT_MISSING_BURG: return "missing-burg";
+        default: return "unknown";
+    }
+}
 
 // ── Deterministic RNG (seeded by map name + settlement id) ─────────────────
 
@@ -72,9 +99,83 @@ static float settSmoothstep01(float e0, float e1, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 
+static const AzgaarWorld* g_world = nullptr;
+
+// Initial burg-group architecture rules.  Flags still come from the authored
+// burg record; these rules only adjust the cluster layout and reuse the
+// existing building meshes.  Culture type supplies a second, independent
+// style adjustment when the optional population records are available.
+struct SettGroupRule {
+    float countScale;
+    float houseScale;
+    float heightScale;
+    bool  plaza;
+    bool  temple;
+};
+
+static const SettGroupRule kSettGroupRules[AZGAAR_BURG_GROUP_COUNT] = {
+    [AZGAAR_BURG_CAPITAL]       = {1.00f, 1.00f, 1.15f, false, false},
+    [AZGAAR_BURG_CITY]          = {1.00f, 1.00f, 1.10f, false, false},
+    [AZGAAR_BURG_TOWN]          = {1.00f, 1.00f, 1.00f, false, false},
+    [AZGAAR_BURG_VILLAGE]       = {0.85f, 0.75f, 0.90f, false, false},
+    [AZGAAR_BURG_HAMLET]        = {0.50f, 0.25f, 0.80f, false, false},
+    [AZGAAR_BURG_FORT]          = {0.75f, 0.50f, 1.10f, false, false},
+    [AZGAAR_BURG_MONASTERY]     = {0.65f, 0.25f, 1.00f, false, true},
+    [AZGAAR_BURG_CARAVANSERAI]  = {0.65f, 0.50f, 0.90f, true, false},
+    [AZGAAR_BURG_TRADING_POST]  = {0.70f, 0.60f, 0.95f, true, false},
+};
+
+static const SettGroupRule& settGroupRule(const AzgaarSettlement* s) {
+    if (s->group >= AZGAAR_BURG_GROUP_COUNT) return kSettGroupRules[AZGAAR_BURG_VILLAGE];
+    return kSettGroupRules[s->group];
+}
+
+static const AzgaarNamedRegion* settCulture(const AzgaarSettlement* s) {
+    if (!g_world || s->cultureId >= g_world->cultures.size()) return nullptr;
+    return &g_world->cultures[s->cultureId];
+}
+
+static bool settCultureType(const AzgaarSettlement* s, const char* type) {
+    const AzgaarNamedRegion* culture = settCulture(s);
+    return culture && strcmp(culture->type, type) == 0;
+}
+
+static u32 settBuildingCount(const AzgaarSettlement* s) {
+    u32 n = static_cast<u32>(2.0f + 9.0f * sqrtf(fmaxf(s->populationK, 0.0f)) + 0.5f);
+    if (n < 3u) n = 3u;
+    if (n > 220u) n = 220u;
+    const float suitability = fmaxf(0.0f, fminf(1.0f, s->suitability));
+    n = static_cast<u32>(static_cast<float>(n) * settGroupRule(s).countScale * suitability + 0.5f);
+    if (n < 3u) n = 3u;
+    if (n > 220u) n = 220u;
+    return n;
+}
+
+static float settHouseChance(const AzgaarSettlement* s) {
+    float p = fmaxf(0.0f, fminf(1.0f, s->populationK / 15.0f));
+    p *= settGroupRule(s).houseScale;
+    if (settCultureType(s, "Nomadic")) p *= 0.25f;
+    else if (settCultureType(s, "Highland")) p *= 1.25f;
+    return fmaxf(0.0f, fminf(1.0f, p));
+}
+
+static float settHeightScale(const AzgaarSettlement* s) {
+    float scale = settGroupRule(s).heightScale;
+    if (settCultureType(s, "Nomadic")) scale *= 0.85f;
+    else if (settCultureType(s, "Highland")) scale *= 1.10f;
+    return scale;
+}
+
+static bool settHasPlaza(const AzgaarSettlement* s) {
+    return (s->flags & AZGAAR_SETT_FLAG_PLAZA) || settGroupRule(s).plaza;
+}
+
+static bool settHasTemple(const AzgaarSettlement* s) {
+    return (s->flags & AZGAAR_SETT_FLAG_TEMPLE) || settGroupRule(s).temple;
+}
+
 // ── State ──────────────────────────────────────────────────────────────────
 
-static const AzgaarWorld* g_world = nullptr;
 static bool               g_disabled = false;
 static u32                g_mapSeed;
 
@@ -146,30 +247,78 @@ static bool settRoadNear(float wx, float wz, float maxD, float* outRx, float* ou
 // Append one instance to the unsorted buffer (offset `w`, capacity `cap`).
 static void settPush(engine::PropInstance* temp, u32 cap, u32* w,
                       float x, float y, float z, float yaw, float scale,
-                      u32 species, float colorJit, const AzgaarSettlement* s) {
-    if (*w >= cap) return;
-    // Keep houses and huts off the road corridor. The corridor includes the
-    // road edge blend, providing clearance for the building footprint as well.
-    if (species == AZGAAR_PROP_HOUSE || species == AZGAAR_PROP_HUT) {
+                      u32 species, float colorJit, const AzgaarSettlement* s,
+                      const float tintOverride[3] = nullptr, u32* rejection = nullptr) {
+    if (rejection) *rejection = SETT_REJECT_NONE;
+    auto reject = [&](u32 reason) {
+        if (rejection) *rejection = reason;
+    };
+    if (*w >= cap) {
+        reject(SETT_REJECT_CAP);
+        return;
+    }
+    scale *= settHeightScale(s);
+    // Keep houses, huts, and market stalls off the road corridor. The corridor
+    // includes the road edge blend, providing clearance for the footprint.
+    if (species == AZGAAR_PROP_HOUSE || species == AZGAAR_PROP_HUT ||
+        species == AZGAAR_PROP_MARKET) {
         float roadY;
-        if (azgaarRoadCorridorSample(x, z, y, &roadY)) return;
+        if (azgaarRoadCorridorSample(x, z, y, &roadY)) {
+            reject(SETT_REJECT_ROAD);
+            return;
+        }
 
-        // Use the roof footprint, including eaves, rather than just the centre.
+        // Use the roof/canopy footprint, including eaves, rather than just the centre.
         // Bridges are generated after the plateau is prepared but before the
         // building clusters are uploaded.
-        float halfX = (species == AZGAAR_PROP_HOUSE ? 0.55f : 0.42f) * scale;
-        float halfZ = (species == AZGAAR_PROP_HOUSE ? 0.48f : 0.42f) * scale;
-        if (azgaarLandmarksBridgeFootprintOverlap(x, z, yaw, halfX, halfZ)) return;
+        float halfX, halfZ;
+        if (species == AZGAAR_PROP_MARKET) {
+            halfX = 0.62f * scale;
+            halfZ = 0.42f * scale;
+        } else {
+            halfX = (species == AZGAAR_PROP_HOUSE ? 0.55f : 0.42f) * scale;
+            halfZ = (species == AZGAAR_PROP_HOUSE ? 0.48f : 0.42f) * scale;
+        }
+        if (azgaarLandmarksBridgeFootprintOverlap(x, z, yaw, halfX, halfZ)) {
+            reject(SETT_REJECT_BRIDGE);
+            return;
+        }
     }
     // Building Y is sampled after the river carve, so a settlement plateau
     // does not guarantee that the candidate is on dry ground.  Keep ordinary
     // structures out of the sea and carved river channel; docks are the
     // intentional exception.  Water settlements retain their stilt height.
-    if (species != AZGAAR_PROP_DOCK && g_world &&
-        (y < azgaarSeaLevelMeters(g_world) + 0.05f ||
-         azgaarRiverCarveDepth(g_world, x, z) > 0.04f)) {
+    if (species != AZGAAR_PROP_DOCK && g_world) {
+        if (y < azgaarSeaLevelMeters(g_world) + 0.05f) {
+            reject(SETT_REJECT_WATER);
+            return;
+        }
+        if (azgaarRiverCarveDepth(g_world, x, z) > 0.04f) {
+            reject(SETT_REJECT_RIVER);
+            return;
+        }
+    }
+
+    // Landmarks are generated first; keep settlement buildings out of their
+    // oriented Phase 3 POI footprints as well as out of bridge decks.
+    float poiHalfX = 0.0f, poiHalfZ = 0.0f;
+    switch (species) {
+    case AZGAAR_PROP_HUT: poiHalfX = 0.42f * scale; poiHalfZ = 0.42f * scale; break;
+    case AZGAAR_PROP_HOUSE: poiHalfX = 0.65f * scale; poiHalfZ = 0.50f * scale; break;
+    case AZGAAR_PROP_TOWER: poiHalfX = 0.22f * scale; poiHalfZ = 0.22f * scale; break;
+    case AZGAAR_PROP_WALL: poiHalfX = 0.85f * scale; poiHalfZ = 0.12f * scale; break;
+    case AZGAAR_PROP_TEMPLE: poiHalfX = 0.55f * scale; poiHalfZ = 0.50f * scale; break;
+    case AZGAAR_PROP_DOCK: poiHalfX = 0.55f * scale; poiHalfZ = 0.20f * scale; break;
+    case AZGAAR_PROP_GATE: poiHalfX = 0.65f * scale; poiHalfZ = 0.15f * scale; break;
+    case AZGAAR_PROP_MARKET: poiHalfX = 0.62f * scale; poiHalfZ = 0.42f * scale; break;
+    default: break;
+    }
+    if (poiHalfX > 0.0f &&
+        azgaarLandmarksPoiFootprintOverlap(x, z, yaw, poiHalfX, poiHalfZ)) {
+        reject(SETT_REJECT_POI);
         return;
     }
+
     engine::PropInstance inst = {};
     inst.pos[0] = x;
     inst.pos[1] = y;
@@ -184,9 +333,16 @@ static void settPush(engine::PropInstance* temp, u32 cap, u32* w,
         tint[1] = 0.15f;
         tint[2] = 0.13f;
     } else {
-        tint[0] = s->stateColor[0];
-        tint[1] = s->stateColor[1];
-        tint[2] = s->stateColor[2];
+        const AzgaarNamedRegion* culture = settCulture(s);
+        const float* color = culture ? culture->color : s->stateColor;
+        tint[0] = color[0];
+        tint[1] = color[1];
+        tint[2] = color[2];
+    }
+    if (tintOverride) {
+        tint[0] = tintOverride[0];
+        tint[1] = tintOverride[1];
+        tint[2] = tintOverride[2];
     }
     inst.color[0] = tint[0] * colorJit;
     inst.color[1] = tint[1] * colorJit;
@@ -254,14 +410,18 @@ static u32 settGenOne(const AzgaarWorld* world, const AzgaarSettlement* s, u32 s
 
     // Regular buildings: jittered golden-angle spiral, radius grows with sqrt
     // (plan's building count formula: clamp(round(2 + 9*sqrt(popK)), 3, 220)).
-    u32 n = static_cast<u32>(2.0f + 9.0f * sqrtf(s->populationK) + 0.5f);
-    if (n < 3u) n = 3u;
-    if (n > 220u) n = 220u;
-    float pHouse = s->populationK / 15.0f;
-    if (pHouse > 1.0f) pHouse = 1.0f;
+    u32 n = settBuildingCount(s);
+    float pHouse = settHouseChance(s);
+    const bool plaza = settHasPlaza(s);
+    const float plazaRadius = plaza ? s->radiusM * 0.28f : 0.0f;
     for (u32 i = 0; i < n; i++) {
         float r = s->radiusM * sqrtf(static_cast<float>(i + 1u) / static_cast<float>(n));
         r *= 0.8f + 0.4f * settRand(seed, 0xA1u + i);
+        if (plaza) {
+            // Keep a real open centre: remap the radial distribution outside
+            // the plaza instead of merely skipping random buildings.
+            r = plazaRadius + (s->radiusM - plazaRadius) * (r / s->radiusM);
+        }
         float theta = i * 2.399963f + settRand(seed, 0xA2u + i) * 0.9f;
         float x = s->wx + cosf(theta) * r;
         float z = s->wz + sinf(theta) * r;
@@ -322,7 +482,7 @@ static u32 settGenOne(const AzgaarWorld* world, const AzgaarSettlement* s, u32 s
                  AZGAAR_PROP_GATE, cj2, s);
         }
     }
-    if (s->flags & AZGAAR_SETT_FLAG_TEMPLE) {
+    if (settHasTemple(s)) {
         float tx = s->wx + s->radiusM * 0.3f;
         float tz = s->wz + s->radiusM * 0.3f;
         float ts = kBuildH[AZGAAR_PROP_TEMPLE][0] +
@@ -378,6 +538,96 @@ static u32 settGenOne(const AzgaarWorld* world, const AzgaarSettlement* s, u32 s
         }
     }
     return *w - start;
+}
+
+static float settInstanceRadius(const engine::PropInstance& instance) {
+    const float scale = instance.scale;
+    switch (instance.species) {
+        case AZGAAR_PROP_HUT: return 0.42f * scale;
+        case AZGAAR_PROP_HOUSE: return 0.75f * scale;
+        case AZGAAR_PROP_TOWER: return 0.22f * scale;
+        case AZGAAR_PROP_WALL: return 0.85f * scale;
+        case AZGAAR_PROP_TEMPLE: return 0.55f * scale;
+        case AZGAAR_PROP_DOCK: return 0.55f * scale;
+        case AZGAAR_PROP_GATE: return 0.65f * scale;
+        case AZGAAR_PROP_MARKET: return 0.62f * scale;
+        default: return 0.50f * scale;
+    }
+}
+
+static bool settMarketOverlap(const engine::PropInstance* instances, u32 count,
+                              float x, float z, float radius) {
+    for (u32 i = 0u; i < count; ++i) {
+        const float dx = instances[i].pos[0] - x;
+        const float dz = instances[i].pos[2] - z;
+        const float minimum = radius + settInstanceRadius(instances[i]) + 0.5f;
+        if (dx * dx + dz * dz < minimum * minimum) return true;
+    }
+    return false;
+}
+
+static bool settMarketPlace(const AzgaarWorld* world, const AzgaarMarket* market,
+                            engine::PropInstance* temp, u32 cap, u32* w,
+                            float (*groundAt)(void* userData, float wx, float wz),
+                            void* groundUd, u32* outReason) {
+    const AzgaarSettlement* settlement = nullptr;
+    for (const AzgaarSettlement& candidate : world->settlements) {
+        if (candidate.sourceId == market->centerBurgId) {
+            settlement = &candidate;
+            break;
+        }
+    }
+    if (!settlement) {
+        // Compatibility for synthetic/older worlds that predate sourceId.
+        for (const AzgaarSettlement& candidate : world->settlements) {
+            if (candidate.sourceId == 0u && candidate.id == market->centerBurgId) {
+                settlement = &candidate;
+                break;
+            }
+        }
+    }
+    if (!settlement) {
+        if (outReason) *outReason = SETT_REJECT_MISSING_BURG;
+        return false;
+    }
+    const float seaY = azgaarSeaLevelMeters(world);
+    const bool waterSettlement = settlement->flatY < seaY;
+
+    const u32 sourceId = settlement->sourceId ? settlement->sourceId : settlement->id;
+    u32 seed = azgaarWorldContentSeed(world) ^ market->id * 374761393u ^
+               sourceId * 668265263u;
+    if (seed == 0u) seed = 1u;
+    u32 lastReason = SETT_REJECT_OVERLAP;
+    for (u32 attempt = 0u; attempt < 16u; ++attempt) {
+        const float angle = attempt == 0u
+            ? settRand(seed, 0x10u) * 2.0f * static_cast<float>(M_PI)
+            : static_cast<float>(attempt - 1u) * 2.399963f +
+              settRand(seed, 0x11u + attempt) * 0.35f;
+        const float fraction = attempt == 0u ? 0.0f :
+            0.25f + 0.60f * static_cast<float>(attempt - 1u) / 14.0f;
+        const float radius = settlement->radiusM * fraction;
+        const float x = settlement->wx + cosf(angle) * radius;
+        const float z = settlement->wz + sinf(angle) * radius;
+        float y = groundAt ? groundAt(groundUd, x, z) : settlement->flatY;
+        if (waterSettlement) y = seaY + 1.0f;
+        const float scale = kBuildH[AZGAAR_PROP_MARKET][0] +
+            (kBuildH[AZGAAR_PROP_MARKET][1] - kBuildH[AZGAAR_PROP_MARKET][0]) *
+            settRand(seed, 0x20u + attempt);
+        const float yaw = settRand(seed, 0x30u + attempt) * 2.0f * static_cast<float>(M_PI);
+        const float finalScale = scale * settHeightScale(settlement);
+        if (settMarketOverlap(temp, *w, x, z, finalScale * 0.62f)) {
+            lastReason = SETT_REJECT_OVERLAP;
+            continue;
+        }
+        u32 reason = SETT_REJECT_NONE;
+        const u32 before = *w;
+        settPush(temp, cap, w, x, y, z, yaw, scale, AZGAAR_PROP_MARKET, 1.0f,
+                 settlement, market->color, &reason);
+        if (*w > before) return true;
+        lastReason = reason;
+    }
+    if (outReason) *outReason = lastReason;
+    return false;
 }
 
 // ── Grid + road hash builders ─────────────────────────────────────────────
@@ -547,16 +797,16 @@ void azgaarSettlementsInit(const AzgaarWorld* world,
     u32 cap = 0;
     for (u32 i = 0; i < world->settlementCount; i++) {
         const AzgaarSettlement* s = &world->settlements[i];
-        u32 n = static_cast<u32>(2.0f + 9.0f * sqrtf(s->populationK) + 0.5f);
-        if (n < 3u) n = 3u;
-        if (n > 220u) n = 220u;
+        u32 n = settBuildingCount(s);
         cap += n;
         if (s->flags & AZGAAR_SETT_FLAG_WALLS) cap += 12;
         if (s->flags & AZGAAR_SETT_FLAG_CITADEL) cap += 2;
-        if (s->flags & AZGAAR_SETT_FLAG_TEMPLE) cap += 1;
+        if (settHasTemple(s)) cap += 1;
         if (s->flags & AZGAAR_SETT_FLAG_PORT) cap += 3; // up to 3 piers
         if (s->flags & AZGAAR_SETT_FLAG_SHANTY) cap += 4;
     }
+    if (getenv("ENGINE_AZGAAR_ECONOMIC_DISABLED") == nullptr)
+        cap += static_cast<u32>(world->markets.size());
     std::vector<engine::PropInstance> temp(cap);
     u32 write = 0;
     for (u32 i = 0; i < world->settlementCount; i++) {
@@ -564,6 +814,26 @@ void azgaarSettlementsInit(const AzgaarWorld* world,
         u32 seed = g_mapSeed ^ s->id * 374761393u;
         settGenOne(world, s, seed, temp.data(), cap, &write, groundAt, groundUserData);
     }
+    u32 marketsPlaced = 0u;
+    u32 marketsDeferred = 0u;
+    // The procedural market mesh is built by azgaarPropsInit later in the load
+    // lifecycle, just like the existing settlement meshes. Generate instances
+    // now so they are present when that mesh arena is uploaded.
+    if (getenv("ENGINE_AZGAAR_ECONOMIC_DISABLED") == nullptr) {
+        for (const AzgaarMarket& market : world->markets) {
+            u32 reason = SETT_REJECT_NONE;
+            if (settMarketPlace(world, &market, temp.data(), cap, &write,
+                                groundAt, groundUserData, &reason)) {
+                marketsPlaced++;
+            } else {
+                utils::info("azgaarSettlements: market %u burg=%u deferred (%s)",
+                            market.id, market.centerBurgId, settRejectName(reason));
+                marketsDeferred++;
+            }
+        }
+    }
+    utils::info("azgaarSettlements: markets placed=%u deferred=%u",
+                marketsPlaced, marketsDeferred);
     g_instanceCount = write;
 
     // Group the unsorted instances by species, then upload to the pass.
@@ -610,8 +880,12 @@ void azgaarSettlementsInit(const AzgaarWorld* world,
                 fclose(f);
             }
         }
-        utils::info("azgaarSettlements: uploaded %u building instances in %u species ranges",
-             g_instanceCount, g_rangeCount);
+        u32 plazas = 0u;
+        for (u32 i = 0u; i < world->settlementCount; ++i) {
+            if (settHasPlaza(&world->settlements[i])) plazas++;
+        }
+        utils::info("azgaarSettlements: uploaded %u building instances in %u species ranges (%u plazas)",
+             g_instanceCount, g_rangeCount, plazas);
 
         /* TEMP DEBUG: dump instance positions for camera placement. */
         if (getenv("AZGAAR_DEBUG_DUMP_BUILDINGS")) {

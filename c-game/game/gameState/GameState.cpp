@@ -28,6 +28,7 @@
 #include "mainMenu/MainMenuGui.h"
 #include "loadingAzgaar/LoadingAzgaar.h"
 #include "azgaar/AzgaarStreaming.h"
+#include "azgaar/AzgaarAgents.h"
 #include "pauseMenu/PauseMenuGui.h"
 #include "settingsGui/SettingsGui.h"
 #include "settingsGui/graphics/SettingsGraphicsGui.h"
@@ -431,17 +432,20 @@ void gameStateGameplayEnter(void) {
     engine::systemAdd(gameSystem.priority + 1, &debugMarkerSystem);
     engine::systemAdd(gameSystem.priority + 1, &navMeshSystem);
     engine::systemAdd(gameSystem.priority + 1, &azgaarStreamingSystem);
+    engine::systemAdd(gameSystem.priority + 1, &azgaarAgentsSystem);
     engine::systemAdd(gameSystem.priority + 1, &azgaarCellTrackerSystem);
     if (hideGameplayGui) {
         // Automated runs: keep frames free of UI overlays. The always-on
         // debug GUIs registered earlier (renderer init) are removed;
         // hud/compass/zone simply aren't added. The camera, player and
         // player-actions panels are off by default, so nothing to drop here.
+        engine::guiManagerRemoveGuiNextFrame(&azgaarAgentGui);
         engine::guiManagerRemoveGuiNextFrame(&engine::rmluiShowFpsGui);
     } else {
         engine::guiManagerAddGuiNextFrame(&hud);
         engine::guiManagerAddGuiNextFrame(&compassGui);
         engine::guiManagerAddGuiNextFrame(&zoneGui);
+        engine::guiManagerAddGuiNextFrame(&azgaarAgentGui);
     }
     /* Debug hook: open the settings GUI headlessly (see the header comment
      * above). Fires once, after the world has settled. */
@@ -467,12 +471,14 @@ void gameStateGameplayExit(void) {
     engine::systemRemove(&enemySystem);
     engine::systemRemove(&debugMarkerSystem);
     engine::systemRemove(&navMeshSystem);
+    engine::systemRemove(&azgaarAgentsSystem);
     engine::systemRemove(&azgaarStreamingSystem);
     engine::systemRemove(&azgaarCellTrackerSystem);
     engine::systemRemove(&playerSystem);
     engine::guiManagerRemoveGuiNextFrame(&hud);
     engine::guiManagerRemoveGuiNextFrame(&compassGui);
     engine::guiManagerRemoveGuiNextFrame(&zoneGui);
+    engine::guiManagerRemoveGuiNextFrame(&azgaarAgentGui);
 
     // Destroy Vulkan backends + free CPU data for each scene.
     // (playerScene is destroyed by playerSystem.removed())

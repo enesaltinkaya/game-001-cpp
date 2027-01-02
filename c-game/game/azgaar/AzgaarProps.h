@@ -71,7 +71,16 @@ enum AzgaarPropSpecies {
     // with the mineral material branch in azgaar_props.frag.
     AZGAAR_PROP_MINERAL       = 30,
     AZGAAR_PROP_DUNE          = 31,
-    AZGAAR_PROP_COUNT         = 32,
+    // Rural population clusters (Phase 2), placed by the streamed pack-cell pass.
+    AZGAAR_PROP_FARM          = 32,
+    AZGAAR_PROP_CAMP          = 33,
+    AZGAAR_PROP_WORKSHOP      = 34,
+    // Authored markets (Phase 4), placed by AzgaarSettlements at centerBurgId.
+    AZGAAR_PROP_MARKET        = 35,
+    // Gameplay agents (Phase 5): one shared procedural traveller mesh, instanced
+    // by AzgaarAgents through the dynamic global slot.
+    AZGAAR_PROP_NPC           = 36,
+    AZGAAR_PROP_COUNT         = 37,
 };
 
 // Local half-width of the procedural bridge deck, in deck-length units.

@@ -9,6 +9,8 @@ add_executable(azgaar-map-tests
     tests/AzgaarMapTests.cpp
     game/azgaar/AzgaarMapDocument.cpp
     game/azgaar/AzgaarPack.cpp
+    game/azgaar/AzgaarWorld.cpp
+    game/azgaar/AzgaarJourney.cpp
     game/azgaar/Delaunator.cpp)
 target_include_directories(azgaar-map-tests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/game
@@ -19,6 +21,7 @@ target_include_directories(azgaar-map-tests PRIVATE
     ${thirdparty}/sdl/git/include/
     ${thirdparty}/jansson/git/${platform_dir}/include
     ${thirdparty}/jansson/git/src)
+target_precompile_headers(azgaar-map-tests PRIVATE ${CMAKE_SOURCE_DIR}/c-utils/Utils.h)
 target_link_libraries(azgaar-map-tests PRIVATE
     ${thirdparty}/jansson/git/${platform_dir}/lib/libjansson.a)
 target_compile_definitions(azgaar-map-tests PRIVATE

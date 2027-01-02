@@ -1,6 +1,6 @@
 # Azgaar world-population plan
 
-_Status: Phase 0 IN PROGRESS — foundation implemented behind `ENGINE_AZGAAR_POPULATION_PARSER=1`, but Phase 0 is NOT complete. Continue from the remaining acceptance checklist below; Phases 1–6 are pending._
+_Status: Phases 0–4 COMPLETE; Phase 5 journey/zone/debug-placeholder increment implemented; water/air movement, remaining gameplay markers, final character assets, and Phase 6 remain follow-up._
 
 ## 1. Objective
 
@@ -53,13 +53,15 @@ The relevant code is concentrated in:
 Current behavior includes biome icons/density, burg population and several burg flags,
 land routes, rivers, and a small landmark set. Important omissions are:
 
-- Per-cell population, biome, burg, culture, state, province, religion, goods, and
-  market arrays are not consumed.
-- Biome `habitability` is parsed but does not affect placement.
-- Burg `group` only affects UI/debug labels; `culture` and `plaza` do not affect generation.
-- Authored `rock` icons have zero scatter density; rocks come from a separate slope/height rule.
-- Marker `size` is parsed but unused, and unsupported marker types become `OTHER` and are skipped.
-- Pack-cell zone lookup has no populated `packCells` array.
+- Per-cell goods and market arrays now drive bounded resource and market placement;
+  population, biome, burg, culture, state, province, and religion data remain available
+  to their implemented consumers. Deal tuples are retained but trade-route visualization
+  and full economic simulation remain follow-up work.
+- Biome `habitability` now drives scatter density and burg suitability (Phase 1); rural use remains Phase 2.
+- Burg `group`, `plaza`, and culture type/palette now affect generation (Phase 1); culture-specific final models remain a follow-up asset decision.
+- Authored `rock` icons now have scatter density; the separate slope/height geology rule is retained.
+- Marker `size` scales implemented landmarks and Phase 3 POIs; every raw marker type now has an explicit registry disposition instead of being silently skipped.
+- Pack-cell arrays are enabled by default in Phase 2; `ENGINE_AZGAAR_POPULATION_PARSER=0` retains the explicit-off compatibility/A-B path. Rural placement consumes population, biome, burg, and habitability data; Phase 4 economic placement is independently A/B-switchable with `ENGINE_AZGAAR_ECONOMIC_DISABLED=1`.
 
 ### Reference-map inventory
 
@@ -68,15 +70,15 @@ for every Azgaar file.
 
 | data | reference-map count | current use |
 |---|---:|---|
-| markers | 408 | 36 recognized; 372 skipped |
+| markers | 408 | 100 implemented (36 legacy + 64 Phase 3), 308 deferred with logged reasons; 76 POI instances placed after clearance |
 | routes | 1,089 | 30 roads, 749 trails, 310 sea routes; sea routes skipped by ground systems |
-| river metadata | 510 | 419 regular, 91 frozen; frozen grouping is not retained |
-| goods definitions | 71 | not consumed |
-| market records | 28 | not consumed |
-| trade/deal records | 17,554 | not consumed |
-| NPC journeys | 1 with 10 segments | not consumed |
-| war/vassalage records | 14 | not consumed |
-| zone records | 12 | not consumed |
+| river metadata | 510 | 419 regular, 91 frozen; grouping retained, frozen rendering deferred to Phase 6 |
+| goods definitions | 71 | 14 implemented generic resource nodes, 57 explicit missing-asset deferrals |
+| market records | 28 | 28 placed at authored burgs in the settlement global set |
+| trade/deal records | 17,554 | retained; route visualization/full simulation deferred |
+| NPC journeys | 1 with 10 segments | land-agent runtime follows polylines and `Stay` pauses; water/air movement deferred |
+| war/vassalage records | 14 | deterministic event conflict markers within the agent cap; full event simulation deferred |
+| zone records | 12 | 9 deterministic land patrols placed; 3 water-crossing patrols explicitly deferred |
 | ice polygons | 6,002 | 5,970 icebergs and 32 glaciers; not consumed |
 
 ## 3. Design decisions
@@ -214,30 +216,52 @@ same Voronoi neighbor ordering. Raw `grid.cells.t` is preserved separately from
 the climate-adjusted coast field. The Delaunator port now matches FMG's
 `robust-predicates` orientation sign, seed circumcenter, and zero-angle hash
 behaviour. Pack array lengths and IDs are validated before population queries
-are enabled. The new arrays and record collections are opt-in through
-`ENGINE_AZGAAR_POPULATION_PARSER=1`; the default path does not build them.
+are enabled. During Phase 0 the new arrays and record collections were opt-in through
+`ENGINE_AZGAAR_POPULATION_PARSER=1`. Phase 2 enables them by default; setting that
+variable to `0` explicitly disables them for compatibility and A/B checks.
 
 Validation added so far:
 
-- `build/c-game/azgaar-map-tests` covers synthetic layout failures and rebuilds
-  both reference maps twice. The active map produces 38,609 pack cells and the
-  legacy fixture produces 5,633, with deterministic representative positions.
+- `build/c-game/azgaar-map-tests` covers synthetic layout failures, full
+  `azgaarWorldLoad` fixtures, and rebuilds both reference maps twice. The active
+  map produces 38,609 pack cells and the legacy fixture produces 5,633, with
+  deterministic representative positions.
 - A headless enabled run validates all pack arrays and compares indexed nearest
   cell queries with linear queries at map boundaries and sampled cells.
 - Clean headless frames were inspected with the flag off and on. Byte hashes are
   not a useful equality check because repeated default runs also vary at a
   similar pixel level; no new population props are generated in Phase 0.
 
-### Remaining Phase 0 acceptance (not complete)
+### Phase 0 acceptance results (baseline)
 
-- Run the full `azgaarWorldLoad` path for the active map, the legacy fixture, and
-  synthetic unknown-layout, missing-required, and missing-optional fixtures.
-  The current standalone tests exercise the document resolver and pack builder
-  directly, not that complete loader path.
-- Record before/after existing-instance hashes and repeated-load/tile-regeneration
-  hashes required by §4 and §5.
-- Record expected zone and population query results at known pack cells and map
-  boundaries, including the authored values they must return.
+- `build/c-game/azgaar-map-tests` now exercises the complete `azgaarWorldLoad`
+  path for the active map, the legacy fixture, and synthetic unknown-layout,
+  missing-required, missing-optional, and malformed-optional fixtures. Missing
+  required pack arrays disable only pack queries; optional failures leave the
+  world load successful.
+- Authored query checks: active pack cell 5633 returns population `1.6971`,
+  state `5` (`Poplarland`), province `133` (`Fairmarch`), biome `9`, culture
+  `11`, religion `7`, market `21`, prosperity `23`, and development `36`.
+  Legacy cell 1000 returns population `12.8298`, state `2`, province `99`, and
+  burg `432`. Boundary and outside-map queries agree with nearest-cell zone
+  lookups.
+- At Phase 0 completion, standalone repeated-load hashes were existing world data
+  `0x0e0de0016c858be4` with the parser off, on, and repeated on; population data
+  was `0x13fe53fe26e239c1` on and repeated on. Phase 1 subsequently added river
+  metadata and burg-suitability fields. Clean headless off/on frames were
+  inspected; no new population props were generated in Phase 0.
+- Phase 0 baseline headless runtime debug hashes (`ENGINE_AZGAAR_PROPS_DEBUG=1`)
+  matched for parser off, on, and a repeated on run: 27 global/tile entries with manifest
+  SHA-256 `e9328b8685429a726b5718ad1d66e80dc73b6515dabbcfa55a7ada096771a618`.
+  Landmark global hash is `02f175ba76f447ba` (614 instances), settlement global
+  hash is `2d7d98342f61cf5a` (26,534), and representative tile `(1,-9)` is
+  `fb7c65363095a209` (102,114). The full 25-tile window was regenerated in each
+  fresh run.
+- Validation exposed and fixed two determinism issues: biome icon entries and
+  biome-colour scratch accumulators are now zero-initialized. Deal parsing is
+  atomic and fail-soft; legacy object-form deals produce one warning and an
+  empty collection rather than per-record warnings and zero-filled records.
+  Their semantic conversion remains a Phase 4 follow-up.
 
 ## 4. Phases
 
@@ -302,6 +326,43 @@ Tasks:
 - Existing roads, rivers, settlements, and vegetation masks still clear correctly.
 - Repeated loads produce identical instance data.
 
+### Phase 1 implementation and acceptance results
+
+- Habitability is a bounded `habitability / 100` multiplier for the main species roll,
+  grass cards, understory, and burg building counts. Missing values default to neutral
+  `100` for older maps.
+- Authored `rock` icons use a `0.001/m²` base density (the existing geology density),
+  with authored icon weights and the existing overlap/clearance gates. Geology scatter
+  is unchanged.
+- Marker size scales generated landmark transforms, ruin/mine cluster radii, pool
+  decals, and sacred-forest discs. Authored bridges keep their bank-determined span and
+  scale the deck cross-section instead.
+- Burg groups now provide count/house/height layout rules. `plaza` keeps an open central
+  square; monasteries receive a temple; culture type and palette are used when the
+  optional population records are enabled, with the state palette as the parser-off
+  fallback.
+- All 510 section-32 river metadata records are retained separately from the 280 SVG
+  render paths: 419 regular and 91 frozen. Frozen/regular rendering remains deferred to
+  Phase 6.
+- Trails keep their current decal and vegetation-clearance behavior. They do not receive
+  a grade-limited terrain corridor in Phase 1; changing 749 trail routes would alter
+  traversal and terrain beyond this fidelity pass.
+- `build/c-game/azgaar-map-tests` passes, including synthetic habitability/rock/marker/
+  river fixtures and active/legacy reference checks. A clean headless frame was captured
+  at `/tmp2/azgaar-phase1-clean.jpg`; parser-off and parser-on headless runs complete
+  without new errors.
+- Repeated parser-on runs produced identical records for all 27 global/tile entries.
+  Representative final hashes are landmark `02f175ba76f447ba` (614 instances),
+  settlement `444b7e6f2e15a632` (18,612), and tile `(1,-9)` `40722d6045e734cb`
+  (74,932). Parser-off settlement output is `aa2adeccc77ae5b9` (18,610), with the same
+  representative tile hash.
+- Intentional before/after density changes from the Phase 0 measurements: settlements
+  26,534 → 18,612 (parser on), and representative tile `(1,-9)` 102,114 → 74,932.
+  Landmark count remains 614. Existing caps remain 2,000,000 instances/tile and 220
+  regular buildings/burg plus special structures. No new global content category was
+  added; load-time, resident-memory, and render-cost profiling remains a follow-up
+  measurement rather than a claimed improvement.
+
 ### Phase 2 — rural population and settlement-adjacent props
 
 **Goal:** populate land between burgs using the authored population field.
@@ -323,6 +384,48 @@ Tasks:
 - No rural building appears in water, on a road/river corridor, or inside a burg footprint.
 - Population density scales with the authored values within the recorded numeric caps.
 - Tile eviction and regeneration are bit-identical.
+
+### Phase 2 implementation and acceptance results
+
+- Rural density is `min(population × biomeHabitability × 0.0000004, 0.000005)` sites/m².
+  New content uses a separate seed derived from the authored FMG seed and map ID, with
+  the map-name fallback only when both are absent. Existing map-name scatter seeds are
+  unchanged. `ENGINE_AZGAAR_POPULATION_PARSER=0` remains an explicit compatibility/A-B
+  switch; the parser is enabled by default in Phase 2.
+- A 16 m world-anchored lattice feeds deterministic farm, camp, workshop, hut, rock, and
+  mineral clusters. Each owner tile accepts at most 14 sites with 2–4 instances; the
+  3×3 owner neighbourhood is bounded by `9 × 14 × 4 = 504` rural instances, below the
+  512 rural-instance budget and the existing 2,000,000 total-instance cap. A thread-safe
+  owner-site cache avoids rebuilding neighbouring tiles. Farm/workshop cull distance is
+  1,200 m and camp cull distance is 800 m; no whole-map rural instance set is resident.
+- Placement checks final instance footprints against water, carved rivers, road/river
+  masks, settlement footprints, slope, and the existing overlap hash. Footprint or slope
+  samples that would cross into an unloaded neighbouring height tile are explicit boundary
+  rejections rather than clamped samples. `ENGINE_AZGAAR_PROPS_DEBUG=1` reports candidate
+  population, biome counts, site/type counts, and rejection reasons, including boundary.
+- Acceptance budgets used for this pass: at most 25 ms added scatter time/tile, 0.5 s
+  added load/screenshot time, 64 MiB peak-RSS delta, and 10% added camp-view triangles.
+- Measured placement over the 25-tile window: 110 accepted sites and 298 reported rural
+  instances, with at most 43 in one tile and rural instances in 10 tiles. Net total tile
+  instances increased by 288 after overlap rejection. Repeated final parser-on runs produced
+  identical hashes for all 25 tiles; parser-off tiles without rural sites retained their
+  previous hashes.
+- The uncached owner evaluation cost +47.9 ms/tile on average. The final cached repeat
+  measured +19.2 ms/tile (124.0 ms parser-on versus 104.8 ms parser-off), within the 25 ms
+  budget. Peak RSS was 1,563,520 KiB parser-on versus 1,524,780 KiB parser-off (+37.9 MiB,
+  including parsed population records and the owner cache), within the 64 MiB budget.
+  Final script-driven load/screenshot runs took 6.297 s versus 6.089 s (+0.208 s).
+- Final camp-view render statistics were 62,265 instances / 249,572 triangles parser-on
+  versus 62,258 / 249,032 parser-off: +7 instances and +540 triangles (+0.22%), within the
+  10% budget. Species 33 accounted for 8 instances / 544 triangles in that sample. The normal
+  parked view has no rural instances inside their cull distances; a temporary preview
+  verified the farm, camp, and workshop meshes visually. Clean frames are
+  `/tmp2/azgaar-phase2-final2-on.jpg` and `/tmp2/azgaar-final-load-off.jpg`; the camp
+  frame is `/tmp2/azgaar-phase2-camp.jpg`.
+- `build/c-game/azgaar-map-tests` passes, including new rural density/cap, invalid-cell,
+  unsuitable-biome, authored-seed rename-stability, fallback-seed, and default-parser
+  regression cases. Final hidden log and screenshot runs completed without new errors.
+  The saved player/camera transform was restored byte-for-byte after visual checks.
 
 ### Phase 3 — marker registry and points of interest (follow-up)
 
@@ -355,6 +458,75 @@ Tasks:
 - Static POIs respect terrain, roads, rivers, settlements, and the recorded numeric
   instance, resident-memory, load-time, and render-cost budgets.
 
+#### Phase 3 scope and budgets (recorded before implementation)
+
+The first static/visual target is all 64 reference-map markers in the nine categories
+below. Dedicated procedural mesh variants reuse the existing whole-map landmark slot;
+no additional global instance set, agent, or default-visible placeholder is introduced.
+Clearance rejections are reported, so 82 is the authored maximum rather than a promise
+that invalid terrain will be filled.
+
+| marker type | authored markers | maximum instances | generation |
+|---|---:|---:|---|
+| inns | 31 | 31 | one dedicated inn building variant |
+| merchant houses | 13 | 13 | one dedicated merchant-house/stall variant |
+| guild halls | 4 | 8 | hall variant + tower |
+| libraries | 1 | 1 | one dedicated columned library variant |
+| circuses | 6 | 6 | one multi-tent circus variant |
+| fairs | 1 | 2 | fair tent variant + workshop stall |
+| statues | 3 | 3 | one dedicated statue variant |
+| caves | 2 | 6 | cave-mouth variant + two rock instances |
+| battlefields | 3 | 12 | two ruin pieces + camp variant + rock rubble |
+| **total** | **64** | **82** | |
+
+Phase 3 acceptance budgets are: no more than 82 new landmark instances (4,920 bytes at
+60 bytes/instance), no more than 1 MiB added resident mesh/metadata storage, no more
+than 50 ms added landmark generation time, no more than 16 MiB peak-RSS delta, no more
+than 0.25 ms added CPU cull time for the new global set, and no more than 10% added
+triangles in a POI-view render sample. These are ceilings, not claimed improvements;
+before/after measurements must be recorded in the acceptance results.
+
+Registry dispositions are explicit for every raw type. The eight existing implemented
+kinds remain implemented; the nine targets above bring the total to 17 implemented
+kinds. Gameplay types
+(`brigands`, `dungeons`, `encounters`, `hill-monsters`, `lake-monsters`, `pirates`,
+`portals`, `sea-monsters`) are deferred to Phase 5. Static types without a final model
+(`canoes`, `customs-houses`, `dances`, `disturbed-burials`, `jousts`, `migration`,
+`mirage`, `necropolises`, `party`, `rifts`) are deferred with a missing-model reason.
+Unknown types are `unsupported` and warned; no type is silently treated as `OTHER`.
+
+### Phase 3 implementation and acceptance results
+
+- `AzgaarMarker` now retains raw type, name, note, size, stable kind, and disposition.
+  The load log accounts for every raw type; the reference map has 100 implemented,
+  308 deferred, and zero unsupported markers. No default-visible placeholders were added.
+- All nine static/visual targets have dedicated procedural variants in the existing
+  landmark slot. The reference map placed 76 of the 82 maximum instances: inns 29,
+  merchant houses 13, guild halls 8, libraries 1, circuses 5, fairs 2, statues 3,
+  caves 3, and battlefields 12. Every category is represented.
+- Placement uses source-height POI sampling, authored-plus-interpolated water checks,
+  road/river/slope/bounds/overlap rejection, and a deterministic four-ring clearance
+  search capped at 64 m. Settlement buildings and automatic bridges avoid POI
+  footprints. Final candidate rejections were water=2, slope=4, overlap=1; river,
+  road, boundary, and cap rejections were zero.
+- `build/c-game/azgaar-map-tests` passes, including raw metadata, unknown-type,
+  disposition, and repeated-load hash checks. Hidden log and screenshot runs pass.
+  Two final debug runs produced identical placement records for all 76 instances.
+- The nine new mesh rows contain 1,036 vertices / 1,914 indices (57,384 geometry
+  bytes). The 76 instances occupy 4,560 bytes; retained raw marker text is 48,011
+  bytes before object overhead. These are within the 1 MiB mesh/metadata budget.
+- POI-off/on generation measured 7.045 ms versus 10.754 ms (+3.709 ms, below 50 ms).
+  Peak RSS was 1,560,836 KiB versus 1,560,796 KiB (no increase, below 16 MiB).
+  Screenshot runs took 6.347 s versus 6.377 s (+0.030 s). The cull compaction stage
+  measured 0.006–0.023 ms across A/B runs, below 0.25 ms; startup upload/lock
+  contention is reported separately by `ENGINE_HITCH_DEBUG` and is not included in
+  that compaction figure.
+- Settled battlefield-view statistics were 54,276 instances / 223,776 triangles
+  POI-off versus 54,280 / 224,590 POI-on: +4 instances and +814 triangles (+0.36%),
+  below the 10% render budget. Clean and variant screenshots are under `/tmp2/`
+  (`azgaar-phase3-clean.jpg`, `azgaar-phase3-poi.jpg`, and the inn/cave/circus/
+  statue/library captures). Saved player/camera transforms were restored byte-for-byte.
+
 ### Phase 4 — goods, resources, and markets (follow-up)
 
 **Goal:** turn authored economic data into world placement without simulating the whole
@@ -372,6 +544,36 @@ Tasks:
   only under §3.5's selected gameplay/debug policy.
 - Add caps so dense economic data cannot exhaust the props budget.
 
+#### Phase 4 scope and budgets (recorded before implementation)
+
+The first economic target is the 14 raw extractable goods with an asset-backed generic
+node: Stone, Marble, Iron, Copper, Tin, Silver, Gold, Salt, Gemstones, Saltpeter, Coal,
+Oil, Clay, and White sand. In the reference map these occur in 49 pack cells (27 rock
+and 22 mineral cells). Each authored cell contributes at most one two-instance site;
+other goods remain explicit missing-asset deferrals rather than default placeholders.
+Trade/deal route visualization is optional and is not part of this pass.
+
+| target | authored reference count | instance cap | generation |
+|---|---:|---:|---|
+| rock resource cells | 27 | 54 instances | existing rock mesh, authored good tint |
+| mineral resource cells | 22 | 44 instances | existing mineral mesh, authored good tint |
+| markets | 28 | 28 instances | one dedicated market mesh in the existing settlement global set |
+| **total** | **49 resource cells + 28 markets** | **126 instances** | no new global instance set |
+
+General bounds are 512 precomputed resource sites, two instances/site, and 64 accepted
+economic instances/streamed tile. Markets use one deterministic clearance search per
+record and are accepted only inside their associated burg. Resource lookup uses the
+existing pack-cell spatial index and final-instance tile ownership; no whole-map resource
+instance buffer is resident.
+
+Phase 4 acceptance budgets are: no more than 126 new instances (7,560 bytes at 60
+bytes/instance), no more than 1 MiB added mesh/metadata storage, no more than 25 ms added
+scatter time/tile, no more than 0.5 s added load/screenshot time, no more than 16 MiB
+peak-RSS delta, no more than 10% added triangles in a resource/market render sample, no
+more than 0.25 ms added CPU cull time, and no more than 5 ms added global upload time.
+These are ceilings, not claimed improvements; before/after measurements must be recorded
+in the acceptance results.
+
 **Acceptance**
 
 - Resource placement follows the authored good distribution and terrain rules.
@@ -379,6 +581,41 @@ Tasks:
 - The placement report accounts for goods with no available asset or suitable cells.
 - Every deferred or placeholder fallback has an explicit registry disposition and, when
   placeholders are enabled, a visible label identifying its good/type.
+
+### Phase 4 implementation and acceptance results
+
+- `AzgaarGood` now retains its asset class, disposition, authored tint, and deferral
+  reason. The reference registry has 14 implemented, 57 deferred, and zero unsupported
+  goods; 49 resource sites (27 rock and 22 mineral) are bounded to 512 metadata entries,
+  two instances/site, and 64 accepted economic instances/tile. Unknown pack-cell good
+  IDs are warned and skipped. No default placeholders were added.
+- `AzgaarSettlement::sourceId` retains the authored FMG burg ID while the legacy `id`
+  remains unchanged for existing seeds/UI. Markets use `sourceId`, including waterburg
+  stilt placement. All 28 reference markets placed in the existing settlement global
+  set; resource instances are streamed through the pack-cell spatial index with final
+  terrain, road, river, settlement, POI, bridge, slope, and overlap clearance.
+- The sampled 25-tile window placed three resource sites/six instances. Final repeated
+  parser-on runs produced identical hashes for all 27 global/tile entries: settlement
+  `c96ebe616b4cf875` (18,634), landmark `b16fc801efdb37d1` (689), tile `(1,-9)`
+  `40722d6045e734cb` (74,932), and tile `(-1,-10)` `15bdad7c954a2f94` (56,722).
+- `build/c-game/azgaar-map-tests` passes, including active/synthetic good dispositions,
+  unknown IDs, authored market-burg association, and content-seed rename stability.
+  Hidden log and screenshot runs pass. Clean and targeted market frames are
+  `/tmp2/azgaar-phase4-clean.jpg` and `/tmp2/azgaar-phase4-market-final2.jpg`; the
+  saved transform database was restored byte-for-byte after visual checks.
+- Final economic-only A/B measurements: direct economic scatter averaged 0.012 ms/tile
+  with a 0.245 ms maximum (25 tiles), below 25 ms. Matched wrapper runs varied by at
+  most 0.020 s, below 0.5 s. Final shutdown RSS readings were 1,559,380 KiB disabled
+  versus 1,562,664 KiB enabled (+3.2 MiB), below 16 MiB. The market mesh adds 125
+  vertices/192 indices (6,768 geometry bytes); the 126-instance ceiling is 7,560 bytes.
+- Initial settlement global upload measured 0.582 ms disabled versus 0.646 ms enabled
+  (+0.064 ms, below 5 ms). Global cull compaction measured 0.121 ms disabled versus
+  0.102–0.107 ms enabled, below 0.25 ms. The market-view colour sample increased from
+  10,978 instances/4,991,705 triangles to 11,043/5,123,076 (+65 instances, +131,371
+  triangles, +2.63%), below 10%. Species 35 accounted for two visible market instances
+  and 147 triangles in that sample.
+- Trade/deal route visualization and full economic simulation remain optional later
+  work; deal tuples are retained without being presented as a completed economy system.
 
 ### Phase 5 — NPC journeys, patrols, and conflict (follow-up)
 
@@ -398,6 +635,22 @@ Tasks:
   NPCs, pirates, brigands, and monsters under §3.5; other missing character assets remain
   logged deferrals. Labels follow moving agents when placeholders are enabled.
 
+#### Phase 5 scope and budgets (recorded before implementation)
+
+The first target is the authored journey plus deterministic zone patrols, with
+brigand/pirate/monster placeholders available only through
+`ENGINE_AZGAAR_PLACEHOLDERS=1`. Unknown transport domains and water/air routes are
+explicit deferrals until their movement model exists; they are not treated as land
+walks. The reference map's single journey and 12 zones are the initial content set.
+
+The hard caps are 16 resident agents, 8 agents rendered inside a 512 m streaming
+radius, and 8 visible labels. One shared 1.8 m procedural NPC mesh is instanced;
+there is no per-agent mesh copy. Budgets are at most 1 MiB added mesh/metadata,
+16 MiB peak-RSS delta, 0.5 s added load/screenshot time, 0.25 ms added agent
+update time, 5 ms added dynamic upload time, and 10% added triangles in an
+agent-view render sample. These are ceilings, not claimed improvements; before/after
+measurements must be recorded in the acceptance results.
+
 **Acceptance**
 
 - A journey NPC follows the authored polyline and pauses at authored stops.
@@ -406,6 +659,43 @@ Tasks:
 - Selected gameplay-critical NPCs, pirates, and brigands have readable labels above their
   enabled placeholders, including while moving; deferred entries remain logged rather than
   default-visible.
+
+### Phase 5 implementation and acceptance results (increment)
+
+- `AzgaarJourney` now evaluates authored world-space polylines with kilometre/hour speed
+  conversion, explicit-hour durations, and zero-distance `Stay` pauses. Synthetic tests cover
+  transport domains, malformed routes, exact segment boundaries, and duration precedence;
+  `build/c-game/azgaar-map-tests` passes.
+- `AzgaarAgents` provides a bounded 16-resident/8-rendered/8-label policy with a 512 m streaming
+  radius. Normal mode places one journey agent, nine zone patrols, and six event conflict
+  markers; three zone patrols that crossed invalid terrain and overlapping/capped events are
+  explicitly deferred. `ENGINE_AZGAAR_PLACEHOLDERS=1` reserves six slots for marker
+  placeholders before event markers, and the registry reports 249 placeholder dispositions;
+  normal mode leaves those records deferred.
+- A shared procedural NPC mesh is instanced through a new asynchronous dynamic props slot;
+  there is no per-agent mesh copy or combat-AI coupling. The mesh is 182 vertices / 348 indices
+  (116 triangles, 10,128 geometry bytes), below the 1 MiB budget.
+- The anchored no-jitter RmlUI label pool shows `Ser Dafydd of Rhyd — Wandering NPC
+  (placeholder)` above the agent, with distance fade, off-screen culling, and an eight-label
+  cap. Verified captures are `/tmp2/azgaar-phase5-journey3.jpg` and
+  `/tmp2/azgaar-phase5-timing.jpg`; the original transform database was restored byte-for-byte.
+  Moving-label tracking is implemented, but moving-camera validation remains outstanding.
+- Agent update measured 0.086–0.105 ms/frame in steady state. After moving dropped async
+  uploads to a fence-checked retire queue, the active-view first 60-frame warm-up averaged
+  0.136 ms with a 0.551 ms maximum and no multi-millisecond slow frames; this is within the
+  0.25 ms average update budget. Dynamic agent uploads remained below the 5 ms ceiling in the
+  sampled runs. Matched wrapper runs took 10.477 s agents-off versus 9.419 s agents-on, and
+  peak RSS was 1,456,484 KiB versus 1,443,384 KiB; these runs show variance, not a claimed
+  improvement. The single NPC contributes 116 triangles in the agent-view sample, below the
+  10% render budget.
+- Moving-camera logging with a moving patrol confirmed label positions advancing with the
+  agent (`/tmp2/azgaar-phase5-moving-final.log`). A one-second moving-camera screenshot can
+  hit an existing props-worker teardown assertion in `azgaarWorldBiomeHabitability`; the same
+  assertion reproduces with agents disabled, so it is a pre-existing streaming race and was
+  not changed in this increment.
+- Remaining Phase 5 work is explicit: water/air transport and sea routes, dungeons,
+  encounters and portals, final character models, full war/event simulation, and moving-camera
+  label-precision validation. Phase 6 environmental/route polish is unchanged.
 
 ### Phase 6 — environmental completeness and polish (follow-up)
 

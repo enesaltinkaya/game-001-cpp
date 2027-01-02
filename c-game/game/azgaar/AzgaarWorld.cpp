@@ -3,6 +3,8 @@
 #include "azgaar/AzgaarMapDocument.h"
 #include "azgaar/AzgaarPack.h"
 #include <jansson.h>
+#include <cfloat>
+#include <map>
 #include <math.h>
 #include <ctype.h>
 #include <algorithm>
@@ -444,6 +446,12 @@ static void azgaarRiverSmoothCenterline(const AzgaarWorld* world, std::vector<fl
     points = std::move(smoothed);
 }
 
+static AzgaarRiverGroup parseRiverGroup(const char* group) {
+    if (group && strcmp(group, "frozen") == 0) return AZGAAR_RIVER_FROZEN;
+    if (group && strcmp(group, "regular") == 0) return AZGAAR_RIVER_REGULAR;
+    return group ? AZGAAR_RIVER_UNKNOWN : AZGAAR_RIVER_REGULAR;
+}
+
 static void parseRivers(AzgaarWorld* world, const AzgaarMapDocument& document) {
     u32 svgLen = 0, riversLen = 0;
     const char* svg    = azgaarRecordData(document.get(AzgaarMapSvg), &svgLen);
@@ -451,15 +459,15 @@ static void parseRivers(AzgaarWorld* world, const AzgaarMapDocument& document) {
 
     // Section 32 metadata (JSON array)
     u32 metaCount = 0;
-    std::vector<AzgaarRiver> meta;
+    world->riverMetadata.clear();
     if (rivers && riversLen > 0u) {
         json_error_t jerr = {};
         json_t* arr = json_loadb(rivers, riversLen, 0, &jerr);
         if (arr && json_is_array(arr)) {
             metaCount = static_cast<u32>(json_array_size(arr));
-            meta.resize(metaCount);
+            world->riverMetadata.resize(metaCount);
             for (u32 i = 0; i < metaCount; i++) {
-                AzgaarRiver* r = &meta[i];
+                AzgaarRiver* r = &world->riverMetadata[i];
                 *r = AzgaarRiver{};
                 json_t* obj = json_array_get(arr, i);
                 if (!json_is_object(obj)) continue;
@@ -473,6 +481,7 @@ static void parseRivers(AzgaarWorld* world, const AzgaarMapDocument& document) {
                 r->sourceWidthPx = static_cast<float>(jsonNumberOr(obj, "sourceWidth", 0.0));
                 r->parent        = static_cast<u32>(jsonNumberOr(obj, "parent", 0.0));
                 r->basin         = static_cast<u32>(jsonNumberOr(obj, "basin", 0.0));
+                r->group         = parseRiverGroup(jsonStringOr(obj, "group", nullptr));
                 snprintf(r->name, sizeof(r->name), "%s", jsonStringOr(obj, "name", ""));
             }
         }
@@ -501,7 +510,10 @@ static void parseRivers(AzgaarWorld* world, const AzgaarMapDocument& document) {
             // 4 m width (in px) when the metadata entry is missing.
             const AzgaarRiver* m = nullptr;
             for (u32 k = 0; k < metaCount; k++) {
-                if (meta[k].id == r->id) { m = &meta[k]; break; }
+                if (world->riverMetadata[k].id == r->id) {
+                    m = &world->riverMetadata[k];
+                    break;
+                }
             }
             if (m) {
                 r->source        = m->source;
@@ -513,6 +525,7 @@ static void parseRivers(AzgaarWorld* world, const AzgaarMapDocument& document) {
                 r->sourceWidthPx = m->sourceWidthPx;
                 r->parent        = m->parent;
                 r->basin         = m->basin;
+                r->group         = m->group;
                 snprintf(r->name, sizeof(r->name), "%s", m->name);
             } else {
                 r->widthPx       = 4.0 / static_cast<double>(world->metersPerPixel);
@@ -536,8 +549,15 @@ static void parseRivers(AzgaarWorld* world, const AzgaarMapDocument& document) {
     u32 withGeom = 0;
     for (u32 p = 0; p < world->riverCount; p++)
         if (world->rivers[p].pointCount) withGeom++;
-    utils::info("Azgaar rivers parsed: %u paths, %u with geometry, %u metadata entries",
-          world->riverCount, withGeom, metaCount);
+    u32 regularMetadata = 0u, frozenMetadata = 0u, unknownMetadata = 0u;
+    for (const AzgaarRiver& river : world->riverMetadata) {
+        if (river.group == AZGAAR_RIVER_REGULAR) regularMetadata++;
+        else if (river.group == AZGAAR_RIVER_FROZEN) frozenMetadata++;
+        else unknownMetadata++;
+    }
+    utils::info("Azgaar rivers parsed: %u paths, %u with geometry, %u metadata entries "
+                "(regular=%u frozen=%u other=%u)",
+          world->riverCount, withGeom, metaCount, regularMetadata, frozenMetadata, unknownMetadata);
 }
 
 float azgaarRiverWidthMeters(const AzgaarWorld* world, const AzgaarRiver* river,
@@ -986,6 +1006,7 @@ static void parseSettlements(AzgaarWorld* world, const AzgaarMapDocument& docume
         s->id = static_cast<u32>(i + 1);
         json_t* obj = json_array_get(arr, i);
         if (!json_is_object(obj)) continue;
+        s->sourceId = static_cast<u32>(jsonNumberOr(obj, "i", static_cast<double>(i + 1)));
         float x = static_cast<float>(jsonNumberOr(obj, "x", 0.0));
         float y = static_cast<float>(jsonNumberOr(obj, "y", 0.0));
         azgaarMapToWorld(world, x, y, &s->wx, &s->wz);
@@ -996,6 +1017,9 @@ static void parseSettlements(AzgaarWorld* world, const AzgaarMapDocument& docume
         // Natural terrain height at the centre, sampled BEFORE any plateau
         // (D8).  Used by the heightmap source's settlement flattening.
         s->flatY = azgaarHeightToMeters(world, azgaarWorldSampleHeightSmooth(world, x, y));
+        AzgaarClimateSample climate = {};
+        azgaarWorldSampleClimate(world, x, y, &climate);
+        s->suitability = azgaarWorldBiomeHabitability(world, climate.biome);
         s->group = parseBurgGroup(jsonStringOr(obj, "group", "village"));
         u32 flags = 0u;
         if (azgaarJsonFlag(obj, "walls"))     flags |= AZGAAR_SETT_FLAG_WALLS;
@@ -1030,23 +1054,87 @@ static void parseSettlements(AzgaarWorld* world, const AzgaarMapDocument& docume
 
 // ── Markers (section 35, workstream E landmarks) ───────────────────────────
 
-// The .map stores marker `type` as a plural string; accept the singular
-// fallbacks too so hand-edited maps still classify.  sacred-pineries are
-// sacred-highland-forest markers in FMG and get the same treatment.
-static AzgaarMarkerKind parseMarkerKind(const char* type) {
-    if (!type) return AZGAAR_MARKER_OTHER;
-    if (strcmp(type, "volcanoes") == 0 || strcmp(type, "volcano") == 0) return AZGAAR_MARKER_VOLCANO;
-    if (strcmp(type, "lighthouses") == 0 || strcmp(type, "lighthouse") == 0) return AZGAAR_MARKER_LIGHTHOUSE;
-    if (strcmp(type, "hot-springs") == 0 || strcmp(type, "hot-spring") == 0) return AZGAAR_MARKER_HOT_SPRING;
-    if (strcmp(type, "water-sources") == 0 || strcmp(type, "water-source") == 0) return AZGAAR_MARKER_WATER_SOURCE;
-    if (strcmp(type, "ruins") == 0 || strcmp(type, "ruin") == 0) return AZGAAR_MARKER_RUINS;
-    if (strcmp(type, "mines") == 0 || strcmp(type, "mine") == 0) return AZGAAR_MARKER_MINE;
-    if (strcmp(type, "bridges") == 0 || strcmp(type, "bridge") == 0) return AZGAAR_MARKER_BRIDGE;
-    if (strcmp(type, "sacred-forests") == 0 || strcmp(type, "sacred-forest") == 0 ||
-        strcmp(type, "sacred-pineries") == 0 || strcmp(type, "sacred-pinery") == 0) {
-        return AZGAAR_MARKER_SACRED_FOREST;
+// The .map stores marker `type` as a plural string; accept singular fallbacks
+// too so hand-edited maps still classify. The registry is the single place that
+// assigns both a stable kind and an explicit implementation disposition.
+struct AzgaarMarkerTypeDef {
+    const char* plural;
+    const char* singular;
+    AzgaarMarkerKind kind;
+    AzgaarMarkerDisposition disposition;
+    const char* reason;
+};
+
+static const AzgaarMarkerTypeDef kMarkerTypeDefs[] = {
+    {"volcanoes", "volcano", AZGAAR_MARKER_VOLCANO, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"lighthouses", "lighthouse", AZGAAR_MARKER_LIGHTHOUSE, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"hot-springs", "hot-spring", AZGAAR_MARKER_HOT_SPRING, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"water-sources", "water-source", AZGAAR_MARKER_WATER_SOURCE, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"ruins", "ruin", AZGAAR_MARKER_RUINS, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"mines", "mine", AZGAAR_MARKER_MINE, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"bridges", "bridge", AZGAAR_MARKER_BRIDGE, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"sacred-forests", "sacred-forest", AZGAAR_MARKER_SACRED_FOREST, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"sacred-pineries", "sacred-pinery", AZGAAR_MARKER_SACRED_FOREST, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"inns", "inn", AZGAAR_MARKER_INN, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"merchant-houses", "merchant-house", AZGAAR_MARKER_MERCHANT_HOUSE, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"guild-halls", "guild-hall", AZGAAR_MARKER_GUILD_HALL, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"libraries", "library", AZGAAR_MARKER_LIBRARY, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"circuses", "circus", AZGAAR_MARKER_CIRCUS, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"fairs", "fair", AZGAAR_MARKER_FAIR, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"statues", "statue", AZGAAR_MARKER_STATUE, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"caves", "cave", AZGAAR_MARKER_CAVE, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"battlefields", "battlefield", AZGAAR_MARKER_BATTLEFIELD, AZGAAR_MARKER_DISPOSITION_IMPLEMENTED, nullptr},
+    {"brigands", "brigand", AZGAAR_MARKER_BRIGAND, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final character model deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"dungeons", "dungeon", AZGAAR_MARKER_DUNGEON, AZGAAR_MARKER_DISPOSITION_DEFERRED, "gameplay agent behavior is deferred"},
+    {"encounters", "encounter", AZGAAR_MARKER_ENCOUNTER, AZGAAR_MARKER_DISPOSITION_DEFERRED, "gameplay agent behavior is deferred"},
+    {"hill-monsters", "hill-monster", AZGAAR_MARKER_HILL_MONSTER, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final character model deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"lake-monsters", "lake-monster", AZGAAR_MARKER_LAKE_MONSTER, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final character model deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"pirates", "pirate", AZGAAR_MARKER_PIRATE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final character model deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"portals", "portal", AZGAAR_MARKER_PORTAL, AZGAAR_MARKER_DISPOSITION_DEFERRED, "gameplay agent behavior is deferred"},
+    {"sea-monsters", "sea-monster", AZGAAR_MARKER_SEA_MONSTER, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final character model deferred; debug placeholder available with ENGINE_AZGAAR_PLACEHOLDERS=1"},
+    {"canoes", "canoe", AZGAAR_MARKER_CANOE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
+    {"customs-houses", "customs-house", AZGAAR_MARKER_CUSTOMS_HOUSE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
+    {"dances", "dance", AZGAAR_MARKER_DANCE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
+    {"disturbed-burials", "disturbed-burial", AZGAAR_MARKER_DISTURBED_BURIAL, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
+    {"jousts", "joust", AZGAAR_MARKER_JOUST, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
+    {"migration", "migration", AZGAAR_MARKER_MIGRATION, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
+    {"mirage", "mirage", AZGAAR_MARKER_MIRAGE, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
+    {"necropolises", "necropolis", AZGAAR_MARKER_NECROPOLIS, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
+    {"party", "party", AZGAAR_MARKER_PARTY, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
+    {"rifts", "rift", AZGAAR_MARKER_RIFT, AZGAAR_MARKER_DISPOSITION_DEFERRED, "final model is deferred; no default placeholder"},
+};
+
+static const AzgaarMarkerTypeDef* findMarkerTypeDef(const char* type) {
+    if (!type) return nullptr;
+    for (const AzgaarMarkerTypeDef& def : kMarkerTypeDefs) {
+        if (strcmp(type, def.plural) == 0 || strcmp(type, def.singular) == 0) return &def;
     }
-    return AZGAAR_MARKER_OTHER;
+    return nullptr;
+}
+
+static bool markerKindHasDebugPlaceholder(AzgaarMarkerKind kind) {
+    return kind == AZGAAR_MARKER_BRIGAND || kind == AZGAAR_MARKER_PIRATE ||
+           kind == AZGAAR_MARKER_HILL_MONSTER || kind == AZGAAR_MARKER_LAKE_MONSTER ||
+           kind == AZGAAR_MARKER_SEA_MONSTER;
+}
+
+static AzgaarMarkerDisposition effectiveMarkerDisposition(const AzgaarMarkerTypeDef* def) {
+    if (!def) return AZGAAR_MARKER_DISPOSITION_UNSUPPORTED;
+    const char* enabled = getenv("ENGINE_AZGAAR_PLACEHOLDERS");
+    if (enabled && atoi(enabled) != 0 && markerKindHasDebugPlaceholder(def->kind)) {
+        return AZGAAR_MARKER_DISPOSITION_PLACEHOLDER;
+    }
+    return def->disposition;
+}
+
+static const char* markerDispositionName(AzgaarMarkerDisposition disposition) {
+    switch (disposition) {
+    case AZGAAR_MARKER_DISPOSITION_IMPLEMENTED: return "implemented";
+    case AZGAAR_MARKER_DISPOSITION_DEFERRED: return "deferred";
+    case AZGAAR_MARKER_DISPOSITION_UNSUPPORTED: return "unsupported";
+    case AZGAAR_MARKER_DISPOSITION_PLACEHOLDER: return "placeholder";
+    }
+    return "unsupported";
 }
 
 static i32 azgaarHex4(const char* s) {
@@ -1134,15 +1222,26 @@ static void parseMarkers(AzgaarWorld* world, const AzgaarMapDocument& document) 
 
     world->markers.resize(count);
     world->markerCount = count;
-    u32 volcano = 0, light = 0, spring = 0, water = 0, ruins = 0, mine = 0, bridge = 0,
-        sacred = 0, other = 0;
+    u32 implemented = 0u, deferred = 0u, unsupported = 0u, placeholders = 0u;
+    std::map<std::string, u32> typeCounts;
     for (u32 i = 0u; i < count; i++) {
         AzgaarMarker* m = &world->markers[i];
         *m = AzgaarMarker{};
-        m->id   = static_cast<u32>(i + 1u);
+        m->id = static_cast<u32>(i + 1u);
         json_t* obj = json_array_get(arr, i);
-        if (!json_is_object(obj)) continue;
-        m->kind = parseMarkerKind(jsonStringOr(obj, "type", ""));
+        if (!json_is_object(obj)) {
+            m->disposition = AZGAAR_MARKER_DISPOSITION_UNSUPPORTED;
+            unsupported++;
+            typeCounts["<missing>"]++;
+            continue;
+        }
+        const char* rawType = jsonStringOr(obj, "type", "");
+        const AzgaarMarkerTypeDef* def = findMarkerTypeDef(rawType);
+        m->type = rawType ? rawType : "";
+        m->name = jsonStringOr(obj, "name", "");
+        m->note = jsonStringOr(obj, "note", "");
+        m->kind = def ? def->kind : AZGAAR_MARKER_OTHER;
+        m->disposition = def ? effectiveMarkerDisposition(def) : AZGAAR_MARKER_DISPOSITION_UNSUPPORTED;
         float x = static_cast<float>(jsonNumberOr(obj, "x", 0.0));
         float y = static_cast<float>(jsonNumberOr(obj, "y", 0.0));
         m->x    = x;
@@ -1150,20 +1249,33 @@ static void parseMarkers(AzgaarWorld* world, const AzgaarMapDocument& document) 
         azgaarMapToWorld(world, x, y, &m->wx, &m->wz);
         m->cell = static_cast<u32>(jsonNumberOr(obj, "cell", 0.0));
         m->size = static_cast<float>(jsonNumberOr(obj, "size", 1.0));
-        if (m->kind == AZGAAR_MARKER_VOLCANO) volcano++;
-        else if (m->kind == AZGAAR_MARKER_LIGHTHOUSE) light++;
-        else if (m->kind == AZGAAR_MARKER_HOT_SPRING) spring++;
-        else if (m->kind == AZGAAR_MARKER_WATER_SOURCE) water++;
-        else if (m->kind == AZGAAR_MARKER_RUINS) ruins++;
-        else if (m->kind == AZGAAR_MARKER_MINE) mine++;
-        else if (m->kind == AZGAAR_MARKER_BRIDGE) bridge++;
-        else if (m->kind == AZGAAR_MARKER_SACRED_FOREST) sacred++;
-        else other++;
+        typeCounts[m->type]++;
+        switch (m->disposition) {
+        case AZGAAR_MARKER_DISPOSITION_IMPLEMENTED: implemented++; break;
+        case AZGAAR_MARKER_DISPOSITION_DEFERRED: deferred++; break;
+        case AZGAAR_MARKER_DISPOSITION_UNSUPPORTED: unsupported++; break;
+        case AZGAAR_MARKER_DISPOSITION_PLACEHOLDER: placeholders++; break;
+        }
     }
     json_decref(arr);
-    utils::info("Azgaar markers parsed: %u total (volcanoes=%u lighthouses=%u hot-springs=%u "
-         "water-sources=%u ruins=%u mines=%u bridges=%u sacred-forests=%u other/skipped=%u)",
-         count, volcano, light, spring, water, ruins, mine, bridge, sacred, other);
+
+    // Log one registry entry per raw type, including aliases and unknown types.
+    // This makes deferred content visible in the load log instead of silently
+    // disappearing into the old OTHER/skipped category.
+    for (const auto& entry : typeCounts) {
+        const char* rawType = entry.first.empty() ? "" : entry.first.c_str();
+        const AzgaarMarkerTypeDef* def = findMarkerTypeDef(rawType);
+        const AzgaarMarkerDisposition disposition = effectiveMarkerDisposition(def);
+        const char* reason = def && def->reason ? def->reason
+                                                : (disposition == AZGAAR_MARKER_DISPOSITION_UNSUPPORTED
+                                                       ? "unknown marker type"
+                                                       : "rendered by AzgaarLandmarks");
+        utils::info("Azgaar marker registry: type=%s count=%u disposition=%s reason=%s",
+                    entry.first.empty() ? "<missing>" : entry.first.c_str(), entry.second,
+                    markerDispositionName(disposition), reason);
+    }
+    utils::info("Azgaar markers parsed: %u total (implemented=%u deferred=%u unsupported=%u placeholders=%u)",
+                count, implemented, deferred, unsupported, placeholders);
 }
 
 // Parse pack.cells into a parallel array used only for zone (province/state)
@@ -2044,8 +2156,12 @@ static void azgaarPackParseGoodsArray(AzgaarWorld* world, json_t* goods) {
     for (u32 i = 0u; i < count; ++i) {
         AzgaarGood& good = world->goods[i];
         good = AzgaarGood{};
+        good.id = i + 1u;
         json_t* obj = json_array_get(goods, i);
         if (!json_is_object(obj)) {
+            good.disposition = AZGAAR_GOOD_DISPOSITION_UNSUPPORTED;
+            snprintf(good.dispositionReason, sizeof(good.dispositionReason),
+                     "malformed goods record");
             utils::warn("Azgaar goods record %u is not an object", i);
             continue;
         }
@@ -2057,6 +2173,32 @@ static void azgaarPackParseGoodsArray(AzgaarWorld* world, json_t* goods) {
         snprintf(good.unit, sizeof(good.unit), "%s", jsonStringOr(obj, "unit", ""));
         good.value = static_cast<float>(jsonNumberOr(obj, "value", 0.0));
         good.carriage = static_cast<float>(jsonNumberOr(obj, "carriage", 0.0));
+        azgaarHexToRgb(good.color, good.tint);
+
+        json_t* tags = json_object_get(obj, "tags");
+        auto hasTag = [&](const char* wanted) {
+            if (!json_is_array(tags)) return false;
+            size_t index = 0;
+            json_t* tag = nullptr;
+            json_array_foreach(tags, index, tag) {
+                if (json_is_string(tag) && strcmp(json_string_value(tag), wanted) == 0) return true;
+            }
+            return false;
+        };
+        const bool rock = strcmp(good.name, "Stone") == 0 || strcmp(good.name, "Marble") == 0 ||
+                          strcmp(good.name, "Coal") == 0 || strcmp(good.name, "Oil") == 0 ||
+                          strcmp(good.name, "Clay") == 0 || strcmp(good.name, "White sand") == 0;
+        const bool hasDistribution = good.distribution[0] != '\0';
+        if (hasDistribution && rock) good.asset = AZGAAR_GOOD_ASSET_ROCK;
+        else if (hasDistribution && (hasTag("ore") || hasTag("metal") || hasTag("mineral")))
+            good.asset = AZGAAR_GOOD_ASSET_MINERAL;
+        if (good.asset != AZGAAR_GOOD_ASSET_NONE) {
+            good.disposition = AZGAAR_GOOD_DISPOSITION_IMPLEMENTED;
+        } else {
+            good.disposition = AZGAAR_GOOD_DISPOSITION_DEFERRED;
+            snprintf(good.dispositionReason, sizeof(good.dispositionReason),
+                     "no Phase 4 resource-node asset");
+        }
     }
 }
 
@@ -2098,27 +2240,31 @@ static void azgaarPackParseMarkets(AzgaarWorld* world, const AzgaarMapDocument& 
 static void azgaarPackParseDeals(AzgaarWorld* world, const AzgaarMapDocument& document) {
     json_t* array = azgaarPackJsonArray(document, AzgaarMapDeals);
     if (!array) return;
-    u32 count = static_cast<u32>(json_array_size(array));
-    world->deals.resize(count);
+    const u32 count = static_cast<u32>(json_array_size(array));
+    std::vector<AzgaarDeal> parsed(count);
+    bool valid = true;
     for (u32 i = 0u; i < count; ++i) {
         json_t* entry = json_array_get(array, i);
         if (!json_is_array(entry) || json_array_size(entry) != 9u) {
-            utils::warn("Azgaar deal record %u is not a nine-value tuple", i);
-            continue;
+            utils::warn("Azgaar deal record %u is not a nine-value tuple; collection stays empty", i);
+            valid = false;
+            break;
         }
         AzgaarDeal deal = {};
-        bool valid = true;
         for (u32 k = 0u; k < 9u; ++k) {
             json_t* value = json_array_get(entry, k);
             if (!json_is_number(value)) {
-                utils::warn("Azgaar deal record %u has a non-numeric value at %u", i, k);
+                utils::warn("Azgaar deal record %u has a non-numeric value at %u; collection stays empty", i, k);
                 valid = false;
                 break;
             }
             deal.values[k] = json_number_value(value);
         }
-        if (valid) world->deals[i] = deal;
+        if (!valid) break;
+        parsed[i] = deal;
     }
+    if (valid) world->deals = std::move(parsed);
+    else world->deals.clear();
     json_decref(array);
 }
 
@@ -2458,6 +2604,56 @@ static u32 azgaarBiomeId(float moisture, float temperature, float height) {
         tb = 25.0f;
     u32 tempBand = static_cast<u32>(tb);
     return static_cast<u32>(AZGAAR_BIOME_MATRIX[moistureBand][tempBand]);
+}
+
+float azgaarWorldBiomeHabitability(const AzgaarWorld* world, u32 biomeId) {
+    if (!world || biomeId >= world->biomeCount) return 1.0f;
+    const float value = static_cast<float>(world->biomes[biomeId].habitability) / 100.0f;
+    return fmaxf(0.0f, fminf(1.0f, value));
+}
+
+float azgaarWorldRuralDensity(const AzgaarWorld* world, u32 packCellIndex) {
+    if (!world || !world->packDataValid || packCellIndex >= world->packCellCount) return 0.0f;
+    const AzgaarPackCell& cell = world->packCells[packCellIndex];
+    if (cell.population <= 0.0f) return 0.0f;
+    const float density = cell.population * azgaarWorldBiomeHabitability(world, cell.biome) *
+                          AZGAAR_RURAL_SITE_DENSITY_BASE;
+    return fminf(density, AZGAAR_RURAL_SITE_DENSITY_CAP);
+}
+
+u32 azgaarWorldContentSeed(const AzgaarWorld* world) {
+    if (!world) return 1u;
+    u32 h = 2166136261u;
+    auto mix = [&](u32 value) {
+        h ^= value & 0xFFu;
+        h *= 16777619u;
+    };
+    const bool nameFallback =
+        (!world->seed[0] || strcmp(world->seed, "0") == 0) && world->mapId == 0u;
+    if (nameFallback) {
+        for (const char* p = world->mapName; *p; ++p)
+            mix(static_cast<u32>(static_cast<unsigned char>(*p)));
+    } else {
+        for (const char* p = world->seed; *p; ++p)
+            mix(static_cast<u32>(static_cast<unsigned char>(*p)));
+        mix(0xA5u);
+        for (u32 i = 0u; i < 8u; ++i) mix(static_cast<u32>(world->mapId >> (i * 8u)));
+    }
+    return h ? h : 1u;
+}
+
+u32 azgaarWorldRuralSeed(const AzgaarWorld* world) {
+    return azgaarWorldContentSeed(world);
+}
+
+const AzgaarGood* azgaarWorldGoodById(const AzgaarWorld* world, u32 id) {
+    if (!world || id == 0u) return nullptr;
+    if (id <= world->goods.size() && world->goods[id - 1u].id == id)
+        return &world->goods[id - 1u];
+    for (const AzgaarGood& good : world->goods) {
+        if (good.id == id) return &good;
+    }
+    return nullptr;
 }
 
 void azgaarWorldBiomeColor(const AzgaarWorld* world, u32 biomeId, float outColor[3]) {
@@ -3012,7 +3208,9 @@ static void azgaarSmoothBiomeColorGrid(AzgaarWorld* world) {
     // Packed RGBW accumulators: colour channels are pre-multiplied by the
     // land mask, W accumulates the mask weight used to renormalize the
     // average (so partial spans still yield a convex combination).
-    std::vector<float> tmp(4u * static_cast<size_t>(w) * h);
+    // Water texels are skipped in the horizontal pass; their accumulators must
+    // stay zero because the vertical land pass reads the whole neighbourhood.
+    std::vector<float> tmp(4u * static_cast<size_t>(w) * h, 0.0f);
     double t0  = utils::nanos();
 
     struct TintJob {
@@ -3221,7 +3419,7 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
         return false;
     }
     const char* populationEnv = getenv("ENGINE_AZGAAR_POPULATION_PARSER");
-    world->populationDataEnabled = populationEnv && atoi(populationEnv) != 0;
+    world->populationDataEnabled = !populationEnv || atoi(populationEnv) != 0;
 
     // --- header / settings ---
     u32 paramsLen = 0u;
@@ -3510,7 +3708,9 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
                     b->id = static_cast<u32>(jsonNumberOr(obj, "i", static_cast<double>(i)));
                     snprintf(b->name, sizeof(b->name), "%s", jsonStringOr(obj, "name", ""));
                     azgaarHexToRgb(jsonStringOr(obj, "color", "#cccccc"), b->color);
-                    b->habitability = static_cast<u32>(jsonNumberOr(obj, "habitability", 0.0));
+                    // Older maps may omit habitability; neutral preserves their
+                    // existing scatter instead of silently making them barren.
+                    b->habitability = static_cast<u32>(jsonNumberOr(obj, "habitability", 100.0));
                     b->iconsDensity = static_cast<u32>(jsonNumberOr(obj, "iconsDensity", 0.0));
                     // Species icon names + weights.  FMG >= 1.16 stores an
                     // object (`{"grass":{"weight":1}}`); older saves store an
@@ -3535,7 +3735,7 @@ static bool azgaarWorldLoadMap(AzgaarWorld* world, const char* path) {
                             char name[AZGAAR_ICON_NAME_LEN];
                             u32  weight;
                         };
-                        IconEntry entries[AZGAAR_BIOME_MAX_ICONS];
+                        IconEntry entries[AZGAAR_BIOME_MAX_ICONS] = {};
                         u32 n = 0u;
                         const char* key;
                         json_t* value;
@@ -3841,6 +4041,7 @@ void azgaarWorldDestroy(AzgaarWorld* world) {
     world->desertGrid.clear();
     world->routes.clear();
     world->rivers.clear();
+    world->riverMetadata.clear();
     world->settlements.clear();
     world->markers.clear();
     world->packCells.clear();

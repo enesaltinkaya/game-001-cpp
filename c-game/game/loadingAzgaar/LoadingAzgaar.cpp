@@ -683,6 +683,8 @@ void LoadingAzgaarSystem::update() {
                                     azgaarHeightmapRenderHeightAt,
                                     &azgaarHeightmapSrc,
                                     azgaarHeightmapRenderHeightAt,
+                                    &azgaarHeightmapSrc,
+                                    azgaarHeightmapSrc.vtable.heightAt,
                                     &azgaarHeightmapSrc);
                 // Place buildings only after the actual bridge transforms exist.
                 azgaarSettlementsInit(&azgaarWorld, azgaarHeightmapSrc.vtable.heightAt,

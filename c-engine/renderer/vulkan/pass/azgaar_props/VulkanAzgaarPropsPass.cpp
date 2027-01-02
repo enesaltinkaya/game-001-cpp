@@ -231,9 +231,9 @@ static void refreshRowAtlases(void) {
 // Direct (species, variant) -> variants[] row lookup, rebuilt whenever the
 // table is replaced.  The render loop resolves one row per range; the linear
 // scan this replaces cost ~86 comparisons per range per pass on a props scene
-// with ~1000 ranges.  32 species * 32 variants covers the game's tables
-// (AZGAAR_PROP_COUNT = 32, kTreeVariants = 32).
-static const u32 kPropLookupSpecies = 32;
+// with ~1000 ranges.  37 species * 32 variants covers the game's tables
+// (AZGAAR_PROP_COUNT = 37, kTreeVariants = 32).
+static const u32 kPropLookupSpecies = 37;
 static const u32 kPropLookupVariants = 32;
 static std::vector<i32> variantLookup;
 static void rebuildVariantLookup(void) {
@@ -369,6 +369,7 @@ static PropGpuGlobal gpuGlobal = {};
 struct PendingGlobalUpload {
     bool  clear = false;
     VulkanBuffer ibo = {};         // pre-built (zero when clear / count 0)
+    VulkanCommand* cmd = nullptr;  // asynchronous copy owned by this entry
     u32     instanceCount = 0;
     std::vector<PropTileRange> ranges = {};
     u32     rangeCount = 0;
@@ -382,6 +383,29 @@ static std::vector<PendingGlobalUpload> pendingGlobals = {};
 static PropGpuGlobal gpuLandmarks = {};
 static std::vector<PendingGlobalUpload> pendingLandmarks = {};
 
+// Third whole-map slot for bounded, moving gameplay agents (Phase 5).
+static PropGpuGlobal gpuAgents = {};
+static std::vector<PendingGlobalUpload> pendingAgents = {};
+
+struct RetiredGlobalUpload {
+    VulkanCommand* cmd;
+    VulkanBuffer ibo;
+};
+static std::vector<RetiredGlobalUpload> retiredGlobalUploads = {};
+
+static void finishReadyGlobalUploads(void) {
+    for (size_t i = 0; i < retiredGlobalUploads.size();) {
+        RetiredGlobalUpload& retired = retiredGlobalUploads[i];
+        if (vkGetFenceStatus(vulkan.device, retired.cmd->fence) != VK_SUCCESS) {
+            ++i;
+            continue;
+        }
+        vulkanTransientFinish(retired.cmd);
+        if (retired.ibo.buf) vulkanDestroyBuffer(&retired.ibo, VK_NULL_HANDLE);
+        retiredGlobalUploads.erase(retiredGlobalUploads.begin() + i);
+    }
+}
+
 static bool enabled = true; // master switch (vulkanAzgaarPropsSetEnabled)
 
 // Optional per-pass draw statistics (ENGINE_PROPS_STATS=1): one averaged line
@@ -389,12 +413,12 @@ static bool enabled = true; // master switch (vulkanAzgaarPropsSetEnabled)
 struct PropsDrawStats {
     u64 ranges = 0, drawn = 0, instances = 0, triangles = 0, tiles = 0, tileTotal = 0;
     u64 cardInstances = 0, cardTriangles = 0; // impostor card draws (colour pass)
-    u64 spTri[32] = {};
-    u64 spInst[32] = {};
+    u64 spTri[kPropLookupSpecies] = {};
+    u64 spInst[kPropLookupSpecies] = {};
 };
 static PropsDrawStats drawStats[3]; // 0 colour, 1 shadow, 2 prepass
-static u64 statSpTri[3][32] = {};
-static u64 statSpInst[3][32] = {};
+static u64 statSpTri[3][kPropLookupSpecies] = {};
+static u64 statSpInst[3][kPropLookupSpecies] = {};
 
 static void propsStatsLogSlot(u32 slot, const char* label, const PropsDrawStats& frame) {
     static bool init = false, on = false;
@@ -413,7 +437,7 @@ static void propsStatsLogSlot(u32 slot, const char* label, const PropsDrawStats&
     drawStats[slot].tileTotal += frame.tileTotal;
     drawStats[slot].cardInstances += frame.cardInstances;
     drawStats[slot].cardTriangles += frame.cardTriangles;
-    for (u32 s = 0; s < 32; s++) {
+    for (u32 s = 0; s < kPropLookupSpecies; s++) {
         statSpTri[slot][s] += frame.spTri[s];
         statSpInst[slot][s] += frame.spInst[s];
     }
@@ -430,7 +454,7 @@ static void propsStatsLogSlot(u32 slot, const char* label, const PropsDrawStats&
                     (unsigned long long)(s.triangles / 600u),
                     (unsigned long long)(s.cardInstances / 600u));
         if (slot == 0) {
-            for (u32 sp = 0; sp < 32; sp++) {
+            for (u32 sp = 0; sp < kPropLookupSpecies; sp++) {
                 if (statSpTri[slot][sp] == 0) continue;
                 utils::info("props-stats   species %2u: instances=%llu tris=%llu",
                             sp,
@@ -439,7 +463,7 @@ static void propsStatsLogSlot(u32 slot, const char* label, const PropsDrawStats&
             }
         }
         drawStats[slot] = PropsDrawStats{};
-        for (u32 sp = 0; sp < 32; sp++) {
+        for (u32 sp = 0; sp < kPropLookupSpecies; sp++) {
             statSpTri[slot][sp] = 0;
             statSpInst[slot][sp] = 0;
         }
@@ -748,7 +772,6 @@ void vulkanAzgaarPropsSetMeshes(const void* verts, u32 vertCount, u32 vertCapaci
         vulkanCopy(.cmd = cmd, .source.data = (void*)idx, .target.buf = &meshIbo,
                    .size = static_cast<u32>(idxCount * sizeof(u32)));
         vulkanTransientEnd(cmd, 1);
-
         // [TEMP DEBUG] read the device buffers back to verify the upload.
         if (getenv("ENGINE_PROPS_READBACK")) {
             VulkanBuffer rbIbo = vulkanCreateCpuBuffer(utils::strtmp("azgaar_props_rb_ibo"), idxCount * sizeof(u32),
@@ -933,7 +956,11 @@ void vulkanAzgaarPropsSetTileYBounds(float yMin, float yMax) {
 static void enqueueGlobal(std::vector<PendingGlobalUpload>* queue,
                           const PropInstance* instances, u32 instanceCount,
                           const PropTileRange* ranges, u32 rangeCount,
-                          const float aabbMin[3], const float aabbMax[3]) {
+                          const float aabbMin[3], const float aabbMax[3],
+                          bool asynchronous = false) {
+    static int hitchOn = -1;
+    if (hitchOn < 0) hitchOn = getenv("ENGINE_HITCH_DEBUG") != NULL;
+    const double uploadT0 = utils::nanos();
     PendingGlobalUpload p = {};
     p.instanceCount = instanceCount;
     p.rangeCount    = rangeCount;
@@ -949,11 +976,17 @@ static void enqueueGlobal(std::vector<PendingGlobalUpload>* queue,
         VulkanCommand* cmd = vulkanTransientBegin();
         vulkanCopy(.cmd = cmd, .source.data = (void*)instances, .target.buf = &p.ibo,
                    .size = static_cast<u32>(need));
-        vulkanTransientEnd(cmd, 1);
+        if (asynchronous) {
+            p.cmd = cmd;
+            vulkanTransientEndAsync(cmd);
+        } else {
+            vulkanTransientEnd(cmd, 1);
+        }
 
         // [TEMP DEBUG] read back the instance buffer.
-        if (getenv("ENGINE_PROPS_READBACK")) {
-            const char* slot = (queue == &pendingLandmarks) ? "landmark" : "settle";
+        if (getenv("ENGINE_PROPS_READBACK") && !asynchronous) {
+            const char* slot = queue == &pendingAgents ? "agents"
+                                  : queue == &pendingLandmarks ? "landmark" : "settle";
             VulkanBuffer rb = vulkanCreateCpuBuffer(utils::strtmp("azgaar_props_rb_inst"), need,
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             VulkanCommand* rc = vulkanTransientBegin();
@@ -973,9 +1006,41 @@ static void enqueueGlobal(std::vector<PendingGlobalUpload>* queue,
     if (ranges && rangeCount > 0) {
         p.ranges.assign(ranges, ranges + rangeCount);
     }
+    bool dropUpload = false;
     utils::threadLock(&uploadLock);
-    queue->push_back(p);
+    if (queue == &pendingAgents && !queue->empty()) {
+        // Keep only the newest unsent agent state. If a copy is already in
+        // flight, skip this update; the next update will publish the latest
+        // state after the fence is drained. This bounds the queue to one
+        // in-flight copy plus at most one pending replacement.
+        for (auto it = queue->begin(); it != queue->end();) {
+            if (!it->cmd) {
+                if (it->ibo.buf) vulkanDestroyBuffer(&it->ibo, VK_NULL_HANDLE);
+                it = queue->erase(it);
+            } else {
+                ++it;
+            }
+        }
+        dropUpload = !queue->empty();
+    }
+    if (!dropUpload) queue->push_back(p);
     utils::threadUnlock(&uploadLock);
+    if (dropUpload) {
+        if (p.cmd) {
+            retiredGlobalUploads.push_back({p.cmd, p.ibo});
+            p.cmd = nullptr;
+            p.ibo = VulkanBuffer{};
+        } else if (p.ibo.buf) {
+            vulkanDestroyBuffer(&p.ibo, VK_NULL_HANDLE);
+        }
+        return;
+    }
+    if (hitchOn) {
+        utils::info("HITCH: global upload %s %u insts %.3f ms",
+                    queue == &pendingAgents ? "agents"
+                    : queue == &pendingLandmarks ? "landmarks" : "global",
+                    instanceCount, (utils::nanos() - uploadT0) / 1e6);
+    }
 }
 
 void vulkanAzgaarPropsSetGlobal(const PropInstance* instances, u32 instanceCount,
@@ -999,6 +1064,19 @@ void vulkanAzgaarPropsSetLandmarks(const PropInstance* instances, u32 instanceCo
 void vulkanAzgaarPropsClearLandmarks(void) {
     utils::threadLock(&uploadLock);
     pendingLandmarks.push_back(PendingGlobalUpload{.clear = true});
+    utils::threadUnlock(&uploadLock);
+}
+
+void vulkanAzgaarPropsSetAgents(const PropInstance* instances, u32 instanceCount,
+                                const PropTileRange* ranges, u32 rangeCount,
+                                const float aabbMin[3], const float aabbMax[3]) {
+    enqueueGlobal(&pendingAgents, instances, instanceCount, ranges, rangeCount,
+                  aabbMin, aabbMax, true);
+}
+
+void vulkanAzgaarPropsClearAgents(void) {
+    utils::threadLock(&uploadLock);
+    pendingAgents.push_back(PendingGlobalUpload{.clear = true});
     utils::threadUnlock(&uploadLock);
 }
 
@@ -1136,6 +1214,23 @@ static void drainGlobalQueue(std::vector<PendingGlobalUpload>* queue, PropGpuGlo
 
     for (u32 i = 0; i < gbatch.size(); i++) {
         PendingGlobalUpload* p = &gbatch[i];
+        if (p->cmd) {
+            if (vkGetFenceStatus(vulkan.device, p->cmd->fence) != VK_SUCCESS) {
+                // Preserve FIFO order while an asynchronous copy is in flight.
+                utils::threadLock(&uploadLock);
+                for (u32 j = i; j < gbatch.size(); j++) {
+                    PendingGlobalUpload moved = std::move(gbatch[j]);
+                    gbatch[j].cmd = nullptr;
+                    gbatch[j].ibo = VulkanBuffer{};
+                    gbatch[j].ranges.clear();
+                    queue->push_back(std::move(moved));
+                }
+                utils::threadUnlock(&uploadLock);
+                break;
+            }
+            vulkanTransientFinish(p->cmd);
+            p->cmd = nullptr;
+        }
         if (p->clear) {
             gpuSetDestroy(target);
             p->ranges.clear();
@@ -1254,10 +1349,12 @@ void VulkanAzgaarPropsPass::preUpdate() {
     retireFlush();
     retireMeshFlush();
     finishPendingMeshUploads();
+    finishReadyGlobalUploads();
     if (vulkan.skipFrame) return;
     applyPendingTiles();
     drainGlobalQueue(&pendingGlobals, &gpuGlobal, "azgaar_props_inst_global");
     drainGlobalQueue(&pendingLandmarks, &gpuLandmarks, "azgaar_props_inst_landmarks");
+    drainGlobalQueue(&pendingAgents, &gpuAgents, "azgaar_props_inst_agents");
     // Resolve which variant rows have a ready impostor atlas (render thread,
     // atlas records are owned by VulkanAzgaarImpostorPass).
     refreshRowAtlases();
@@ -1444,7 +1541,7 @@ static void drawGlobalSet(VulkanCommand* cmd, PropGpuGlobal* g, const vec4* cull
             stats->drawn++;
             stats->instances += range->count;
             stats->triangles += (u64)(v->indexCount / 3u) * range->count;
-            if (range->species < 32) {
+            if (range->species < kPropLookupSpecies) {
                 stats->spInst[range->species] += range->count;
                 stats->spTri[range->species] += (u64)(v->indexCount / 3u) * range->count;
             }
@@ -1462,10 +1559,12 @@ void VulkanAzgaarPropsPass::update() {
     u32  tileCount  = static_cast<i32>(gpuTiles.size());
     bool hasGlobal  = gpuGlobal.inUse && gpuGlobal.instanceCount > 0;
     bool hasLandmarks = gpuLandmarks.inUse && gpuLandmarks.instanceCount > 0;
+    bool hasAgents = gpuAgents.inUse && gpuAgents.instanceCount > 0;
     float tileYMin   = tileAabbYMin, tileYMax = tileAabbYMax;  // per-tile cull AABB Y range
     utils::threadUnlock(&uploadLock);
 
-    if (!hasMesh || !hasVariants || (tileCount == 0 && !hasGlobal && !hasLandmarks)) return;
+    if (!hasMesh || !hasVariants ||
+        (tileCount == 0 && !hasGlobal && !hasLandmarks && !hasAgents)) return;
 
     Entity* camEntity = cameraGetEntity();
     Camera* cam       = camEntity ? getComponent(camEntity->scene, Camera, camEntity->id) : NULL;
@@ -1564,7 +1663,7 @@ void VulkanAzgaarPropsPass::update() {
             frameStats.drawn++;
             frameStats.instances += range->count;
             frameStats.triangles += (u64)(v->indexCount / 3u) * range->count;
-            if (range->species < 32) {
+            if (range->species < kPropLookupSpecies) {
                 frameStats.spInst[range->species] += range->count;
                 frameStats.spTri[range->species] += (u64)(v->indexCount / 3u) * range->count;
             }
@@ -1578,6 +1677,9 @@ void VulkanAzgaarPropsPass::update() {
     drawGlobalSet(cmd, &gpuGlobal, planes, &globalLogged, "global settlement buildings",
                   &pipe, false, 0, &frameStats);
     drawGlobalSet(cmd, &gpuLandmarks, planes, &landmarksLogged, "landmarks",
+                  &pipe, false, 0, &frameStats);
+    static bool agentsLogged = false;
+    drawGlobalSet(cmd, &gpuAgents, planes, &agentsLogged, "gameplay agents",
                   &pipe, false, 0, &frameStats);
 
     // ── Impostor card tier (plans/proctree-impostors.md Phase 2) ─────────────
@@ -1641,7 +1743,7 @@ void VulkanAzgaarPropsPass::update() {
             frameStats.drawn++;
             frameStats.instances += range->count;
             frameStats.triangles += 2u * range->count;
-            if (range->species < 32) {
+            if (range->species < kPropLookupSpecies) {
                 frameStats.spInst[range->species] += range->count;
                 frameStats.spTri[range->species] += 2u * range->count;
             }
@@ -1666,10 +1768,12 @@ void vulkanAzgaarPropsDrawShadow(VulkanCommand* cmd, u32 cascadeIndex, const vec
     u32  tileCount  = static_cast<i32>(gpuTiles.size());
     bool hasGlobal  = gpuGlobal.inUse && gpuGlobal.instanceCount > 0;
     bool hasLandmarks = gpuLandmarks.inUse && gpuLandmarks.instanceCount > 0;
+    bool hasAgents = gpuAgents.inUse && gpuAgents.instanceCount > 0;
     float tileYMin   = tileAabbYMin, tileYMax = tileAabbYMax;  // per-tile cull AABB Y range
     utils::threadUnlock(&uploadLock);
 
-    if (!hasMesh || !hasVariants || (tileCount == 0 && !hasGlobal && !hasLandmarks)) return;
+    if (!hasMesh || !hasVariants ||
+        (tileCount == 0 && !hasGlobal && !hasLandmarks && !hasAgents)) return;
 
     Entity* camEntity = cameraGetEntity();
     Camera* cam       = camEntity ? getComponent(camEntity->scene, Camera, camEntity->id) : NULL;
@@ -1780,6 +1884,9 @@ void vulkanAzgaarPropsDrawShadow(VulkanCommand* cmd, u32 cascadeIndex, const vec
                   "shadow: global settlement buildings", &shadowPipe, true, cascadeIndex, &frameStats);
     drawGlobalSet(cmd, &gpuLandmarks, cascadePlanes, &shadowLandmarksLogged, "shadow: landmarks",
                   &shadowPipe, true, cascadeIndex, &frameStats);
+    static bool shadowAgentsLogged = false;
+    drawGlobalSet(cmd, &gpuAgents, cascadePlanes, &shadowAgentsLogged, "shadow: gameplay agents",
+                  &shadowPipe, true, cascadeIndex, &frameStats);
 
     // ── Impostor card casters (plans/proctree-impostors.md Phase 3) ──────────
     // Drawn after the mesh tiers so the shadow pipe stays bound for the global
@@ -1864,10 +1971,12 @@ void vulkanAzgaarPropsDrawPrepass(void) {
     u32  tileCount  = static_cast<i32>(gpuTiles.size());
     bool hasGlobal  = gpuGlobal.inUse && gpuGlobal.instanceCount > 0;
     bool hasLandmarks = gpuLandmarks.inUse && gpuLandmarks.instanceCount > 0;
+    bool hasAgents = gpuAgents.inUse && gpuAgents.instanceCount > 0;
     float tileYMin   = tileAabbYMin, tileYMax = tileAabbYMax;  // per-tile cull AABB Y range
     utils::threadUnlock(&uploadLock);
 
-    if (!hasMesh || !hasVariants || (tileCount == 0 && !hasGlobal && !hasLandmarks)) return;
+    if (!hasMesh || !hasVariants ||
+        (tileCount == 0 && !hasGlobal && !hasLandmarks && !hasAgents)) return;
 
     Entity* camEntity = cameraGetEntity();
     Camera* cam       = camEntity ? getComponent(camEntity->scene, Camera, camEntity->id) : NULL;
@@ -1968,6 +2077,9 @@ void vulkanAzgaarPropsDrawPrepass(void) {
                   &prepassPipe, false, 0, &frameStats);
     drawGlobalSet(cmd, &gpuLandmarks, planes, &prepassLandmarksLogged, "prepass landmarks",
                   &prepassPipe, false, 0, &frameStats);
+    static bool prepassAgentsLogged = false;
+    drawGlobalSet(cmd, &gpuAgents, planes, &prepassAgentsLogged, "prepass gameplay agents",
+                  &prepassPipe, false, 0, &frameStats);
 
     // Impostor card motion vectors (TAA / FSR / DittoSR).  The mesh loop above
     // skips the card rows (far2 / single-tier rows with an atlas), so draw the
@@ -2024,7 +2136,7 @@ void vulkanAzgaarPropsDrawPrepass(void) {
                 frameStats.triangles += 2u * range->count;
                 frameStats.cardInstances += range->count;
                 frameStats.cardTriangles += 2u * range->count;
-                if (range->species < 32) {
+                if (range->species < kPropLookupSpecies) {
                     frameStats.spInst[range->species] += range->count;
                     frameStats.spTri[range->species] += 2u * range->count;
                 }
@@ -2073,6 +2185,19 @@ void VulkanAzgaarPropsPass::removed() {
         if (pendingLandmarks[0].ibo.buf)
             vulkanDestroyBuffer(&pendingLandmarks[0].ibo, VK_NULL_HANDLE);
         pendingLandmarks.erase(pendingLandmarks.begin() + 0);
+    }
+    gpuSetDestroy(&gpuAgents);
+    while (!pendingAgents.empty()) {
+        if (pendingAgents[0].cmd) vulkanTransientFinish(pendingAgents[0].cmd);
+        if (pendingAgents[0].ibo.buf)
+            vulkanDestroyBuffer(&pendingAgents[0].ibo, VK_NULL_HANDLE);
+        pendingAgents.erase(pendingAgents.begin() + 0);
+    }
+    while (!retiredGlobalUploads.empty()) {
+        RetiredGlobalUpload& retired = retiredGlobalUploads[0];
+        vulkanTransientFinish(retired.cmd);
+        if (retired.ibo.buf) vulkanDestroyBuffer(&retired.ibo, VK_NULL_HANDLE);
+        retiredGlobalUploads.erase(retiredGlobalUploads.begin() + 0);
     }
     while (!retiredIbos.empty()) {
         vulkanDestroyBuffer(&retiredIbos[0], VK_NULL_HANDLE);

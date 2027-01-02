@@ -219,6 +219,13 @@ void vulkanAzgaarPropsSetLandmarks(const PropInstance* instances, u32 instanceCo
                                    const float aabbMin[3], const float aabbMax[3]);
 void vulkanAzgaarPropsClearLandmarks(void);
 
+// Dynamic gameplay-agent instances (Phase 5). Unlike the static whole-map
+// sets, this slot coalesces unsent updates and uses asynchronous copies.
+void vulkanAzgaarPropsSetAgents(const PropInstance* instances, u32 instanceCount,
+                                const PropTileRange* ranges, u32 rangeCount,
+                                const float aabbMin[3], const float aabbMax[3]);
+void vulkanAzgaarPropsClearAgents(void);
+
 // Kill switch (draws nothing; also the default for non-Azgaar scenes).
 void vulkanAzgaarPropsSetEnabled(bool enabled);
 
