@@ -172,18 +172,82 @@ static float azgaarHeightmapHeightAt(void* userData, float wx, float wz) {
     return azgaarWaterCarveHeight(src, wx, wz, meters);
 }
 
+static i32 azgaarHeightmapFloorDiv(i32 value, i32 divisor) {
+    i32 quotient = value / divisor;
+    if (value % divisor < 0) --quotient;
+    return quotient;
+}
+
+static float azgaarHeightmapLatticeCoord(i32 value) {
+    constexpr i32 perTile = HEIGHTMAP_TEX - 1;
+    const i32 tile = azgaarHeightmapFloorDiv(value, perTile);
+    const i32 local = value - tile * perTile;
+    return static_cast<float>(tile) * HEIGHTMAP_TILE_SIZE_M +
+           static_cast<float>(local) * (HEIGHTMAP_TILE_SIZE_M / static_cast<float>(perTile));
+}
+
+// Evaluate the four final grid values around one render-lattice cell.  The
+// smoothing pass is separable, so a 4x4 exact-height patch is sufficient for
+// the two by two filtered values; no resident tile is needed.
+static void azgaarHeightmapLatticeCell(void* userData, i32 baseX, i32 baseZ,
+                                       bool filtered, float out[2][2]) {
+    if (!filtered) {
+        out[0][0] = azgaarHeightmapHeightAt(
+            userData, azgaarHeightmapLatticeCoord(baseX), azgaarHeightmapLatticeCoord(baseZ));
+        out[0][1] = azgaarHeightmapHeightAt(
+            userData, azgaarHeightmapLatticeCoord(baseX + 1), azgaarHeightmapLatticeCoord(baseZ));
+        out[1][0] = azgaarHeightmapHeightAt(
+            userData, azgaarHeightmapLatticeCoord(baseX), azgaarHeightmapLatticeCoord(baseZ + 1));
+        out[1][1] = azgaarHeightmapHeightAt(
+            userData, azgaarHeightmapLatticeCoord(baseX + 1), azgaarHeightmapLatticeCoord(baseZ + 1));
+        return;
+    }
+
+    float h[4][4];
+    for (i32 z = 0; z < 4; ++z) {
+        const float wz = azgaarHeightmapLatticeCoord(baseZ + z - 1);
+        for (i32 x = 0; x < 4; ++x) {
+            h[z][x] = azgaarHeightmapHeightAt(
+                userData, azgaarHeightmapLatticeCoord(baseX + x - 1), wz);
+        }
+    }
+
+    float horizontal[4][2];
+    float minHorizontal[4][2];
+    for (i32 z = 0; z < 4; ++z) {
+        for (i32 x = 0; x < 2; ++x) {
+            const float left = h[z][x];
+            const float center = h[z][x + 1];
+            const float right = h[z][x + 2];
+            horizontal[z][x] = (left + 2.0f * center + right) * 0.25f;
+            minHorizontal[z][x] = std::min(left, std::min(center, right));
+        }
+    }
+
+    for (i32 z = 0; z < 2; ++z) {
+        for (i32 x = 0; x < 2; ++x) {
+            const float original = h[z + 1][x + 1];
+            const float localMin = std::min(minHorizontal[z][x],
+                                            std::min(minHorizontal[z + 1][x], minHorizontal[z + 2][x]));
+            float value = (horizontal[z][x] + 2.0f * horizontal[z + 1][x] +
+                           horizontal[z + 2][x]) * 0.25f;
+            if (original <= localMin) value = original;
+            out[z][x] = value;
+        }
+    }
+}
+
 float azgaarHeightmapRenderHeightAt(void* userData, float wx, float wz) {
     AzgaarHeightmapSource* src = static_cast<AzgaarHeightmapSource*>(userData);
     if (!src || !src->world) return 0.0f;
-    if (src->vtable.smoothHeights) {
+    const bool filtered = src->vtable.smoothHeights != nullptr;
+    if (filtered) {
         // Use the filtered physics grid whenever its tile is resident.  The
-        // source-only fallback is used only while streaming has not published
-        // that tile yet.
+        // deterministic lattice fallback below covers unloaded tiles.
         if (engine::HeightmapTerrain* ht = engine::heightmapTerrainGetActive();
             ht && ht->source.userData == src) {
             return engine::heightmapTerrainSamplePhysics(ht, wx, wz);
         }
-        return azgaarHeightmapHeightAt(userData, wx, wz);
     }
 
     const float tileSize = HEIGHTMAP_TILE_SIZE_M;
@@ -191,10 +255,9 @@ float azgaarHeightmapRenderHeightAt(void* userData, float wx, float wz) {
     const i32 tileZ = static_cast<i32>(floorf(wz / tileSize));
     const float originX = static_cast<float>(tileX) * tileSize;
     const float originZ = static_cast<float>(tileZ) * tileSize;
-    const float step = tileSize / static_cast<float>(HEIGHTMAP_TEX - 1);
 
-    float gx = (wx - originX) / step;
-    float gz = (wz - originZ) / step;
+    float gx = (wx - originX) / tileSize * static_cast<float>(HEIGHTMAP_TEX - 1);
+    float gz = (wz - originZ) / tileSize * static_cast<float>(HEIGHTMAP_TEX - 1);
     gx = fmaxf(0.0f, fminf(gx, static_cast<float>(HEIGHTMAP_TEX - 1)));
     gz = fmaxf(0.0f, fminf(gz, static_cast<float>(HEIGHTMAP_TEX - 1)));
     i32 x0 = static_cast<i32>(floorf(gx));
@@ -204,14 +267,15 @@ float azgaarHeightmapRenderHeightAt(void* userData, float wx, float wz) {
     const float tx = gx - static_cast<float>(x0);
     const float tz = gz - static_cast<float>(z0);
 
-    const float x00 = originX + static_cast<float>(x0) * step;
-    const float x10 = originX + static_cast<float>(x0 + 1) * step;
-    const float z00 = originZ + static_cast<float>(z0) * step;
-    const float z10 = originZ + static_cast<float>(z0 + 1) * step;
-    const float ha = azgaarHeightmapHeightAt(userData, x00, z00);
-    const float hb = azgaarHeightmapHeightAt(userData, x10, z00);
-    const float hc = azgaarHeightmapHeightAt(userData, x00, z10);
-    const float hd = azgaarHeightmapHeightAt(userData, x10, z10);
+    float cell[2][2];
+    azgaarHeightmapLatticeCell(userData,
+                               tileX * (HEIGHTMAP_TEX - 1) + x0,
+                               tileZ * (HEIGHTMAP_TEX - 1) + z0,
+                               filtered, cell);
+    const float ha = cell[0][0];
+    const float hb = cell[0][1];
+    const float hc = cell[1][0];
+    const float hd = cell[1][1];
 
     // The render IBO splits each cell along a--d: (a,c,d) above the diagonal
     // and (a,d,b) below it.  Match that interpolation, not bilinear filtering.
