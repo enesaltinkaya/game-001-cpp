@@ -31,9 +31,14 @@
 // the grass reads at the same density on both backends.
 #define TERRAIN_GRASS_TILE (2048.0 / 7000.0)
 
-#define TERRAIN_CLIFF_DETAIL_TILE 32.0
-#define TERRAIN_CLIFF_TRIPLANAR_SCALE (TERRAIN_CLIFF_DETAIL_TILE / 4096.0)
-#define TERRAIN_SPLAT_NORMAL_STRENGTH 2.0
+// Keep cliff detail at a 64 m world-space repeat. The previous 128 m repeat
+// stretched the normal map into large, foil-like plates on steep faces.
+#define TERRAIN_CLIFF_DETAIL_TILE 64.0
+#define TERRAIN_CLIFF_TRIPLANAR_SCALE (1.0 / TERRAIN_CLIFF_DETAIL_TILE)
+#define TERRAIN_CLIFF_UV_WARP_FREQUENCY 0.017
+#define TERRAIN_CLIFF_UV_WARP_AMOUNT 0.32
+// Packed maps already contain authored relief; do not boost XY a second time.
+#define TERRAIN_SPLAT_NORMAL_STRENGTH 1.0
 
 // Flat fallback albedo when no grass texture is registered (matches the
 // engine's default ground green in HeightmapTerrain).
@@ -130,28 +135,49 @@ vec3 terrainTriplanarWeights(vec3 worldNormal, float sharpness) {
     return w / (w.x + w.y + w.z + 1e-6);
 }
 
+// Warp the cliff UVs in world space so a repeating rock tile cannot line up
+// into rows and columns across a large cliff face. Albedo and normals share
+// these UVs, so their detail stays registered.
+vec2 terrainCliffUV(vec2 worldUV) {
+    vec2 warp = vec2(
+        terrainMicroNoise(worldUV * TERRAIN_CLIFF_UV_WARP_FREQUENCY + 3.1),
+        terrainMicroNoise(worldUV * TERRAIN_CLIFF_UV_WARP_FREQUENCY + 8.7)) *
+            TERRAIN_CLIFF_UV_WARP_AMOUNT;
+    return worldUV * TERRAIN_CLIFF_TRIPLANAR_SCALE + warp;
+}
+
 mat3 terrainBuildTBN(vec3 geomNormal) {
     vec3 N = terrainSafeNormalize(geomNormal, vec3(0.0, 1.0, 0.0));
     vec3 T = vec3(1.0, 0.0, 0.0) - N * N.x;
     T      = terrainSafeNormalize(T, vec3(1.0, 0.0, 0.0));
 
-    vec3 B = vec3(0.0, 0.0, 1.0) - N * N.z - T * dot(T, vec3(0.0, 0.0, 1.0));
-    B      = terrainSafeNormalize(B, terrainSafeNormalize(cross(T, N), vec3(0.0, 0.0, 1.0)));
+    // Keep T, B, N right-handed (T × B = N), matching scene normal mapping.
+    vec3 B = terrainSafeNormalize(cross(N, T), vec3(0.0, 0.0, 1.0));
 
     return mat3(T, B, N);
 }
 
-// Transform one projection's tangent-space normal into world space.  Each
-// triplanar projection has its own tangent frame; averaging the encoded RG
-// values before applying a single TBN mixes unrelated directions.
+// Decode the packed RG normal without scaling XY before reconstructing Z.
+// B is AO and A is displacement, so the Z component must be reconstructed.
+vec3 terrainDecodePackedNormal(vec4 normalSample) {
+    vec2 nxy = normalSample.rg * 2.0 - 1.0;
+    // Compression can push RG outside the unit circle; clamp before Z reconstruction.
+    nxy /= max(length(nxy), 1.0);
+    float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.0));
+    return terrainSafeNormalize(
+        vec3(nxy * TERRAIN_SPLAT_NORMAL_STRENGTH, nz), vec3(0.0, 0.0, 1.0));
+}
+
+// Decode each triplanar projection in its own tangent frame before blending.
+// The RG channels of different projections do not share a tangent basis.
 vec3 terrainCliffProjectionNormal(vec4 normalSample,
                                   vec3 tangent,
                                   vec3 bitangent,
                                   vec3 projectionNormal) {
-    vec2 nxy = (normalSample.rg * 2.0 - 1.0) * TERRAIN_SPLAT_NORMAL_STRENGTH;
-    float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.0));
-    return terrainSafeNormalize(tangent * nxy.x + bitangent * nxy.y + projectionNormal * nz,
-                                projectionNormal);
+    vec3 tangentNormal = terrainDecodePackedNormal(normalSample);
+    return terrainSafeNormalize(
+        tangent * tangentNormal.x + bitangent * tangentNormal.y + projectionNormal * tangentNormal.z,
+        projectionNormal);
 }
 
 // Evaluate the ground surface at `worldPos` with geometry normal `geomNormal`.
@@ -181,15 +207,19 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing, 
         roughness = clamp(a.a, 0.04, 1.0);
 
         // Tangent-space normal mapping (trivial TBN, matches the regular
-        // terrain pass for near-horizontal geometry).
+        // terrain pass for near-horizontal geometry). Grass detail fades out
+        // as the slope becomes rock instead of fighting the cliff projection.
         if (grassNormal != 0u) {
             vec4 n = texture(
                 sampler2D(textures[nonuniformEXT(grassNormal)], samplers[SAMPLER_LINEAR]),
                 grassUV);
-            vec2 nxy = (n.rg * 2.0 - 1.0) * TERRAIN_SPLAT_NORMAL_STRENGTH;
-            float nz = sqrt(max(1.0 - dot(nxy, nxy), 0.0));
-            mat3 TBN = terrainBuildTBN(geometryNormal);
-            N        = terrainSafeNormalize(TBN * vec3(nxy, nz), geometryNormal);
+            vec3 tangentNormal = terrainDecodePackedNormal(n);
+            float slope       = 1.0 - max(geometryNormal.y, 0.0);
+            float grassDetail = 1.0 - smoothstep(0.1, 0.4, slope);
+            mat3 TBN          = terrainBuildTBN(geometryNormal);
+            vec3 mappedN      = terrainSafeNormalize(TBN * tangentNormal, geometryNormal);
+            N                 = terrainSafeNormalize(mix(geometryNormal, mappedN, grassDetail),
+                                                     geometryNormal);
             if (!frontFacing) N = -N;
         }
     } else {
@@ -381,9 +411,9 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing, 
         if (rockT > 0.01 && cliffAlbedoIdx != 0u && grassAlbedo != 0u) {
             // Triplanar sampling for cliff
             vec3 w   = terrainTriplanarWeights(geometryNormal, 4.0);
-            vec2 uvX = worldPos.zy * TERRAIN_CLIFF_TRIPLANAR_SCALE;
-            vec2 uvY = worldPos.xz * TERRAIN_CLIFF_TRIPLANAR_SCALE;
-            vec2 uvZ = worldPos.xy * TERRAIN_CLIFF_TRIPLANAR_SCALE;
+            vec2 uvX = terrainCliffUV(worldPos.zy);
+            vec2 uvY = terrainCliffUV(worldPos.xz);
+            vec2 uvZ = terrainCliffUV(worldPos.xy);
 
             vec4 aX = texture(
                 sampler2D(textures[nonuniformEXT(cliffAlbedoIdx)], samplers[SAMPLER_LINEAR]),
@@ -400,8 +430,9 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing, 
             baseColor = mix(baseColor, cliffAlbedoSample.rgb, rockT);
             roughness = mix(roughness, clamp(cliffAlbedoSample.a, 0.04, 1.0), rockT);
 
-            // Optional cliff normal blending.  Decode each projection in its
-            // own frame, then blend the resulting world-space normals.
+            // Decode each projection in its own frame, then blend the resulting
+            // world-space normals.  The packed texture stores XY in RG, AO in B
+            // and displacement in A.
             if (cliffNormalIdx != 0u) {
                 vec4 nX = texture(
                     sampler2D(textures[nonuniformEXT(cliffNormalIdx)], samplers[SAMPLER_LINEAR]),
@@ -422,8 +453,13 @@ TerrainSurface terrainSurface(vec3 worldPos, vec3 geomNormal, bool frontFacing, 
                     nY, vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, -sy), vec3(0.0, sy, 0.0));
                 vec3 worldNZ = terrainCliffProjectionNormal(
                     nZ, vec3(1.0, 0.0, 0.0), vec3(0.0, sz, 0.0), vec3(0.0, 0.0, sz));
+                // Use a softer blend for normals than for albedo; sharp weights
+                // let unrelated projections dominate on sloped faces.
+                vec3 normalWeights = terrainTriplanarWeights(geometryNormal, 1.0);
                 vec3 cliffWorldNormal = terrainSafeNormalize(
-                    worldNX * w.x + worldNY * w.y + worldNZ * w.z, geometryNormal);
+                    worldNX * normalWeights.x + worldNY * normalWeights.y +
+                        worldNZ * normalWeights.z,
+                    geometryNormal);
 
                 N = terrainSafeNormalize(mix(N, cliffWorldNormal, rockT), geometryNormal);
             }

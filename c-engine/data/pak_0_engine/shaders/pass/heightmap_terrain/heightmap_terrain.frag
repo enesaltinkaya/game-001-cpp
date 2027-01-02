@@ -133,8 +133,9 @@ void main() {
 
     vec3 V = normalize(sceneBuffer.cameras[0].position.xyz - fragPos);
 
-    // Ground material: the shared surface chain (see terrain_surface.shader).
-    TerrainSurface surface = terrainSurface(fragPos, geometryNormal, gl_FrontFacing, 0.0);
+    // geometryNormal is already facing-corrected; do not flip it again in the
+    // shared surface chain.
+    TerrainSurface surface = terrainSurface(fragPos, geometryNormal, true, 0.0);
     vec3 baseColor         = surface.albedo;
     float roughness        = surface.roughness;
     vec3 N                 = surface.normal;
@@ -198,11 +199,14 @@ void main() {
         // specular would smear), but the macro relief must survive: distant
         // hills are viewed almost edge-on, and fading it there is what left
         // them looking flat.
-        N = terrainSafeNormalize(
-            N + microN * MICRO_NOISE_STRENGTH * grazingGain +
-                    grainN * 0.35 * turfW * grazingGain + macroN,
-            N);
-        if (!gl_FrontFacing) N = -N;
+        // XZ noise is a world-space gradient. Project it onto the current
+        // tangent plane so steep faces cannot be flipped, and fade it where
+        // the triplanar cliff material takes over.
+        vec3 detailN = microN * MICRO_NOISE_STRENGTH * grazingGain +
+                       grainN * 0.35 * turfW * grazingGain + macroN;
+        detailN *= 1.0 - surface.rockT;
+        detailN -= N * dot(N, detailN);
+        N = terrainSafeNormalize(N + detailN, N);
     }
 
     // ── Full PBR lighting (parity with terrain.frag / azgaar_terrain.frag) ──
